@@ -1,0 +1,11 @@
+[["NTOSKRNL.EXE", "ref/ntoskrnl.exe", [
+  "IoCreateDevice",
+  "IoDeleteDevice",
+  "IoCreateSymbolicLink",
+  "IoDeleteSymbolicLink",
+  "IofCompleteRequest",
+  "MmMapIoSpace",
+  "MmUnmapIoSpace"
+]], ["HAL.DLL", "ref/hal.dll", [
+  "KeStallExecutionProcessor"
+]]]

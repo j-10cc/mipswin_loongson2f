@@ -1,0 +1,162 @@
+--- a/hw/pci-host/bonito.c
++++ b/hw/pci-host/bonito.c
+@@ -44,6 +44,7 @@
+ #include "qemu/error-report.h"
+ #include "hw/pci/pci_device.h"
+ #include "hw/irq.h"
++#include "hw/qdev-properties.h"
+ #include "hw/mips/mips.h"
+ #include "hw/pci-host/bonito.h"
+ #include "hw/pci/pci_host.h"
+@@ -237,10 +238,37 @@
+     qemu_irq *pic;
+     PCIBonitoState *pci_dev;
+     MemoryRegion pci_mem;
++    bool yeeloong_irq;
++    qemu_irq irq_out;
++    uint32_t irq_levels;
++    uint32_t irq_connected;
+ };
+ 
+ #define TYPE_PCI_BONITO "Bonito"
+ OBJECT_DECLARE_SIMPLE_TYPE(PCIBonitoState, PCI_BONITO)
++
++/* Opt-in, level-sensitive 8089B fixture. PIC output is physical INT0
++ * (bit 11); an asserted device must remain visible while masked and must
++ * withdraw when the device/PIC lowers its output. No debugger participates.
++ * Edge-triggered sources are outside this fixture's supported contract. */
++static void bonito_update_irq(BonitoState *bs)
++{
++    PCIBonitoState *s = bs->pci_dev;
++    uint32_t active = (bs->irq_levels ^ ~s->regs[BONITO_INTPOL]) &
++                      bs->irq_connected;
++    s->regs[BONITO_INTISR] = active;
++    qemu_set_irq(bs->irq_out, !!(active & s->regs[BONITO_INTEN] &
++                                ~s->regs[BONITO_INTEDGE]));
++}
++
++static void bonito_int0_set(void *opaque, int n, int level)
++{
++    BonitoState *bs = opaque;
++    bs->irq_connected |= 1u << 11;
++    bs->irq_levels = (bs->irq_levels & ~(1u << 11)) |
++                     (level ? 1u << 11 : 0);
++    bonito_update_irq(bs);
++}
+ 
+ static void bonito_writel(void *opaque, hwaddr addr,
+                           uint64_t val, unsigned size)
+@@ -304,6 +332,9 @@
+         DPRINTF("write to unknown bonito register %x\n", saddr);
+         break;
+     }
++    if (s->pcihost->yeeloong_irq) {
++        bonito_update_irq(s->pcihost);
++    }
+ }
+ 
+ static uint64_t bonito_readl(void *opaque, hwaddr addr,
+@@ -557,6 +588,17 @@
+     qemu_irq *pic = s->pic;
+     PCIBonitoState *bonito_state = s->pci_dev;
+     int internal_irq = irq_num - BONITO_IRQ_BASE;
++
++    if (s->yeeloong_irq) {
++        if (internal_irq < 0 || internal_irq >= 32) {
++            return;
++        }
++        s->irq_connected |= 1u << internal_irq;
++        s->irq_levels = (s->irq_levels & ~(1u << internal_irq)) |
++                        (level ? 1u << internal_irq : 0);
++        bonito_update_irq(s);
++        return;
++    }
+ 
+     if (bonito_state->regs[BONITO_INTEDGE] & (1 << internal_irq)) {
+         qemu_irq_pulse(*pic);
+@@ -613,6 +655,14 @@
+     s->regs[BONITO_DQCFG] = 0x8;
+     s->regs[BONITO_MEMSIZE] = 0x10000000;
+     s->regs[BONITO_PCIMAP] = 0x6140;
++    if (s->pcihost->yeeloong_irq) {
++        s->regs[BONITO_INTEN] = 0;
++        s->regs[BONITO_INTEDGE] = 0;
++        s->regs[BONITO_INTPOL] = 0;
++        s->pcihost->irq_levels = 0;
++        s->pcihost->irq_connected = 1u << 11;
++        bonito_update_irq(s->pcihost);
++    }
+ }
+ 
+ static const VMStateDescription vmstate_bonito = {
+@@ -734,7 +784,7 @@
+     pci_set_byte(dev->config + PCI_MAX_LAT, 0x00);
+ }
+ 
+-PCIBus *bonito_init(qemu_irq *pic)
++PCIBus *bonito_init(qemu_irq *pic, qemu_irq *isa_irq)
+ {
+     DeviceState *dev;
+     BonitoState *pcihost;
+@@ -754,6 +804,12 @@
+     pcihost->pci_dev = s;
+     pci_realize_and_unref(d, phb->bus, &error_fatal);
+ 
++    if (pcihost->yeeloong_irq) {
++        qdev_init_gpio_in_named(dev, bonito_int0_set, "int0", 1);
++        qdev_init_gpio_out(dev, &pcihost->irq_out, 1);
++        qdev_connect_gpio_out(dev, 0, *pic);
++        *isa_irq = qdev_get_gpio_in_named(dev, "int0", 0);
++    }
+     return phb->bus;
+ }
+ 
+@@ -789,11 +845,16 @@
+     },
+ };
+ 
++static const Property bonito_host_properties[] = {
++    DEFINE_PROP_BOOL("yeeloong-irq", BonitoState, yeeloong_irq, false),
++};
++
+ static void bonito_host_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
+     dc->realize = bonito_host_realize;
++    device_class_set_props(dc, bonito_host_properties);
+ }
+ 
+ static const TypeInfo bonito_host_info = {
+--- a/hw/mips/fuloong2e.c
++++ b/hw/mips/fuloong2e.c
+@@ -282,7 +282,8 @@
+     cpu_mips_clock_init(cpu);
+ 
+     /* North bridge, Bonito --> IP2 */
+-    pci_bus = bonito_init((qemu_irq *)&(env->irq[2]));
++    qemu_irq isa_irq = env->irq[5];
++    pci_bus = bonito_init((qemu_irq *)&(env->irq[2]), &isa_irq);
+ 
+     /* South bridge -> IP5 */
+     pci_dev = pci_new_multifunction(PCI_DEVFN(FULOONG2E_VIA_SLOT, 0),
+@@ -300,7 +301,7 @@
+                               object_resolve_path_component(OBJECT(pci_dev),
+                                                             "rtc"),
+                               "date");
+-    qdev_connect_gpio_out_named(DEVICE(pci_dev), "intr", 0, env->irq[5]);
++    qdev_connect_gpio_out_named(DEVICE(pci_dev), "intr", 0, isa_irq);
+ 
+     dev = DEVICE(object_resolve_path_component(OBJECT(pci_dev), "ide"));
+     pci_ide_create_devs(PCI_DEVICE(dev));
+--- a/include/hw/mips/mips.h
++++ b/include/hw/mips/mips.h
+@@ -10,7 +10,7 @@
+ #include "exec/memory.h"
+ 
+ /* bonito.c */
+-PCIBus *bonito_init(qemu_irq *pic);
++PCIBus *bonito_init(qemu_irq *pic, qemu_irq *isa_irq);
+ 
+ /* rc4030.c */
+ typedef struct rc4030DMAState *rc4030_dma;

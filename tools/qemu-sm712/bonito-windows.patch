@@ -1,0 +1,89 @@
+--- a/hw/pci-host/bonito.c
++++ b/hw/pci-host/bonito.c
+@@ -238,6 +238,9 @@
+     qemu_irq *pic;
+     PCIBonitoState *pci_dev;
+     MemoryRegion pci_mem;
++    MemoryRegion low_alias[3];
++    bool programmable_windows;
++    bool pmon_8089b;
+     bool yeeloong_irq;
+     qemu_irq irq_out;
+     uint32_t irq_levels;
+@@ -268,6 +271,21 @@
+     bs->irq_levels = (bs->irq_levels & ~(1u << 11)) |
+                      (level ? 1u << 11 : 0);
+     bonito_update_irq(bs);
++}
++
++/* Opt-in address translation, preserving the frozen VGA fixture by default. */
++static void bonito_update_windows(PCIBonitoState *s)
++{
++    BonitoState *bs = s->pcihost;
++    if (!bs->programmable_windows) {
++        return;
++    }
++    memory_region_transaction_begin();
++    for (unsigned i = 0; i < 3; ++i) {
++        uint64_t offset = (uint64_t)((s->regs[BONITO_PCIMAP] >> (6 * i)) & 0x3f) << 26;
++        memory_region_set_alias_offset(&bs->low_alias[i], offset);
++    }
++    memory_region_transaction_commit();
+ }
+ 
+ static void bonito_writel(void *opaque, hwaddr addr,
+@@ -332,6 +350,9 @@
+         DPRINTF("write to unknown bonito register %x\n", saddr);
+         break;
+     }
++    if (saddr == BONITO_PCIMAP) {
++        bonito_update_windows(s);
++    }
+     if (s->pcihost->yeeloong_irq) {
+         bonito_update_irq(s->pcihost);
+     }
+@@ -654,7 +675,8 @@
+     s->regs[BONITO_GPIOIE] = 0x1ff;
+     s->regs[BONITO_DQCFG] = 0x8;
+     s->regs[BONITO_MEMSIZE] = 0x10000000;
+-    s->regs[BONITO_PCIMAP] = 0x6140;
++    s->regs[BONITO_PCIMAP] = s->pcihost->pmon_8089b ? 0x2040 : 0x6140;
++    bonito_update_windows(s);
+     if (s->pcihost->yeeloong_irq) {
+         s->regs[BONITO_INTEN] = 0;
+         s->regs[BONITO_INTEDGE] = 0;
+@@ -679,9 +701,11 @@
+ {
+     PCIHostState *phb = PCI_HOST_BRIDGE(dev);
+     BonitoState *bs = BONITO_PCI_HOST_BRIDGE(dev);
+-    MemoryRegion *pcimem_lo_alias = g_new(MemoryRegion, 3);
+-
+-    memory_region_init(&bs->pci_mem, OBJECT(dev), "pci.mem", BONITO_PCIHI_SIZE);
++    MemoryRegion *pcimem_lo_alias = bs->low_alias;
++
++    bs->programmable_windows |= bs->pmon_8089b;
++
++    memory_region_init(&bs->pci_mem, OBJECT(dev), "pci.mem", bs->programmable_windows ? (1ULL << 32) : BONITO_PCIHI_SIZE);
+     phb->bus = pci_register_root_bus(dev, "pci",
+                                      pci_bonito_set_irq, pci_bonito_map_irq,
+                                      dev, &bs->pci_mem, get_system_io(),
+@@ -714,6 +738,10 @@
+      * VENDOR_ID/DEVICE_ID are "undefined"
+      */
+     pci_config_set_prog_interface(dev->config, 0x00);
++    if (bs->pmon_8089b) {
++        pci_set_word(dev->config + PCI_VENDOR_ID, 0x104a);
++        pci_set_word(dev->config + PCI_DEVICE_ID, 0);
++    }
+ 
+     /* set the north bridge register mapping */
+     memory_region_init_io(&s->iomem, OBJECT(s), &bonito_ops, s,
+@@ -847,6 +875,8 @@
+ 
+ static const Property bonito_host_properties[] = {
+     DEFINE_PROP_BOOL("yeeloong-irq", BonitoState, yeeloong_irq, false),
++    DEFINE_PROP_BOOL("programmable-windows", BonitoState, programmable_windows, false),
++    DEFINE_PROP_BOOL("pmon-8089b", BonitoState, pmon_8089b, false),
+ };
+ 
+ static void bonito_host_class_init(ObjectClass *klass, void *data)

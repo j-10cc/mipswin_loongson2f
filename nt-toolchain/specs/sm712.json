@@ -1,0 +1,13 @@
+[["VIDEOPRT.SYS", "ref/videoprt.sys", [
+  "VideoPortInitialize",
+  "VideoPortGetDeviceData",
+  "VideoPortVerifyAccessRanges",
+  "VideoPortGetDeviceBase",
+  "VideoPortFreeDeviceBase",
+  "VideoPortMapMemory",
+  "VideoPortUnmapMemory",
+  "VideoPortReadRegisterUchar",
+  "VideoPortWriteRegisterUchar",
+  "VideoPortReadRegisterUlong",
+  "VideoPortWriteRegisterUlong"
+]]]

@@ -1,0 +1,10 @@
+[["KERNEL32.DLL", "ref/kernel32.dll", [
+  "GetStdHandle",
+  "WriteFile",
+  "GetCommandLineA",
+  "ExitProcess"
+]], ["WINMM.DLL", "ref/winmm.dll", [
+  "waveOutGetNumDevs",
+  "waveOutGetDevCapsW",
+  "PlaySoundA"
+]]]

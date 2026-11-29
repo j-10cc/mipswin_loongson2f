@@ -1,0 +1,9 @@
+[["KERNEL32.DLL", "ref/kernel32.dll", [
+  "GetStdHandle",
+  "WriteFile",
+  "CreateFileA",
+  "DeviceIoControl",
+  "CloseHandle",
+  "GetCommandLineA",
+  "ExitProcess"
+]]]

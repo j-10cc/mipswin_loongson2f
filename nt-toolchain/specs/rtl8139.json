@@ -1,0 +1,22 @@
+[["NDIS.SYS", "ref/ndis.sys", [
+  "NdisInitializeWrapper",
+  "NdisTerminateWrapper",
+  "NdisMRegisterMiniport",
+  "NdisMSetAttributes",
+  "NdisMRegisterInterrupt",
+  "NdisMDeregisterInterrupt",
+  "NdisQueryBuffer",
+  "EthFilterDprIndicateReceive",
+  "EthFilterDprIndicateReceiveComplete"
+]], ["HAL.DLL", "ref/hal.dll", [
+  "HalGetBusDataByOffset",
+  "HalSetBusDataByOffset",
+  "HalTranslateBusAddress",
+  "KeStallExecutionProcessor"
+]], ["NTOSKRNL.EXE", "ref/ntoskrnl.exe", [
+  "MmAllocateContiguousMemory",
+  "MmFreeContiguousMemory",
+  "MmGetPhysicalAddress",
+  "MmMapIoSpace",
+  "MmUnmapIoSpace"
+]]]

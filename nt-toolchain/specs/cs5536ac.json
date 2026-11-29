@@ -1,0 +1,18 @@
+[["NTOSKRNL.EXE", "ref/ntoskrnl.exe", [
+  "IoCreateDevice",
+  "IoDeleteDevice",
+  "IoCreateSymbolicLink",
+  "IoDeleteSymbolicLink",
+  "IofCompleteRequest",
+  "IoConnectInterrupt",
+  "IoDisconnectInterrupt",
+  "MmAllocateContiguousMemory",
+  "MmFreeContiguousMemory",
+  "MmGetPhysicalAddress",
+  "MmMapIoSpace",
+  "MmUnmapIoSpace"
+]], ["HAL.DLL", "ref/hal.dll", [
+  "HalTranslateBusAddress",
+  "HalGetInterruptVector",
+  "KeStallExecutionProcessor"
+]]]

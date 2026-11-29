@@ -1,0 +1,10 @@
+[["KERNEL32.DLL", "ref/kernel32.dll", [
+  "CreateFileA",
+  "CloseHandle",
+  "DeviceIoControl",
+  "WriteFile",
+  "Sleep",
+  "GetTickCount"
+]], ["WINMM.DLL", "ref/winmm.dll", [
+  "DriverCallback"
+]]]

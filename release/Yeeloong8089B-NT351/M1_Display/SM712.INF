@@ -1,0 +1,22 @@
+; SM712.INF — Windows NT 3.51 MIPS Display Driver Setup for Lemote Yeeloong 8089B
+; Silicon Motion SM712 LynxEM+ (1024x600, 65536 colors RGB565, 60 Hz)
+
+[Identification]
+    OptionType = VIDEO
+
+[Options]
+    SM712 = "Silicon Motion SM712 (Yeeloong 8089B 1024x600 65536 Colors)"
+
+[OptionsTextCHS]
+    SM712 = "Silicon Motion SM712 (龙芯 8089B 1024x600 65536色)"
+
+[OptionsTextENG]
+    SM712 = "Silicon Motion SM712 (Yeeloong 8089B 1024x600 65536 Colors)"
+
+[InstallOption]
+    DriverName = sm712
+    DisplayDll = framebuf.dll
+    DefaultXResolution = 1024
+    DefaultYResolution = 600
+    DefaultBitsPerPel = 16
+    DefaultVRefresh = 60
