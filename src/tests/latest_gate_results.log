@@ -22,16 +22,16 @@
 [PASS] RR13/R17-R19: 450ms stall stays 0 consumed/0 WOM_DONE, stall recovery, 8x short-write, write/query error abort & RESET recovery verified.
 
 === [G3] QEMU-8089B End-to-End Smoke: Mode 1 Desktop (1024x600) + Mode 2 Setup (800x600) ===
-G3-MODE1 M0_DIAG: magic=0x44494147 nt=0x80300000 hal=0x80403000 ip7=718 ip6=9 ip2=43714 storm=0 freeze=0 bugcheck=0x00000000 ec_lock=0x802121e0 injected=['SM712.SYS', 'RTL8139.SYS', 'CS5536AC.SYS']
-G3-MODE1 M3_CACHE: mode=2 same_color=157578 diff_color=1991 rate=98.75%
+G3-MODE1 M0_DIAG: magic=0x44494147 nt=0x80300000 hal=0x80403000 ip7=1622 ip6=26 ip2=44451 storm=0 freeze=0 bugcheck=0x00000000 ec_lock=0x802121e0 injected=['SM712.SYS', 'RTL8139.SYS', 'CS5536AC.SYS']
+G3-MODE1 M3_CACHE: mode=2 same_color=177497 diff_color=2139 rate=98.81%
 [PASS] G3 Mode 1 Desktop: Candidate NT8089B.ELF + drivers booted 1024x600 GUI cleanly (0 freeze, 0 bugcheck, >=95% M3.2 same-color rate).
-G3-MODE2 M0_DIAG: magic=0x44494147 nt=0x80312000 hal=0x80418000 ip7=1106 storm=0 freeze=0 bugcheck=0x00000000
+G3-MODE2 M0_DIAG: magic=0x44494147 nt=0x80312000 hal=0x80418000 ip7=1097 storm=0 freeze=0 bugcheck=0x00000000
 [PASS] G3 Mode 2 Setup: Candidate NT8089B.ELF booted SETUPLDR -> NTKRNLMP (1024x600 panel, SET899/HAL8089B.DLL) Chinese Setup cleanly (0 freeze, 0 bugcheck).
 
 === [G4] QEMU-8089B 2-Boot GUI Installer (YLSETUP.EXE) + 5-Tab Control Center (YLPANEL.EXE) ===
-G4-BOOT1-YLSETUP: magic=0x44494147 ip7=3171 ip6=50 ip2=60315 storm=0 freeze=0 bugcheck=0x00000000
-G4-BOOT2-LOGON: magic=0x44494147 ip7=2502 ip6=74 ip2=55109 storm=0 freeze=0 bugcheck=0x00000000
-G4-BOOT2-YLPANEL: magic=0x44494147 ip7=3315 ip6=128 ip2=55619 storm=0 freeze=0 bugcheck=0x00000000
+G4-BOOT1-YLSETUP: magic=0x44494147 ip7=3139 ip6=50 ip2=60328 storm=0 freeze=0 bugcheck=0x00000000
+G4-BOOT2-LOGON: magic=0x44494147 ip7=2503 ip6=74 ip2=55109 storm=0 freeze=0 bugcheck=0x00000000
+G4-BOOT2-YLPANEL: magic=0x44494147 ip7=3323 ip6=128 ip2=55683 storm=0 freeze=0 bugcheck=0x00000000
 [PASS] G4 2-Boot GUI Suite: YLSETUP.EXE install + PROGMAN '逸珑 8089B' group + YLPANEL.EXE 5-tab/USB-tree verified.
 
 === ALL REQUESTED GATES PASSED ===

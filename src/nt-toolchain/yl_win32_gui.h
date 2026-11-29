@@ -44,6 +44,7 @@ typedef LONG (*WNDPROC)(HWND, UINT, UINT, LONG);
 #define WS_VISIBLE              0x10000000u
 #define WS_DISABLED             0x08000000u
 #define WS_CLIPSIBLINGS         0x04000000u
+#define WS_CLIPCHILDREN         0x02000000u
 #define WS_CAPTION              0x00C00000u
 #define WS_BORDER               0x00800000u
 #define WS_DLGFRAME             0x00400000u

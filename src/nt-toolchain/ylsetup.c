@@ -211,7 +211,7 @@ static BOOL step_install_audio(void)
     BOOL ok2 = copy_pkg_file(u"M2_Audio_CS5536AC\\CS5536AC.DLL", d_dll);
 
     install_or_update_service(u"cs5536ac", u"AMD CS5536 AC'97 Audio (Yeeloong 8089B)",
-                              SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                              SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
                               u"\\SystemRoot\\System32\\drivers\\cs5536ac.sys", 0, 1u);
 
     HKEY hk = 0;
@@ -238,7 +238,7 @@ static BOOL step_install_power(void)
     BOOL ok = copy_pkg_file(u"M25_Power_KB3310B\\YLPOWER.SYS", d_sys);
 
     install_or_update_service(u"ylpower", u"Yeeloong 8089B Power / KB3310B EC",
-                              SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                              SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
                               u"\\SystemRoot\\System32\\drivers\\ylpower.sys", 0, 1u);
 
     HKEY hk = 0;
@@ -559,6 +559,7 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        FillRect(hdc, &ps.rcPaint, g_br_face);
         RECT crc;
         GetClientRect(hwnd, &crc);
 
@@ -694,7 +695,7 @@ void mainCRTStartup(void)
     INT sh = GetSystemMetrics(SM_CYSCREEN);
     INT ww = 672, wh = 356;
     g_hwnd = CreateWindowExW(0u, u"YL8089_SETUP_CLS", u"逸珑 8089B 驱动安装程序",
-                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
                              (sw - ww) / 2, (sh - wh) / 2, ww, wh, 0, 0, g_inst, 0);
     ShowWindow(g_hwnd, SW_SHOWNORMAL);
     UpdateWindow(g_hwnd);

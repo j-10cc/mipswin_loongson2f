@@ -1790,12 +1790,24 @@ static LONG panel_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
         return 0;
     }
     if (msg == WM_TIMER && wp == TIMER_UI_TICK) {
+        static DWORD s_tick = 0u;
+        s_tick++;
+        if (!g_pwr_ok && (s_tick & 3u) == 0u) {
+            query_power_and_cache();
+            if (g_pwr_ok) {
+                refresh_ec_dump(0xF450u);
+                if (g_cur_tab == TAB_PWR || g_cur_tab == TAB_ADV)
+                    InvalidateRect(hwnd, 0, 0);
+            }
+        }
         if (g_hwo && g_wav_state == 1u) {
             YL_MMTIME mmt;
             yl_zero(&mmt, sizeof(mmt));
             mmt.wType = TIME_BYTES;
             if (waveOutGetPosition(g_hwo, &mmt, sizeof(mmt)) == 0u)
                 g_wav_cur_bytes = mmt.u_cb;
+            if ((s_tick & 1u) == 0u)
+                query_audio_status();
             if ((g_whdr.dwFlags & WHDR_DONE) || g_wav_cur_bytes >= g_wav_data_len) {
                 stop_wav_playback();
                 query_audio_status();
@@ -1825,6 +1837,7 @@ static LONG panel_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        FillRect(hdc, &ps.rcPaint, g_br_face);
         RECT crc;
         GetClientRect(hwnd, &crc);
         HGDIOBJ oldf = SelectObject(hdc, g_font);
@@ -1906,7 +1919,7 @@ void mainCRTStartup(void)
     INT sh = GetSystemMetrics(SM_CYSCREEN);
     INT ww = 708, wh = 370;
     HWND hw = CreateWindowExW(0u, u"YL8089_PANEL_CLS", u"8089B 控制中心",
-                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
                               (sw - ww) / 2, (sh - wh) / 2, ww, wh, 0, 0, g_inst, 0);
     ShowWindow(hw, SW_SHOWNORMAL);
     UpdateWindow(hw);
