@@ -1,0 +1,17 @@
+[["KERNEL32.DLL", "ref/kernel32.dll", [
+  "GetStdHandle",
+  "WriteFile",
+  "ReadFile",
+  "SetFilePointer",
+  "GetFileSize",
+  "GetLastError",
+  "CreateFileA",
+  "DeleteFileA",
+  "FlushFileBuffers",
+  "SetErrorMode",
+  "DeviceIoControl",
+  "CloseHandle",
+  "GetCommandLineA",
+  "Sleep",
+  "ExitProcess"
+]]]

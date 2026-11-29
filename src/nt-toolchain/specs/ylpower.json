@@ -1,0 +1,14 @@
+[["NTOSKRNL.EXE", "ref/ntoskrnl.exe", [
+  "IoCreateDevice",
+  "IoDeleteDevice",
+  "IoCreateSymbolicLink",
+  "IoDeleteSymbolicLink",
+  "IofCompleteRequest",
+  "KeInitializeSpinLock",
+  "KeAcquireSpinLock",
+  "KeReleaseSpinLock",
+  "MmMapIoSpace",
+  "MmUnmapIoSpace"
+]], ["HAL.DLL", "ref/hal.dll", [
+  "KeStallExecutionProcessor"
+]]]

@@ -1,0 +1,20 @@
+[["KERNEL32.DLL", "ref/kernel32.dll", [
+  "CreateFileA",
+  "CloseHandle",
+  "DeviceIoControl",
+  "WriteFile",
+  "Sleep",
+  "GetTickCount",
+  "CreateThread",
+  "GetCurrentThreadId",
+  "CreateEventA",
+  "SetEvent",
+  "ResetEvent",
+  "WaitForSingleObject",
+  "InitializeCriticalSection",
+  "EnterCriticalSection",
+  "LeaveCriticalSection",
+  "DeleteCriticalSection"
+]], ["WINMM.DLL", "ref/winmm.dll", [
+  "DriverCallback"
+]]]
