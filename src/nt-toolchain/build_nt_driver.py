@@ -73,8 +73,105 @@ def rebase(blob, entries, delta):
             raise ValueError(kind)
     return b
 
+def build_icon_rsrc(kind, rsrc_rva):
+    """Builds a valid PE32 .rsrc section containing a 32x32 16-color NT 3.51 icon (ID=1)."""
+    pal = [
+        (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
+        (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
+        (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+        (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+    ]
+    px = [[-1] * 32 for _ in range(32)]
+    if kind == 'setup':
+        # Classic NT 3.51 Setup: 3D CRT monitor (top-left) + 3.5" blue floppy disk (bottom-right)
+        for y in range(2, 22):
+            for x in range(2, 24):
+                px[y][x] = 0 if (y in (2, 21) or x in (2, 23)) else (15 if (y == 3 or x == 3) else 7)
+        for y in range(5, 18):
+            for x in range(5, 21):
+                px[y][x] = 0 if (y == 5 or x == 5) else 6
+        # Gold chip / lightning emblem on screen
+        for y in range(8, 15):
+            for x in range(9, 17):
+                px[y][x] = 11 if (x + y) % 2 == 0 else 3
+        for y in range(22, 25):
+            for x in range(9, 17):
+                px[y][x] = 8
+        for x in range(6, 20):
+            px[25][x] = 7; px[26][x] = 0
+        # 3.5" Floppy disk overlay (x=14..29, y=13..29)
+        for y in range(13, 30):
+            for x in range(14, 30):
+                if y == 13 and x == 29: continue
+                px[y][x] = 0 if (y in (13, 29) or x in (14, 29)) else (12 if y < 22 else 4)
+        for y in range(14, 20):
+            for x in range(18, 26):
+                px[y][x] = 7 if x != 23 else 0
+        for y in range(22, 29):
+            for x in range(17, 27):
+                px[y][x] = 15 if y != 24 else 8
+    else:
+        # Classic NT 3.51 Laptop + Control Panel Sliders icon
+        for y in range(3, 20):
+            for x in range(4, 28):
+                px[y][x] = 0 if (y in (3, 19) or x in (4, 27)) else (15 if (y == 4 or x == 5) else 7)
+        for y in range(6, 17):
+            for x in range(7, 25):
+                px[y][x] = 4 if y < 9 else 6
+        # Mini slider bars inside laptop screen
+        for row_y, knob_x in [(10, 14), (13, 19), (15, 11)]:
+            for x in range(9, 23):
+                px[row_y][x] = 15
+            px[row_y - 1][knob_x] = 11; px[row_y][knob_x] = 11; px[row_y + 1][knob_x] = 11
+        # Angled 3D keyboard base (y=20..28)
+        for dy in range(9):
+            y = 20 + dy
+            xl = max(1, 4 - dy // 2)
+            xr = min(30, 27 + dy // 2)
+            for x in range(xl, xr + 1):
+                if y >= 27 or x in (xl, xr):
+                    px[y][x] = 0 if y == 28 or x in (xl, xr) else 8
+                else:
+                    px[y][x] = 15 if dy == 0 else (8 if (x + y) % 2 == 0 and 22 <= y <= 25 and xl + 2 < x < xr - 2 else 7)
+        px[26][25] = 10; px[26][26] = 10  # Green power LED
+
+    xor_bits = bytearray()
+    and_bits = bytearray()
+    for y in range(31, -1, -1):
+        for x in range(0, 32, 2):
+            c0 = 0 if px[y][x] < 0 else px[y][x]
+            c1 = 0 if px[y][x + 1] < 0 else px[y][x + 1]
+            xor_bits.append(((c0 & 15) << 4) | (c1 & 15))
+        mask_row = 0
+        for x in range(32):
+            if px[y][x] < 0:
+                mask_row |= (1 << (31 - x))
+        and_bits += struct.pack('>I', mask_row)
+
+    dib = struct.pack('<IIIHHIIIIII', 40, 32, 64, 1, 4, 0, 640, 0, 0, 16, 16)
+    for r, g, b in pal:
+        dib += struct.pack('<BBBB', b, g, r, 0)
+    dib += bytes(xor_bits) + bytes(and_bits)
+    assert len(dib) == 744
+    grp = struct.pack('<HHHBBBBHHIH', 0, 1, 1, 32, 32, 16, 0, 1, 4, len(dib), 1)
+    assert len(grp) == 20
+
+    rsrc = bytearray()
+    rsrc += struct.pack('<IIHHHH', 0, 0, 0, 0, 0, 2)
+    rsrc += struct.pack('<II', 3, 0x80000020)
+    rsrc += struct.pack('<II', 14, 0x80000038)
+    rsrc += struct.pack('<IIHHHHII', 0, 0, 0, 0, 0, 1, 1, 0x80000050)
+    rsrc += struct.pack('<IIHHHHII', 0, 0, 0, 0, 0, 1, 1, 0x80000068)
+    rsrc += struct.pack('<IIHHHHII', 0, 0, 0, 0, 0, 1, 0, 0x00000080)
+    rsrc += struct.pack('<IIHHHHII', 0, 0, 0, 0, 0, 1, 0, 0x00000090)
+    rsrc += struct.pack('<IIII', rsrc_rva + 0xA0, len(dib), 0, 0)
+    rsrc += struct.pack('<IIII', rsrc_rva + 0xA0 + len(dib), len(grp), 0, 0)
+    assert len(rsrc) == 0xA0
+    rsrc += dib + grp
+    return bytes(rsrc)
+
 def build_driver(source, out_dir, out_name, import_spec, subsystem=1, entry_sym='DriverEntry',
-                 image_base=0x10000, is_dll=False, export_names=None):
+                 image_base=0x10000, is_dll=False, export_names=None, icon_kind=None):
     """import_spec: list of (dll_name, ref_pe_path, [func_names])"""
     BASE = image_base
     out = Path(out_dir)
@@ -261,10 +358,11 @@ def build_driver(source, out_dir, out_name, import_spec, subsystem=1, entry_sym=
     idata = bytes(descs) + bytes(ilts) + bytes(strings)
     sections.append(('.idata', irva, idata, 0x40000040))
 
+    cur_rva = align(irva + len(idata))
     erva, edata = 0, b''
     if export_names:
         exp_names = sorted(export_names)
-        erva = align(irva + len(idata))
+        erva = cur_rva
         nexp = len(exp_names)
         eat_rva = erva + 40
         ent_rva = eat_rva + 4 * nexp
@@ -285,9 +383,16 @@ def build_driver(source, out_dir, out_name, import_spec, subsystem=1, entry_sym=
         ehdr = struct.pack('<IIHHIIIIIII', 0, 0, 0, 0, dll_name_rva, 1, nexp, nexp, eat_rva, ent_rva, eot_rva)
         edata = ehdr + bytes(eat) + bytes(ent) + bytes(eot) + bytes(estr)
         sections.append(('.edata', erva, edata, 0x40000040))
-        rrva = align(erva + len(edata))
-    else:
-        rrva = align(irva + len(idata))
+        cur_rva = align(erva + len(edata))
+
+    res_rva, rsrc_data = 0, b''
+    if icon_kind:
+        res_rva = cur_rva
+        rsrc_data = build_icon_rsrc(icon_kind, res_rva)
+        sections.append(('.rsrc', res_rva, rsrc_data, 0x40000040))
+        cur_rva = align(res_rva + len(rsrc_data))
+
+    rrva = cur_rva
     reloc = relocation_blocks(entries)
     sections.append(('.reloc', rrva, reloc, 0x42000040))
 
@@ -308,6 +413,8 @@ def build_driver(source, out_dir, out_name, import_spec, subsystem=1, entry_sym=
             (5, rrva, len(reloc)), (12, first_iat, total_iat_bytes)]
     if export_names:
         dirs.append((0, erva, len(edata)))
+    if icon_kind:
+        dirs.append((2, res_rva, len(rsrc_data)))
     for index, rva, sz in dirs:
         struct.pack_into('<II', result, opt + 96 + 8 * index, rva, sz)
     for i, (n, rva, content, sflags) in enumerate(sections):
@@ -340,9 +447,10 @@ if __name__ == '__main__':
     p.add_argument('--base', type=lambda s: int(s, 0), default=0x10000)
     p.add_argument('--dll', action='store_true')
     p.add_argument('--exports', default='', help='Comma-separated exported function names')
+    p.add_argument('--icon', choices=['setup', 'panel'], default=None)
     a = p.parse_args()
     spec = json.loads(Path(a.spec).read_text())
     exps = [x for x in a.exports.split(',') if x] if a.exports else None
     build_driver(a.source, a.output_dir, a.output_name, spec,
                  subsystem=a.subsystem, entry_sym=a.entry, image_base=a.base,
-                 is_dll=a.dll, export_names=exps)
+                 is_dll=a.dll, export_names=exps, icon_kind=a.icon)

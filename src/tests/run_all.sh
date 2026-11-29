@@ -57,6 +57,10 @@ if [[ "$WITH_QEMU" -eq 1 ]]; then
     echo ""
     echo "=== [G3] QEMU-8089B End-to-End Smoke: Mode 1 Desktop (1024x600) + Mode 2 Setup (800x600) ==="
     python3 "$SUITE_DIR/test_g3_qemu_smoke.py" "$CAND_DIR"
+
+    echo ""
+    echo "=== [G4] QEMU-8089B 2-Boot GUI Installer (YLSETUP.EXE) + 5-Tab Control Center (YLPANEL.EXE) ==="
+    python3 "$SUITE_DIR/test_g4_gui_suite.py" "$CAND_DIR"
 fi
 
 echo ""

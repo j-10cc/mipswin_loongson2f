@@ -6,7 +6,7 @@
   - **北桥 / PCI 主桥**：`Bonito64` (`0x1fe00000` 寄存器空间，`0x1fe80000` PCI 配置窗口，PCI DMA 窗口基址 `0x80000000`)
   - **南桥**：AMD Geode `CS5536` (`00:0e.0` ISA/GPIO/8259 PIC，`00:0e.2` IDE，`00:0e.3` AC'97 音频，`00:0e.4` OHCI 1.1，`00:0e.5` EHCI 2.0)
   - **板载核心外设**：Silicon Motion `SM712` 显卡 (`00:08.0`, `1024×600` LCD)、Realtek `RTL8139D` 有线网卡 (`00:07.0`)、NEC `uPD720102` USB 2.0 控制器 (`00:09.0/1/2`)、Realtek `ALC203` AC'97 Codec、ENE `KB3310B` EC (`0x1fd00380`)、Realtek `RTS5158` (`0bda:0158`) USB SD 读卡器、Realtek `RTL8187B` (`0bda:8189` + `RTL8225z2`) 内置 USB 2.0 802.11b/g 无线网卡
-- **当前里程碑状态**：**M0、M1、M2（M2.1 有线网卡 + M2.2 音频 + M2.5 电源/EC）、M3（L1/L2 同色感知缓存，99% 同色 TLB 装填占比 + 全 PFN 一致性状态机）、M4（M4.1 OHCI/EHCI 双引擎 USB 栈 + M4.2 HID 无线复合键鼠与存储 + M4.3 板载 RTL8187B WPA2-PSK 无线网卡）已完成两轮发布前全栈审查加固、`G1`–`G3` 自动化门禁与逸珑 8089B 真机验收定稿。**
+- **当前里程碑状态**：**M0、M1、M2（M2.1 有线网卡 + M2.2 音频 + M2.5 电源/EC）、M3（L1/L2 同色感知缓存，99% 同色 TLB 装填占比 + 全 PFN 一致性状态机）、M4（M4.1 OHCI/EHCI 双引擎 USB 栈 + M4.2 HID 无线复合键鼠与存储 + M4.3 板载 RTL8187B WPA2-PSK 无线网卡）及 M5（原生 NT 3.51 图形驱动安装程序 `YLSETUP.EXE` + 五选项卡控制中心 `YLPANEL.EXE`）已全部完成两轮发布前全栈审查加固、`G1`–`G4` 自动化门禁与真机验收定稿。**
 
 ---
 
@@ -18,8 +18,8 @@
 |---|---|
 | `src/build-all.sh` | **唯一顶层可复现构建入口**：默认从源码完整重构建并更新 `release/nt351/`，亦支持 `--candidate-dir <dir>` 与 `--check-only` 无副作用构建自检（含可执行 ELF 段零 `0x00000000` 机器字门禁） |
 | `src/arc/` | 统一 ARC 引导固件、PMON2000 交接参数解析、Bonito64 / CS5536 VSA2 PCI 配置读写、SM712 板级初始化及 NT 内核/HAL 内存态热补丁（双中断路由、软关机、L1/L2 同色感知缓存、常驻 `IP7` 硬件看门狗）源码 |
-| `src/nt-toolchain/` | 纯 Python PE/COFF 构建器 (`build_nt_driver.py`、`pe.py`)、全部 NT 3.51 驱动/DLL/EXE C 源码、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 (`ntoskrnl.exe`、`hal.dll`、`ndis.sys`、`videoprt.sys`、`kernel32.dll`、`winmm.dll`) |
-| `src/tests/` | **配套 `G1`–`G3` 可复现验证套件与日志**（`run_all.sh`、`test_g1_g2_boot_cache.py`、`test_g2_*.c`、`test_g3_qemu_smoke.py`、`latest_gate_results.log`） |
+| `src/nt-toolchain/` | 纯 Python PE/COFF 构建器 (`build_nt_driver.py` 含 `.rsrc` 16 色图标生成、`pe.py`)、全部 NT 3.51 驱动/DLL/GUI/CLI C 源码、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 (`ntoskrnl.exe`、`hal.dll`、`ndis.sys`、`videoprt.sys`、`kernel32.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`、`comdlg32.dll`、`winmm.dll`) |
+| `src/tests/` | **配套 `G1`–`G4` 可复现验证套件与日志**（`run_all.sh`、`test_g1_g2_boot_cache.py`、`test_g2_*.c`、`test_g3_qemu_smoke.py`、`test_g4_gui_suite.py`、`latest_gate_results.log`） |
 | `release/nt351/` | **最终正式交付产物目录**（含 `Yeeloong8089B-NT351/` 发布目录、`Yeeloong8089B-NT351.zip` 真机部署压缩包与带符号表的 `nt8089b-debug.elf`） |
 | `tools/qemu-8089b/` & `tools/qemu-sm712/` | 基于 QEMU 10.0.13 的 8089B 仿真测试夹具（`Loongson-2F-8089B` 64-TLB 补丁、`Bonito` INT0/IP2 补丁、`SM712` `1024×600` 设备模型） |
 | `media/` | `desktop-nt351.qcow2`（已装好中文 NT 3.51 桌面的 QEMU 回归测试盘）与 `SM712-R7-SATA.img.gz`（8089B 中文文本安装源镜像） |
@@ -40,7 +40,9 @@
 | **M4.1 / M4.2** | `USB8089.SYS` | 内核总线+外设驱动 | `nt-toolchain/usb8089.c`, `usb8089_defs.h`, `usb8089_hcd.h`, `usb8089_hid.h`, `usb8089_msc.h` | `usb8089.json` (导出 5 个 URB API) | NEC + CS5536 EHCI 2.0 (IAA 门铃安全回收) / OHCI 1.1 (SOF 帧推进回收)、Hub、HID 键鼠、BOT 存储 (`S:/U:/V:`) |
 | **M4.1 / M4.2** | `USBCTL.EXE` | Win32 CLI | `nt-toolchain/usbctl.c` | `usbctl.json` | USB 拓扑/HID 诊断、`NT8089B.ELF` 看门狗查看 (`usbctl diag`)、EHCI/OHCI 在线切换、FAT32 写时复制传输（LFN 校验读取 + 严格 `8.3` 写入） |
 | **M4.3** | `RTL8187B.SYS` | NDIS 3.0 微端口 | `nt-toolchain/rtl8187b.c`, `rtl8187b_hw.h`, `rtl8187b_crypto.h` | `rtl8187b.json` (导入 `USB8089.SYS`) | 板载 `0bda:8189` RTL8187B + RTL8225z2 802.11b/g 无线驱动（Open / WEP / WPA2-PSK AES-CCMP + 标准 Group-TKIP + 48-bit 防重放 + EC 射频控制） |
-| **M4.3** | `WIFICTL.EXE` | Win32 CLI | `nt-toolchain/wifictl.c` | `wifictl.json` | 无线扫描、PBKDF2 密钥派生与连接（支持隐藏 SSID）、EC 射频开关与开机自动重连管理 |
+| **M4.3** | `CLI/WIFICTL.EXE` | Win32 CLI | `nt-toolchain/wifictl.c` | `wifictl.json` | 无线扫描、PBKDF2 密钥派生与连接（支持隐藏 SSID）、EC 射频开关与开机自动重连管理（归档于 `CLI/` 备用） |
+| **M5** | `YLSETUP.EXE` | Win32 GUI | `nt-toolchain/ylsetup.c`, `yl_win32_gui.h` | `ylsetup.json` (`--icon setup`) | **逸珑 8089B 驱动安装程序**：一键部署显示/音频/电源/USB/有线与无线网卡驱动（支持 `MoveFileW` 原子升级在用映像、`FlushFileBuffers` + `RegFlushKey` 即时落盘、NCPA 网卡绑定引导及 Unicode DDE 创建「逸珑 8089B」程序组） |
+| **M5** | `YLPANEL.EXE` | Win32 GUI | `nt-toolchain/ylpanel.c`, `ylpanel_backend.h`, `yl_win32_gui.h` | `ylpanel.json` (`--icon panel`) | **8089B 控制中心**：原生 NT 3.51 3D 五选项卡管理套件（`电源`、`无线网络`、`USB` 含点击总线状态查看挂载拓扑详情弹窗及双栏 FAT32/FAT16 传输、`音频`、`高级` 含同色缓存遥测/常驻 IP7 看门狗/USB 键鼠状态/EC 寄存器读写 Dump） |
 
 ---
 
@@ -123,7 +125,25 @@
 4. **M4.3 板载 Realtek RTL8187B 无线网卡与 WPA2-PSK 协议栈 (`RTL8187B.SYS` + `WIFICTL.EXE` + `OEMNADWL.INF`)**：
    - **硬件与射频层 (`rtl8187b_hw.h`)**：1:1 移植上游 Linux `rtl8187` 驱动对 `0bda:8189` + `RTL8225z2` 的初始化序列，通过跨驱动共享自旋锁联动 `KB3310B` EC `0xF4FA` 射频开关；`Rtl8187Halt` 通过 `ETHREAD` 对象引用等待工作线程确定性退出；
    - **密码学与 802.11i 协议层 (`rtl8187b_crypto.h`, `rtl8187b.c`)**：纯 C 实现 `WEP-40/104`、`AES-128-CCMP` 与符合 IEEE 802.11-2012 标准的混合路由器 `Group-TKIP` 接收解密（全 256 项 `g_tkip_sbox` 经 GF($2^8$) 独立推导核验含 `0xBC = 0xCAAF` `RR11`、修正 Phase-1 `u16` 奇偶索引、校验 `WEPSeed` 与 `GTK[16..23]` `Michael MIC`）；实施解密输出缓冲区容量边界检查、单播按 QoS TID / 组播按 KeyID 的 48-bit `PN/TSC` 防重放窗口、以及 `wifi_install_gtk_slot` 相同 GTK 重装幂等防重放水位保持（`RR10`）。
-   - **NDIS 3.0 与侧带控制**：向 `TCPIP.SYS` 暴露标准 `802.3` 以太网接口（通过 GBK+CRLF 编码的 `OEMNADWL.INF` 安装，支持 DHCP 与静态 IP，与 `RTL8139.SYS` 并存），同时在 `NdisMRegisterMiniport` 之后安全桥接 `DriverObject->MajorFunction` 暴露 `\\.\RTL8187B` 供 `WIFICTL.EXE` 交互，并支持在 `\Registry\Machine\System\CurrentControlSet\Services\Rtl8187b\Parameters\SavedProfile` 持久化配置实现冷启动自动重连。
+   - **NDIS 3.0 与侧带控制**：向 `TCPIP.SYS` 暴露标准 `802.3` 以太网接口（通过 GBK+CRLF 编码的 `OEMNADWL.INF` 安装，支持 DHCP 与静态 IP，与 `RTL8139.SYS` 并存），同时在 `NdisMRegisterMiniport` 之后安全桥接 `DriverObject->MajorFunction` 暴露 `\\.\RTL8187B` 供 `YLPANEL.EXE` / `CLI/WIFICTL.EXE` 交互，并支持在 `\Registry\Machine\System\CurrentControlSet\Services\Rtl8187b\Parameters\SavedProfile` 持久化配置实现冷启动自动重连。
+
+---
+
+### 2.5 阶段 M5：原生 Windows NT 3.51 图形驱动安装程序与 8089B 控制中心 (`YLSETUP.EXE` + `YLPANEL.EXE`)
+
+1. **工具链扩展 (`nt-toolchain/build_nt_driver.py`, `nt-toolchain/ref/*.dll`)**：
+   - 从原版中文 Windows NT 3.51 MIPS 系统镜像提取生成 `USER32.DLL`、`GDI32.DLL`、`ADVAPI32.DLL`、`COMDLG32.DLL` 纯导出符号参考库，并在 `build_nt_driver.py` 新增 `--icon {setup,panel}` PE32 `.rsrc` 32×32 16 色原生图标生成。
+2. **「逸珑 8089B 驱动安装程序」(`YLSETUP.EXE`, `nt-toolchain/ylsetup.c`)**：
+   - 原生 1995 NT 3.51 立体 3D 界面，支持一键勾选安装 `SM712` 显示驱动、`CS5536 AC'97` 音频驱动、`KB3310B` 电源与软关机驱动、`USB 1.1/2.0` 驱动、`RTL8139 + RTL8187B` 有线/无线网卡驱动，以及 `控制中心 + 程序组`；
+   - **安全原子升级与落盘保证**：覆盖已映射运行的 `.SYS` / `.DLL` 前先通过 `MoveFileW` + `MOVEFILE_DELAY_UNTIL_REBOOT` 将旧映像改名移开，规避 NT 3.51 活动 `ImageSectionObject` 截断新文件导致校验和不符，随后对所有目标文件与 `HKEY_LOCAL_MACHINE` 执行 `FlushFileBuffers` + `RegFlushKey`；
+   - **网卡 NCPA 引导与程序管理器群组**：自动预置 `%SystemRoot%\System32\OEMNADRL.INF` 与 `OEMNADWL.INF` 并提供「网络配置...」一键调起 `control.exe ncpa.cpl`；通过 Unicode DDE (`CP_WINUNICODE`) 向 `PROGMAN.EXE` 自动创建 **「逸珑 8089B」** 程序组及快捷图标（原命令行工具统一归档至 `CLI/` 备用）。
+3. **「8089B 控制中心」(`YLPANEL.EXE`, `nt-toolchain/ylpanel.c`, `ylpanel_backend.h`)**：
+   - 五选项卡集成全部配置与诊断能力：
+     - **`电源`**：AC/充电状态、电池电量分段条与 mAh、端电压/电流、CPU 温度、风扇状态、0–8 级背光调节，以及带确认保护的软关机断电与 EC 硬件重启；
+     - **`无线网络`**：硬件射频开关、后台线程 1–13 信道扫描、开放/WEP/WPA2-PSK（含隐藏网络）异步连接、开机自动重连配置保存与清除；
+     - **`USB`**：顶部总线状态栏（点击弹出 **「USB 总线控制器与挂载设备详情」** 树状拓扑窗口）、`EHCI+OHCI` / `OHCI 1.1` 模式切换（带卷缓存刷写门控）、「重新加载」、`S:/U:/V:` 槽位选择与安全弹出，以及复用 `RAW_LOCK` 双 FAT 事务回滚引擎的双栏 `FAT32/FAT16` 文件管理器；
+     - **`音频`**：ALC203 Codec 与 MME 状态、`IRQ` / 已播字节统计、440Hz+880Hz 内核蜂鸣测试，以及标准 `GetOpenFileNameW` WAV 文件异步播放、实时硬件 DMA 进度条与原地暂停/继续/停止；
+     - **`高级`**：整合龙芯 2F M3.2 同色感知缓存遥测、常驻 CPU `IP7` 硬件看门狗状态与顶部显存诊断横幅开关、USB 键鼠 HID 在线状态与原始 8 字节报告，以及带警告确认的 KB3310B EC 寄存器读写与 64 字节十六进制 Dump。
 
 ---
 
@@ -158,9 +178,9 @@
 供接手审查的 Agent 按模块核验：
 
 1. **可复现构建与一键门禁核验**：
-   - 运行 `./src/build-all.sh`，确认 `src/arc/` 与全部 12 个 PE 目标在 `-Wall -Wextra -Werror` 下零警告编译通过，`.reloc` 三组基址重定位自检与 `.pdata` 序言展开自检全部通过；
-   - 进入 `release/nt351/Yeeloong8089B-NT351/` 执行 `shasum -a 256 -c SHA256SUMS`，确认全部 25 个正式发布文件校验一致；
-   - 直接运行配套门禁套件 `./src/tests/run_all.sh --with-qemu`（约 40 秒），复核 `G1` 静态机器码门禁、`G2` 五组宿主/MIPS III 真机指令流单测（覆盖 `B01`–`B02`、`R01`–`R21`、`RR01`–`RR13`）及 `G3` QEMU-8089B 双模式（桌面 `1024×600` + 中文安装程序）端到端冒烟回归。
+   - 运行 `./src/build-all.sh`，确认 `src/arc/` 与全部 14 个 PE 目标在 `-Wall -Wextra -Werror` 下零警告编译通过，`.reloc` 三组基址重定位自检、`.pdata` 序言展开自检与 `.rsrc` 图标资源生成全部通过；
+   - 进入 `release/nt351/Yeeloong8089B-NT351/` 执行 `shasum -a 256 -c SHA256SUMS`，确认全部 21 个正式发布文件校验一致（根目录 `NT8089B.ELF`、`boot.cfg`、`YLSETUP.EXE`、`YLPANEL.EXE`、`README.txt`，各驱动目录与 `CLI/` 备用工具集）；
+   - 直接运行配套门禁套件 `./src/tests/run_all.sh --with-qemu`，复核 `G1` 静态机器码门禁、`G2` 五组宿主/MIPS III 真机指令流单测（覆盖 `B01`–`B02`、`R01`–`R21`、`RR01`–`RR13`）、`G3` QEMU-8089B 双模式（桌面 `1024×600` + 中文安装程序）冒烟回归，以及 `G4` 双阶段桌面 `YLSETUP.EXE` 一键安装、重启持久化「逸珑 8089B」程序组与 `YLPANEL.EXE` 五选项卡/USB 拓扑弹窗实机回归。
 2. **M0 / M3 引导与内核层 (`arc/`)**：
    - 检查 `arc/pmon-m0-boot.c`、`pmon-m0-entry.S`、`pmon-coherency-2f.c`：核对同色判断位掩码 `(va ^ pa) & 0x3000`、异色降级前的 `KSEG0` L1+L2 写回失效、以及 9 个 HAL 缓存函数的 L1->L2 顺序；
    - 检查 `arc/pmon-m2-hal.c` 与 `pmon-m0-diag.c`：核对 Bonito `IP6` / 8259 `IP2` 中断分发与 EOI 顺序、CS5536 `00:0e.4/5` 配置头缓存边界、以及 `IP7` 看门狗对 `KTRAP_FRAME + 0x114` `OldIrql` 的读取与 `2 MiB` 内显存横幅绘制边界。

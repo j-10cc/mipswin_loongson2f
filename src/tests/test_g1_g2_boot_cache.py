@@ -347,28 +347,36 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
     zp_words = [cpu.rd32(zp_va + off) for off in range(0, max(zp_sz, 64), 4)]
     assert reclaim_jal in zp_words or reclaim_j in zp_words
 
-    # 1e. Verify KSEG0 DMA cache flush ops & PE imports across candidate SYS/DLL/EXE
+    # 1e. Verify KSEG0 DMA cache flush ops, .rsrc icons & PE imports across all SYS/DLL/EXE
     pe_targets = [
-        ("M1_Display/SM712.SYS", False, False),
-        ("M2_Ethernet_RTL8139/RTL8139.SYS", True, False),
-        ("M2_Audio_CS5536AC/CS5536AC.SYS", True, False),
-        ("M2_Audio_CS5536AC/CS5536AC.DLL", False, False),
-        ("M25_Power_KB3310B/YLPOWER.SYS", False, False),
-        ("M4_USB/USB8089.SYS", True, True),
-        ("M4_USB/USBCTL.EXE", False, False),
-        ("M4_WiFi_RTL8187B/RTL8187B.SYS", False, False),
-        ("M4_WiFi_RTL8187B/WIFICTL.EXE", False, False),
+        ("YLSETUP.EXE", False, False, True),
+        ("YLPANEL.EXE", False, False, True),
+        ("M1_Display/SM712.SYS", False, False, False),
+        ("M2_Ethernet_RTL8139/RTL8139.SYS", True, False, False),
+        ("M2_Audio_CS5536AC/CS5536AC.SYS", True, False, False),
+        ("M2_Audio_CS5536AC/CS5536AC.DLL", False, False, False),
+        ("M25_Power_KB3310B/YLPOWER.SYS", False, False, False),
+        ("M4_USB/USB8089.SYS", True, True, False),
+        ("M4_WiFi_RTL8187B/RTL8187B.SYS", False, False, False),
+        ("CLI/ACTEST.EXE", False, False, False),
+        ("CLI/WAVTEST.EXE", False, False, False),
+        ("CLI/ECCTL.EXE", False, False, False),
+        ("CLI/USBCTL.EXE", False, False, False),
+        ("CLI/WIFICTL.EXE", False, False, False),
     ]
-    for rel, need_dma_flush, need_kesync in pe_targets:
+    for rel, need_dma_flush, need_kesync, need_rsrc in pe_targets:
         raw = (CAND_PKG / rel).read_bytes()
         pe_off, = struct.unpack_from("<I", raw, 0x3C)
         nsec, = struct.unpack_from("<H", raw, pe_off + 6)
         optsz, = struct.unpack_from("<H", raw, pe_off + 20)
         opt = pe_off + 24
+        rsrc_rva, rsrc_sz = struct.unpack_from("<II", raw, opt + 96 + 2 * 8)
         exc_rva, exc_sz = struct.unpack_from("<II", raw, opt + 96 + 3 * 8)
         rel_rva, rel_sz = struct.unpack_from("<II", raw, opt + 96 + 5 * 8)
         assert exc_rva != 0 and exc_sz != 0, f"Missing .pdata in {rel}"
         assert rel_rva != 0 and rel_sz != 0, f"Missing .reloc in {rel}"
+        if need_rsrc:
+            assert rsrc_rva != 0 and rsrc_sz >= 0x390, f"Missing .rsrc icon directory in {rel}"
         assert b"KeSynchronizeExecution\x00" not in raw, f"Forbidden Loongson-2F BTB-hazard KeSynchronizeExecution import in {rel}"
         _, vsz, _, rawsz, rawoff = struct.unpack_from("<8sIIII", raw, opt + optsz)
         words = [struct.unpack_from("<I", raw, rawoff + i)[0] for i in range(0, min(vsz, rawsz) & ~3, 4)]

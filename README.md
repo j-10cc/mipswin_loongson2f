@@ -11,16 +11,17 @@
 - **M3 龙芯 2F 缓存加速**：启用 64 KiB 4-way L1 I/D + 512 KiB 4-way L2 Write-Back 缓存，实现全路径同色感知 TLB 与全 PFN 无缓存一致性状态机（桌面负载同色装填占比约 **99%**）。
 - **M4.1 + M4.2 USB 1.1/2.0 协议栈与外设 (`USB8089.SYS` + `USBCTL.EXE`)**：原生支持 NEC `uPD720102` 与南桥 `CS5536` 两组 **EHCI 2.0 + OHCI 1.1** 控制器及外接 Hub、有线/2.4GHz 无线复合 HID 键鼠、板载 `0bda:0158` SD 读卡器（`S:`）与双外接 U 盘（`U:` / `V:`）热插拔，以及大容量 `FAT32` 写时复制回滚传输工具 `USBCTL.EXE`。
 - **M4.3 板载 Realtek RTL8187B 无线网卡 (`RTL8187B.SYS` + `WIFICTL.EXE`)**：驱动机身内置 `0bda:8189` + `RTL8225z2` NDIS 3.0 802.11b/g 无线网卡，支持开放网络（含隐藏 SSID）、WEP-40/104、WPA2-PSK (`AES-CCMP` + 标准 `Group-TKIP` + 48-bit 防重放)、EC 射频开关与开机自动重连。
+- **M5 原生 OEM 图形化配套工具集 (`YLSETUP.EXE` + `YLPANEL.EXE`)**：采用 Windows NT 3.51 经典原生 3D 界面设计，提供一键图形化驱动安装程序 **「逸珑 8089B 驱动安装程序」(`YLSETUP.EXE`)**（一次性完成全部驱动安装、网卡 NCPA 引导与程序管理器 **「逸珑 8089B」** 程序组创建）与五选项卡 **「8089B 控制中心」(`YLPANEL.EXE`)**（集成电源/背光、无线网络、USB 总线拓扑详情与双栏 FAT32 存储管理、MME 音频测试，以及同色缓存遥测/看门狗/HID/EC 寄存器高级诊断；原 CLI 工具统一归档至 `CLI/` 子目录备用）。
 
 ## 仓库目录结构
 
 ```text
 .
 ├── src/
-│   ├── build-all.sh             # 一键全量可复现构建脚本（生成 NT8089B.ELF + 12 个驱动/工具并打包至 release/nt351/）
+│   ├── build-all.sh             # 一键全量可复现构建脚本（生成 NT8089B.ELF + 14 个驱动/GUI/CLI 产物并打包至 release/nt351/）
 │   ├── arc/                     # M0/M2/M3/M4 统一 ARC 引导器、PMON 交接、HAL 总线扩展与龙芯 2F 缓存/TLB 源码
-│   ├── nt-toolchain/            # NT 3.51 MIPS PE 构建器、全套驱动/DLL/EXE 源码、导入规范与参考库
-│   └── tests/                   # 配套 G1–G3 自动化回归测试套件（MIPS III 机器码单测、宿主驱动单测、QEMU 冒烟）
+│   ├── nt-toolchain/            # NT 3.51 MIPS PE 构建器（含 .rsrc 图标资源生成）、全套驱动/DLL/GUI/CLI 源码与参考导入库
+│   └── tests/                   # 配套 G1–G4 自动化回归测试套件（MIPS III 机器码单测、宿主驱动单测、QEMU 冒烟与双阶段 GUI 验收）
 ├── docs/                        # 完整项目交接文档 (PROJECT_HANDOFF.md)、硬件寄存器基线、路线图与发布审查记录
 ├── release/
 │   └── nt351/                   # 最终交付产物目录（Yeeloong8089B-NT351/、Yeeloong8089B-NT351.zip、nt8089b-debug.elf）
@@ -33,9 +34,9 @@
 ## 构建与回归测试
 
 ```bash
-# 从源码完整重构建全部固件、驱动并更新 release/nt351/
+# 从源码完整重构建全部固件、驱动、GUI 工具并更新 release/nt351/
 ./src/build-all.sh
 
-# 运行全套 G1–G3 静态、机器码/宿主单测与 QEMU 双模式端到端冒烟验证
+# 运行全套 G1–G4 静态、机器码/宿主单测、QEMU 双模式冒烟与双阶段 GUI 安装/控制中心回归
 ./src/tests/run_all.sh --with-qemu
 ```
