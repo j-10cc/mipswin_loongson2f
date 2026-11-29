@@ -1,0 +1,43 @@
+{
+  "version": "0.1",
+  "target": "Windows NT Workstation 4.0 MIPS",
+  "native_runtime_validation": "PASS: native NT4 MIPS Unicode/CP936 rendering, Notepad, reboot persistence and removal",
+  "scope": "Simplified Chinese Unicode and explicit CP936 display; English UI retained",
+  "font_source": "https://archive.org/details/sc_winnt_4.0_wks",
+  "font_processing": "TTC split into two TTFs; raw tables identical except head.checkSumAdjustment",
+  "nls_source": "https://archive.org/details/microsoft-windows-nt-workstation-4.0-69401",
+  "files": {
+    "C_936.NLS": {
+      "size": 196642,
+      "sha256": "cedaaebbbfbd8fe7c8c3a7b701a962da29731606247e9633efd3d82a0da19be2"
+    },
+    "NSIMSUN.TTF": {
+      "size": 8609424,
+      "sha256": "f647054d637d340fb3ff392103f306a58c4e9a0359dd1d82a425651499baf43c"
+    },
+    "README.TXT": {
+      "size": 3541,
+      "sha256": "57858e2b110d5160150b219dbe9be1e69b941021222856e3433e0bd468569434"
+    },
+    "SIMSUN.TTF": {
+      "size": 8609404,
+      "sha256": "b7819516e3df5f99b437380795f47b9acf57f388492bd2f7ec4ad981e65e5e0a"
+    },
+    "TEST-GBK.TXT": {
+      "size": 115,
+      "sha256": "ced8e41e1b0f9f8c8d1e9b3149677bb2a7fcd601e9eea4886e568a75976a6d59"
+    },
+    "TEST-U.TXT": {
+      "size": 180,
+      "sha256": "eb89b27d10c81fb2569d387a008340ae6312b9ae9a8dd369df74317533518b28"
+    },
+    "ZHSETUP.EXE": {
+      "size": 33792,
+      "sha256": "c02daa5c792993bfc57ccc8f5efc3b8c1606f75799d7406ec84221d019bbc19e"
+    },
+    "ZHTEST.EXE": {
+      "size": 11776,
+      "sha256": "908af6cb25d1f7ea10ccfee451e9e57f348596f9212731c1d459e294fbe0528e"
+    }
+  }
+}

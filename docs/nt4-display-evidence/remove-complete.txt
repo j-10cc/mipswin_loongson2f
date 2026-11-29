@@ -1,0 +1,1 @@
+Removed package-owned files and registrations. Existing items were preserved.

@@ -1,0 +1,71 @@
+SimSun data/registration: MISSING or DIFFERENT
+NSimSun data/registration: MISSING or DIFFERENT
+CP936 data/registration: MISSING or DIFFERENT
+Default ANSI code page: 1252 (not changed by this package)
+No package transaction found; nothing removed.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+Already installed; checking existing installation.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+Usage: ZHSETUP install | status | remove
+Removed package-owned files and registrations. Existing items were preserved.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+Removed package-owned files and registrations. Existing items were preserved.
+ERROR: Registry mapping conflicts with package; nothing changed
+ERROR: Copy failed; run remove. Partial files require inspection before cleanup
+ERROR: Installed file changed; preserve it
+Removed package-owned files and registrations. Existing items were preserved.
+ERROR: GDI did not load a font; run ZHSETUP remove
+Incomplete installation/removal. Run ZHSETUP remove, then retry.
+Removed package-owned files and registrations. Existing items were preserved.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+ERROR: Cannot inspect owned file; preserve ownership record
+Removed package-owned files and registrations. Existing items were preserved.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+Pending removal: /tmp/nt4zh-policy.qe1zIF/win\Fonts\YLCHS01.TTF (Win32 32)
+Close applications, restart Windows, then run ZHSETUP remove again.
+Removed package-owned files and registrations. Existing items were preserved.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+Removed package-owned files and registrations. Existing items were preserved.
+Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
+Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
+SimSun data/registration: OK
+NSimSun data/registration: OK
+CP936 data/registration: OK
+Default ANSI code page: 1252 (not changed by this package)
+ERROR: Installed file changed; preserve it
+Removed package-owned files and registrations. Existing items were preserved.
+No package transaction found; nothing removed.
+Usage: ZHSETUP install | status | remove
+PASS: installer transaction/ownership host tests (not NT4 runtime)

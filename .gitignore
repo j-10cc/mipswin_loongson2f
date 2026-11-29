@@ -9,12 +9,11 @@
 /media/*.img.gz
 /tools/qemu-8089b/bin/
 /media/nt4/*.iso
+/media/nt4/*.raw
+/media/nt4/*.img
 /media/nt4/*.part*
 /media/nt4/extracted/
 /media/nt4/zh-display-prep/
 /tools/nt4/__pycache__/
 /media/nt4/test-vm/
 /tools/nt4/build/
-/release/NT4-MIPS-Chinese-Display/
-/release/NT4-MIPS-Chinese-Display.zip
-/release/NT4-MIPS-Chinese-Display.iso

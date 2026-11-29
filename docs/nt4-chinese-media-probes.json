@@ -1,0 +1,886 @@
+[
+  {
+    "id": "sc_winnt_4.0_wks",
+    "title": "Windows NT Workstation 4.0 (Chinese)",
+    "url": "https://archive.org/download/sc_winnt_4.0_wks/sc_winnt_4.0_wks.iso",
+    "archive_file_metadata": {
+      "name": "sc_winnt_4.0_wks.iso",
+      "size": "592429056",
+      "sha1": "5542b60a4d2d8d8934baa4493c14d22ce73fcf3e",
+      "md5": "3edfbe8fadd892d7108c5aebb9fb484e",
+      "format": "ISO Image"
+    },
+    "volume_id": "NTWKS40XT",
+    "root": [
+      {
+        "name": "ALPHA",
+        "extent": 28,
+        "size": 113098,
+        "directory": true
+      },
+      {
+        "name": "AUTORUN.INF",
+        "extent": 719,
+        "size": 137,
+        "directory": false
+      },
+      {
+        "name": "CDROM_W.40",
+        "extent": 720,
+        "size": 6,
+        "directory": false
+      },
+      {
+        "name": "DRVLIB",
+        "extent": 84,
+        "size": 542,
+        "directory": true
+      },
+      {
+        "name": "I386",
+        "extent": 85,
+        "size": 119104,
+        "directory": true
+      },
+      {
+        "name": "LANGPACK",
+        "extent": 144,
+        "size": 3002,
+        "directory": true
+      },
+      {
+        "name": "PPC",
+        "extent": 146,
+        "size": 112566,
+        "directory": true
+      },
+      {
+        "name": "SUPPORT",
+        "extent": 201,
+        "size": 394,
+        "directory": true
+      }
+    ],
+    "directories": {
+      "ALPHA": {
+        "entry_count": 2513,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6674,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 31903,
+            "size": 361984,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 33368,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 35971,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 41529,
+            "size": 141756,
+            "directory": false
+          }
+        ]
+      },
+      "I386": {
+        "entry_count": 2648,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6674,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 69935,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 72536,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 77230,
+            "size": 143197,
+            "directory": false
+          }
+        ]
+      },
+      "LANGPACK": {
+        "entry_count": 67,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6674,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "TCHINESE.INF",
+            "extent": 93648,
+            "size": 1127,
+            "directory": false
+          }
+        ]
+      },
+      "PPC": {
+        "entry_count": 2502,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6674,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 112195,
+            "size": 410624,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 69935,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 72536,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 114509,
+            "size": 140725,
+            "directory": false
+          }
+        ]
+      }
+    },
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 1048576,
+        "sha256": "7ec7a7a9c3c4f9b8edb5d724c78009861996f7db2d510c1a23341596ca79df90",
+        "content_range": "bytes 0-1048575/592429056"
+      }
+    ],
+    "verification": "HTTP-range metadata inspection only; complete ISO not downloaded or hashed"
+  },
+  {
+    "id": "WinNTWorkstation40CHT",
+    "title": "Windows NT Workstation 4.0 (Trad. Chinese)",
+    "url": "https://archive.org/download/WinNTWorkstation40CHT/Windows%20NT%204%20%E5%B7%A5%E4%BD%9C%E7%AB%99.iso",
+    "archive_file_metadata": {
+      "name": "Windows NT 4 工作站.iso",
+      "size": "669878272",
+      "sha1": "e731d6e6c7d2749d5cba714bdb0d2abeff46c01e",
+      "md5": "f9d2b8f5fc901d165fedf32a65c60c54",
+      "format": "ISO Image"
+    },
+    "volume_id": "NTWKS40CHT",
+    "root": [
+      {
+        "name": "ALPHA",
+        "extent": 29,
+        "size": 114688,
+        "directory": true
+      },
+      {
+        "name": "AUTORUN.INF",
+        "extent": 729,
+        "size": 137,
+        "directory": false
+      },
+      {
+        "name": "CDROM_W.40",
+        "extent": 730,
+        "size": 6,
+        "directory": false
+      },
+      {
+        "name": "DRVLIB",
+        "extent": 116,
+        "size": 2048,
+        "directory": true
+      },
+      {
+        "name": "I386",
+        "extent": 356,
+        "size": 120832,
+        "directory": true
+      },
+      {
+        "name": "LANGPACK",
+        "extent": 538,
+        "size": 4096,
+        "directory": true
+      },
+      {
+        "name": "PPC",
+        "extent": 540,
+        "size": 114688,
+        "directory": true
+      },
+      {
+        "name": "SUPPORT",
+        "extent": 631,
+        "size": 2048,
+        "directory": true
+      }
+    ],
+    "directories": {
+      "ALPHA": {
+        "entry_count": 2521,
+        "selected_entries": [
+          {
+            "name": "SETUPLDR",
+            "extent": 55930,
+            "size": 355840,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 61550,
+            "size": 142129,
+            "directory": false
+          }
+        ]
+      },
+      "I386": {
+        "entry_count": 2657,
+        "selected_entries": [
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 90727,
+            "size": 143597,
+            "directory": false
+          }
+        ]
+      },
+      "LANGPACK": {
+        "entry_count": 67,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 96291,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "TCHINESE.INF",
+            "extent": 106947,
+            "size": 1127,
+            "directory": false
+          }
+        ]
+      },
+      "PPC": {
+        "entry_count": 2510,
+        "selected_entries": [
+          {
+            "name": "SETUPLDR",
+            "extent": 125657,
+            "size": 401920,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 128068,
+            "size": 141098,
+            "directory": false
+          }
+        ]
+      }
+    },
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 1048576,
+        "sha256": "6f3c45f8fdb31db253f50bd38aa91ab10e4d21964f88795197f1e0b7239cf37b",
+        "content_range": "bytes 0-1048575/669878272"
+      },
+      {
+        "offset": 1101824,
+        "length": 4096,
+        "sha256": "380d9eb8d9c9672391bdc7f9fb0c46799d282f1d9b58195a6e55ba4c84bfa070",
+        "content_range": "bytes 1101824-1105919/669878272"
+      },
+      {
+        "offset": 1105920,
+        "length": 114688,
+        "sha256": "ecc3db92ed56ddbbc82bfdc43482f5903d80988719371fc39eb17c97f06242d5",
+        "content_range": "bytes 1105920-1220607/669878272"
+      }
+    ],
+    "verification": "HTTP-range metadata inspection only; complete ISO not downloaded or hashed"
+  },
+  {
+    "id": "windows-nt-4.0-pc",
+    "title": "Windows NT 4.0 Pan-Chinese (Windows NT 4.0 大中華版)",
+    "url": "https://archive.org/download/windows-nt-4.0-pc/Windows%20NT%204.0%20PC.iso",
+    "archive_file_metadata": {
+      "name": "Windows NT 4.0 PC.iso",
+      "size": "574853120",
+      "sha1": "1d48043360eaab5055fae06823d63a6836f463e2",
+      "md5": "f6d9f7ac3f583629dbbe28a1f1a9301f",
+      "format": "ISO Image"
+    },
+    "volume_id": "NTWKS40PC",
+    "root": [
+      {
+        "name": "ALPHA",
+        "extent": 28,
+        "size": 112868,
+        "directory": true
+      },
+      {
+        "name": "AUTORUN.INF",
+        "extent": 719,
+        "size": 137,
+        "directory": false
+      },
+      {
+        "name": "CDROM_W.40",
+        "extent": 720,
+        "size": 6,
+        "directory": false
+      },
+      {
+        "name": "DRVLIB",
+        "extent": 84,
+        "size": 542,
+        "directory": true
+      },
+      {
+        "name": "I386",
+        "extent": 85,
+        "size": 118920,
+        "directory": true
+      },
+      {
+        "name": "LANGPACK",
+        "extent": 144,
+        "size": 3002,
+        "directory": true
+      },
+      {
+        "name": "PPC",
+        "extent": 146,
+        "size": 112346,
+        "directory": true
+      },
+      {
+        "name": "SUPPORT",
+        "extent": 201,
+        "size": 394,
+        "directory": true
+      }
+    ],
+    "directories": {
+      "ALPHA": {
+        "entry_count": 2506,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6392,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 33832,
+            "size": 350208,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 34601,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 36441,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 41978,
+            "size": 140182,
+            "directory": false
+          }
+        ]
+      },
+      "I386": {
+        "entry_count": 2639,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6392,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 34601,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 36441,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 70417,
+            "size": 141732,
+            "directory": false
+          }
+        ]
+      },
+      "LANGPACK": {
+        "entry_count": 67,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 75380,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "TCHINESE.INF",
+            "extent": 86133,
+            "size": 1127,
+            "directory": false
+          }
+        ]
+      },
+      "PPC": {
+        "entry_count": 2493,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 6392,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 104086,
+            "size": 408064,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 34601,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 36441,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 106383,
+            "size": 139151,
+            "directory": false
+          }
+        ]
+      }
+    },
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 1048576,
+        "sha256": "7d30ade68969cd8fd4de66066dd5a1f36cc54c980806380ca8b60d9542540e9a",
+        "content_range": "bytes 0-1048575/574853120"
+      }
+    ],
+    "verification": "HTTP-range metadata inspection only; complete ISO not downloaded or hashed"
+  },
+  {
+    "id": "sc_winnt_4.0_svr",
+    "title": "Windows NT Server 4.0 (Chinese)",
+    "url": "https://archive.org/download/sc_winnt_4.0_svr/sc_winnt_4.0_svr.iso",
+    "archive_file_metadata": {
+      "name": "sc_winnt_4.0_svr.iso",
+      "size": "676548608",
+      "sha1": "baa6612a833bc364077048497a95b8456cd9cc81",
+      "md5": "1864cd57b320c1e7c2c1157f4bf1a16d",
+      "format": "ISO Image"
+    },
+    "volume_id": "NTSRV40XT",
+    "root": [
+      {
+        "name": "ALPHA",
+        "extent": 33,
+        "size": 117652,
+        "directory": true
+      },
+      {
+        "name": "AUTORUN.INF",
+        "extent": 1128,
+        "size": 137,
+        "directory": false
+      },
+      {
+        "name": "CDROM_S.40",
+        "extent": 1129,
+        "size": 6,
+        "directory": false
+      },
+      {
+        "name": "CLIENTS",
+        "extent": 91,
+        "size": 516,
+        "directory": true
+      },
+      {
+        "name": "DRVLIB",
+        "extent": 92,
+        "size": 542,
+        "directory": true
+      },
+      {
+        "name": "I386",
+        "extent": 93,
+        "size": 123752,
+        "directory": true
+      },
+      {
+        "name": "LANGPACK",
+        "extent": 154,
+        "size": 3002,
+        "directory": true
+      },
+      {
+        "name": "PPC",
+        "extent": 156,
+        "size": 117194,
+        "directory": true
+      },
+      {
+        "name": "SUPPORT",
+        "extent": 214,
+        "size": 434,
+        "directory": true
+      }
+    ],
+    "directories": {
+      "ALPHA": {
+        "entry_count": 2612,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 7169,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 33656,
+            "size": 361984,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 35542,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 38145,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 43800,
+            "size": 144788,
+            "directory": false
+          }
+        ]
+      },
+      "I386": {
+        "entry_count": 2746,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 7169,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 73581,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 76182,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 80920,
+            "size": 146197,
+            "directory": false
+          }
+        ]
+      },
+      "LANGPACK": {
+        "entry_count": 67,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 7169,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "TCHINESE.INF",
+            "extent": 97630,
+            "size": 1127,
+            "directory": false
+          }
+        ]
+      },
+      "PPC": {
+        "entry_count": 2601,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 7169,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "SETUPLDR",
+            "extent": 117224,
+            "size": 410624,
+            "directory": false
+          },
+          {
+            "name": "SIMHEI.TT_",
+            "extent": 73581,
+            "size": 3754552,
+            "directory": false
+          },
+          {
+            "name": "SIMSUN.TT_",
+            "extent": 76182,
+            "size": 4733299,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 119913,
+            "size": 143756,
+            "directory": false
+          }
+        ]
+      }
+    },
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 1048576,
+        "sha256": "d4212a6f741cd50883d93fde5b81c782520f8b197d2826eb1f819defd282e24a",
+        "content_range": "bytes 0-1048575/676548608"
+      }
+    ],
+    "verification": "HTTP-range metadata inspection only; complete ISO not downloaded or hashed"
+  },
+  {
+    "id": "WinNTServer40CHT",
+    "title": "Windows NT Server 4.0 (Trad. Chinese)",
+    "url": "https://archive.org/download/WinNTServer40CHT/Windows%20NT%204%20%E4%BC%BA%E6%9C%8D%E5%99%A8.iso",
+    "archive_file_metadata": {
+      "name": "Windows NT 4 伺服器.iso",
+      "size": "756891648",
+      "sha1": "7c34b2e745efdb2079c14abe81f62ba5770b8c4f",
+      "md5": "c0b72910e97d040374784a6a3a6e8bd1",
+      "format": "ISO Image"
+    },
+    "volume_id": "NTSRV40ZH",
+    "root": [
+      {
+        "name": "ALPHA",
+        "extent": 33,
+        "size": 118784,
+        "directory": true
+      },
+      {
+        "name": "AUTORUN.INF",
+        "extent": 1131,
+        "size": 137,
+        "directory": false
+      },
+      {
+        "name": "CDROM_S.40",
+        "extent": 1132,
+        "size": 6,
+        "directory": false
+      },
+      {
+        "name": "CLIENTS",
+        "extent": 125,
+        "size": 2048,
+        "directory": true
+      },
+      {
+        "name": "DRVLIB",
+        "extent": 506,
+        "size": 2048,
+        "directory": true
+      },
+      {
+        "name": "I386",
+        "extent": 746,
+        "size": 124928,
+        "directory": true
+      },
+      {
+        "name": "LANGPACK",
+        "extent": 933,
+        "size": 4096,
+        "directory": true
+      },
+      {
+        "name": "PPC",
+        "extent": 935,
+        "size": 118784,
+        "directory": true
+      },
+      {
+        "name": "SUPPORT",
+        "extent": 1031,
+        "size": 2048,
+        "directory": true
+      }
+    ],
+    "directories": {
+      "ALPHA": {
+        "entry_count": 2620,
+        "selected_entries": [
+          {
+            "name": "SETUPLDR",
+            "extent": 57949,
+            "size": 355840,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 64222,
+            "size": 145180,
+            "directory": false
+          }
+        ]
+      },
+      "I386": {
+        "entry_count": 2756,
+        "selected_entries": [
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 94982,
+            "size": 146648,
+            "directory": false
+          }
+        ]
+      },
+      "LANGPACK": {
+        "entry_count": 67,
+        "selected_entries": [
+          {
+            "name": "C_936.NLS",
+            "extent": 100837,
+            "size": 196642,
+            "directory": false
+          },
+          {
+            "name": "TCHINESE.INF",
+            "extent": 111493,
+            "size": 1127,
+            "directory": false
+          }
+        ]
+      },
+      "PPC": {
+        "entry_count": 2609,
+        "selected_entries": [
+          {
+            "name": "SETUPLDR",
+            "extent": 131248,
+            "size": 401920,
+            "directory": false
+          },
+          {
+            "name": "TXTSETUP.SIF",
+            "extent": 134034,
+            "size": 144149,
+            "directory": false
+          }
+        ]
+      }
+    },
+    "ranges": [
+      {
+        "offset": 0,
+        "length": 1048576,
+        "sha256": "e459513371cbf8e26c8162052c8079d51716e9ece2838311f93d079c8e0abf9d",
+        "content_range": "bytes 0-1048575/756891648"
+      },
+      {
+        "offset": 1527808,
+        "length": 124928,
+        "sha256": "b6f1cb3208cc9efb0a67678fd00ec5ac4d2029146a432bfa3d12de3b63419ead",
+        "content_range": "bytes 1527808-1652735/756891648"
+      },
+      {
+        "offset": 1910784,
+        "length": 4096,
+        "sha256": "80f379e19bfae399498342898450e437a30c683a2ce387c559c5ebd2a93e4382",
+        "content_range": "bytes 1910784-1914879/756891648"
+      },
+      {
+        "offset": 1914880,
+        "length": 118784,
+        "sha256": "ba30681cbac1bd4253a79d1fe816731bfa936fcaf734b752019ecf12080aa4e9",
+        "content_range": "bytes 1914880-2033663/756891648"
+      }
+    ],
+    "verification": "HTTP-range metadata inspection only; complete ISO not downloaded or hashed"
+  }
+]

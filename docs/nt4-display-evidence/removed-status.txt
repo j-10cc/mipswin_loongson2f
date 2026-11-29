@@ -1,0 +1,4 @@
+SimSun data/registration: MISSING or DIFFERENT
+NSimSun data/registration: MISSING or DIFFERENT
+CP936 data/registration: MISSING or DIFFERENT
+Default ANSI code page: 1252 (not changed by this package)

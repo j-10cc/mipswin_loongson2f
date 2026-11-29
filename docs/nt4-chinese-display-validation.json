@@ -1,0 +1,147 @@
+{
+  "version": "0.1",
+  "nt4_runtime": "PASS: native NT4 MIPS Unicode/CP936 rendering, Notepad, reboot persistence and removal",
+  "static_package_checks": "PASS",
+  "host_installer_policy_tests": "PASS",
+  "host_tests": [
+    "install/remove",
+    "idempotent reinstall/remove",
+    "preserve shared NLS",
+    "reject conflicting mapping",
+    "retain partial-copy ownership",
+    "recover GDI load failure",
+    "preserve ownership after access failure",
+    "refuse deletion of modified files",
+    "trailing whitespace/redirection",
+    "unregister all resources before deleting locked files",
+    "clear read-only attribute only on owned payload"
+  ],
+  "pe": {
+    "ZHSETUP.EXE": {
+      "machine": "0x0166",
+      "subsystem": 3,
+      "checksum_valid": true,
+      "imports_resolved_against_nt4": {
+        "KERNEL32.DLL": [
+          "CloseHandle",
+          "CopyFileA",
+          "CreateFileA",
+          "CreateMutexA",
+          "DeleteFileA",
+          "ExitProcess",
+          "FlushFileBuffers",
+          "GetACP",
+          "GetCommandLineA",
+          "GetFileAttributesA",
+          "GetLastError",
+          "GetModuleFileNameA",
+          "GetModuleHandleA",
+          "GetStdHandle",
+          "GetSystemDirectoryA",
+          "GetVersionExA",
+          "GetWindowsDirectoryA",
+          "IsValidCodePage",
+          "MoveFileExA",
+          "MultiByteToWideChar",
+          "ReadFile",
+          "SetFileAttributesA",
+          "WideCharToMultiByte",
+          "WriteFile"
+        ],
+        "ADVAPI32.DLL": [
+          "RegCloseKey",
+          "RegDeleteValueA",
+          "RegFlushKey",
+          "RegOpenKeyExA",
+          "RegQueryValueExA",
+          "RegSetValueExA"
+        ],
+        "GDI32.DLL": [
+          "AddFontResourceA",
+          "RemoveFontResourceA"
+        ],
+        "USER32.DLL": [
+          "PostMessageA"
+        ]
+      }
+    },
+    "ZHTEST.EXE": {
+      "machine": "0x0166",
+      "subsystem": 2,
+      "checksum_valid": true,
+      "imports_resolved_against_nt4": {
+        "KERNEL32.DLL": [
+          "CloseHandle",
+          "CopyFileA",
+          "CreateFileA",
+          "CreateMutexA",
+          "DeleteFileA",
+          "ExitProcess",
+          "FlushFileBuffers",
+          "GetACP",
+          "GetCommandLineA",
+          "GetFileAttributesA",
+          "GetLastError",
+          "GetModuleFileNameA",
+          "GetModuleHandleA",
+          "GetStdHandle",
+          "GetSystemDirectoryA",
+          "GetTempPathA",
+          "GetVersionExA",
+          "GetWindowsDirectoryA",
+          "IsValidCodePage",
+          "MoveFileExA",
+          "MultiByteToWideChar",
+          "ReadFile",
+          "SetFileAttributesA",
+          "WideCharToMultiByte",
+          "WriteFile"
+        ],
+        "ADVAPI32.DLL": [
+          "RegCloseKey",
+          "RegDeleteValueA",
+          "RegFlushKey",
+          "RegOpenKeyExA",
+          "RegQueryValueExA",
+          "RegSetValueExA"
+        ],
+        "GDI32.DLL": [
+          "AddFontResourceA",
+          "CreateFontW",
+          "DeleteObject",
+          "GetTextFaceW",
+          "RemoveFontResourceA",
+          "SelectObject",
+          "SetBkMode",
+          "TextOutA",
+          "TextOutW"
+        ],
+        "USER32.DLL": [
+          "BeginPaint",
+          "CreateWindowExA",
+          "DefWindowProcA",
+          "DispatchMessageA",
+          "EndPaint",
+          "GetMessageA",
+          "LoadCursorA",
+          "PostMessageA",
+          "PostQuitMessage",
+          "RegisterClassA",
+          "ShowWindow",
+          "TranslateMessage",
+          "UpdateWindow"
+        ]
+      }
+    }
+  },
+  "artifacts": {
+    ".zip": {
+      "size": 9577751,
+      "sha256": "0839859f521783b3d0e6b95fb40ff3cd6fc67ff686eeaefe3f7a8e611716821f"
+    },
+    ".iso": {
+      "size": 17524736,
+      "sha256": "2ecc6889d5296b7a4069ddf57d2920f810b195d0f09f915f9768f24d7f1bb4e7"
+    }
+  }
+}

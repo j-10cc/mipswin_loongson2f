@@ -1,0 +1,114 @@
+# Standalone Lemote Yeeloong 8089B Windows NT 4.0 MIPS ARC Bootloader (NT4-8089B.ELF) Makefile
+# Leaves arc/Makefile and arc/build (NT 3.51) 100% untouched.
+CROSS_COMPILE ?= mipsel-linux-gnu-
+
+PMON_FLAGS    = -EL -march=mips3 -mabi=32 -msoft-float -G0 -mno-abicalls -fno-pic -fno-pie -Wa,-mfix-loongson2f-jump,-mfix-loongson2f-nop
+M0_PMON_FLAGS = -EL -march=mips3 -mabi=32 -msoft-float -G0 -mno-abicalls -fno-pic -fno-pie -Wa,-mfix-loongson2f-nop
+CFLAGS        = -std=c11 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables
+CLEAN_FLAGS   = -DARC_PMON_SETUP -DARC_PMON_UI_PREVIEW -DPMON_NATIVE_EXECUTE -DPMON_CACHE_PUBLISH -DPMON_STACK_PUBLISH
+
+B = build-nt4
+OBJS = \
+	$(B)/pmon-native-start.o \
+	$(B)/pmon-handoff.o \
+	$(B)/pmon-arc.o \
+	$(B)/pmon-sm712-config.o \
+	$(B)/fat.o \
+	$(B)/ecoff.o \
+	$(B)/pmon-loaded-image.o \
+	$(B)/nt4-ecoff.o \
+	$(B)/pmon-setup-ide.o \
+	$(B)/pmon-keyboard.o \
+	$(B)/nt4-2f.o \
+	$(B)/pmon-sm712.o \
+	$(B)/pmon-pci.o \
+	$(B)/pmon-pci-call.o \
+	$(B)/pmon-native-console-file.o \
+	$(B)/nt4-boot.o \
+	$(B)/nt4-diag.o \
+	$(B)/pmon-m2-hal.o \
+	$(B)/nt4-entry.o \
+	$(B)/nt4-provider.o \
+	$(B)/pmon-m0-console.o \
+	$(B)/pmon-clean-vectors.o
+
+.PHONY: all clean
+all: $(B)/nt4-8089b.elf $(B)/nt4-8089b-debug.elf
+
+$(B):
+	mkdir -p $(B)
+
+$(B)/nt4-8089b-debug.elf: $(OBJS) pmon-clean.ld
+	$(CROSS_COMPILE)ld -m elf32ltsmip --gc-sections -T pmon-clean.ld -o $@ $(OBJS)
+
+$(B)/nt4-8089b.elf: $(B)/nt4-8089b-debug.elf
+	$(CROSS_COMPILE)strip -g -o $@ $<
+
+$(B)/pmon-native-start.o: pmon-native-start.S | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) -g -c $< -o $@
+
+$(B)/pmon-handoff.o: ../probe/handoff/pmon_handoff.c | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -ffunction-sections -c $< -o $@
+
+$(B)/pmon-arc.o: arc.c arc.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -ffunction-sections -c $< -o $@
+
+$(B)/pmon-sm712-config.o: pmon-sm712-config.c config.c config.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -Os -DARC_PMON_8089B_I8089 -DARC_PMON_8089B_I8042 -c $< -o $@
+
+$(B)/fat.o: fat.c fat.h | $(B)
+	$(CROSS_COMPILE)gcc -EL -march=mips3 -mabi=32 -msoft-float -G0 -mno-abicalls -fno-pic -fno-pie $(CFLAGS) -c $< -o $@
+
+$(B)/ecoff.o: nt4-ecoff-format.c ecoff.h | $(B)
+	$(CROSS_COMPILE)gcc -EL -march=mips3 -mabi=32 -msoft-float -G0 -mno-abicalls -fno-pic -fno-pie $(CFLAGS) -c $< -o $@
+
+$(B)/pmon-loaded-image.o: loaded-image.c loaded-image.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -ffunction-sections -c $< -o $@
+
+$(B)/nt4-ecoff.o: nt4-ecoff.c ecoff.h fat.h loaded-image.h pmon-native.h nt4-kernel-offsets-generated.h | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -DARC_PMON_NATIVE -c $< -o $@
+
+$(B)/pmon-setup-ide.o: qemu-ide.c qemu-ide.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -Os -DARC_PMON_SETUP -DARC_PMON_NATIVE -DATA_PCI_IO_KSEG1=0xbfd00000u -c $< -o $@
+
+$(B)/pmon-keyboard.o: pmon-keyboard.c pmon-keyboard.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -c $< -o $@
+
+$(B)/nt4-2f.o: nt4-coherency-2f.c nt4-kernel-offsets-generated.h | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -c $< -o $@
+
+$(B)/pmon-sm712.o: ../probe/handoff/sm712_board.c | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -c $< -o $@
+
+$(B)/pmon-pci.o: ../probe/handoff/pmon_pci.c | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -c $< -o $@
+
+$(B)/pmon-pci-call.o: ../probe/handoff/pci-call.S | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) -g -c $< -o $@
+
+$(B)/pmon-native-console-file.o: file.c file.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+$(B)/nt4-boot.o: nt4-boot.c nt4-kernel-offsets-generated.h | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections $(CLEAN_FLAGS) -c $< -o $@
+
+$(B)/nt4-diag.o: nt4-diag.c pmon-m0-diag.h nt4-kernel-offsets-generated.h | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-jump-tables -c $< -o $@
+
+$(B)/pmon-m2-hal.o: pmon-m2-hal.c pmon-m0-diag.h | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-jump-tables -c $< -o $@
+
+$(B)/nt4-entry.o: nt4-entry.S pmon-uncached-r9-entry.S | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) -g -c $< -o $@
+
+$(B)/nt4-provider.o: nt4-provider.c qemu.c nt4-kernel-offsets-generated.h | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -Wno-unused-function -Os -ffunction-sections -fdata-sections -DARC_PMON_SETUP -DARC_PMON_NATIVE -DARC_QEMU_FAT -DARC_QEMU_ECOFF -DARC_QEMU_NT -c $< -o $@
+
+$(B)/pmon-m0-console.o: pmon-sm712-console.c pmon-text-console.c | $(B)
+	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -c $< -o $@
+
+$(B)/pmon-clean-vectors.o: qemu-nt-vectors.S | $(B)
+	$(CROSS_COMPILE)gcc $(PMON_FLAGS) -g -c $< -o $@
+
+clean:
+	rm -rf $(B)

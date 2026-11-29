@@ -1,0 +1,16 @@
+{
+  "retrieved_date": "2026-11-29",
+  "product": "Microsoft Windows NT Workstation 4.0 (English, multi-architecture)",
+  "archive_item": "https://archive.org/details/microsoft-windows-nt-workstation-4.0-69401",
+  "download_url": "https://archive.org/download/microsoft-windows-nt-workstation-4.0-69401/Microsoft%20Windows%20NT%20Workstation%204.0%20%5B69401%5D.iso",
+  "original_filename": "Microsoft Windows NT Workstation 4.0 [69401].iso",
+  "local_filename": "nt4-workstation-en-69401.iso",
+  "size_bytes": 605513728,
+  "sha256": "a104c5639a22a5a04fe608c60cbb89b506fbbd5279125712825839d56e60875a",
+  "sha1": "a3a8528c34fa8120ca6945320051052744a1c121",
+  "md5": "ad2b8b49196fa289cbe68ff6f552221e",
+  "volume_id": "NTWKS40A",
+  "architectures_verified": ["I386", "MIPS", "ALPHA", "PPC"],
+  "verification": "Downloaded size and SHA256 match the archive publication. Eleven sampled MIPS PE files have Machine 0x0166 and valid PE checksums. This is consistency checking against the archive, not Microsoft-authenticated provenance.",
+  "version_note": "Archive description says Build 1381: Service Pack 1. Sampled MIPS NTOSKRNL.EXE and USER32.DLL report 4.0.1381.1; do not treat the archive label alone as proof of installed SP1."
+}
