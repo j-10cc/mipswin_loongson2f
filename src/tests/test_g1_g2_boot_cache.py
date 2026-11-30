@@ -347,25 +347,41 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
     zp_words = [cpu.rd32(zp_va + off) for off in range(0, max(zp_sz, 64), 4)]
     assert reclaim_jal in zp_words or reclaim_j in zp_words
 
-    # 1e. Verify KSEG0 DMA cache flush ops, .rsrc icons & PE imports across all SYS/DLL/EXE
+    # 1e. Verify Plan-A clean 5-file release layout + YLPK8089 embedded payloads + PE audits
+    top_entries = {p.name for p in CAND_PKG.iterdir() if p.name != ".DS_Store"}
+    expected_top = {"NT8089B.ELF", "boot.cfg", "YLSETUP.EXE", "README.txt", "SHA256SUMS"}
+    assert top_entries == expected_top, f"Unexpected release directory entries: {sorted(top_entries)}"
+
+    sys.path.insert(0, str(ROOT / "src" / "nt-toolchain"))
+    from pack_ylsetup import extract_all
+
+    ylsetup_raw = (CAND_PKG / "YLSETUP.EXE").read_bytes()
+    embedded = extract_all(CAND_PKG / "YLSETUP.EXE")
+    expected_keys = {
+        "SM712.SYS", "SM712.INF", "CS5536AC.SYS", "CS5536AC.DLL", "YLPOWER.SYS",
+        "USB8089.SYS", "RTL8139.SYS", "OEMNADRL.INF", "RTL8187B.SYS", "OEMNADWL.INF",
+        "OEMSETUP.INF", "YLPANEL.EXE", "ACTEST.EXE", "WAVTEST.EXE", "ECCTL.EXE",
+        "USBCTL.EXE", "WIFICTL.EXE",
+    }
+    assert set(embedded.keys()) == expected_keys, f"YLPK payload mismatch: {sorted(embedded.keys())}"
+
     pe_targets = [
-        ("YLSETUP.EXE", False, False, True),
-        ("YLPANEL.EXE", False, False, True),
-        ("M1_Display/SM712.SYS", False, False, False),
-        ("M2_Ethernet_RTL8139/RTL8139.SYS", True, False, False),
-        ("M2_Audio_CS5536AC/CS5536AC.SYS", True, False, False),
-        ("M2_Audio_CS5536AC/CS5536AC.DLL", False, False, False),
-        ("M25_Power_KB3310B/YLPOWER.SYS", False, False, False),
-        ("M4_USB/USB8089.SYS", True, True, False),
-        ("M4_WiFi_RTL8187B/RTL8187B.SYS", False, False, False),
-        ("CLI/ACTEST.EXE", False, False, False),
-        ("CLI/WAVTEST.EXE", False, False, False),
-        ("CLI/ECCTL.EXE", False, False, False),
-        ("CLI/USBCTL.EXE", False, False, False),
-        ("CLI/WIFICTL.EXE", False, False, False),
+        ("YLSETUP.EXE", ylsetup_raw, False, False, True),
+        ("YLPANEL.EXE", embedded["YLPANEL.EXE"], False, False, True),
+        ("SM712.SYS", embedded["SM712.SYS"], False, False, False),
+        ("RTL8139.SYS", embedded["RTL8139.SYS"], True, False, False),
+        ("CS5536AC.SYS", embedded["CS5536AC.SYS"], True, False, False),
+        ("CS5536AC.DLL", embedded["CS5536AC.DLL"], False, False, False),
+        ("YLPOWER.SYS", embedded["YLPOWER.SYS"], False, False, False),
+        ("USB8089.SYS", embedded["USB8089.SYS"], True, True, False),
+        ("RTL8187B.SYS", embedded["RTL8187B.SYS"], False, False, False),
+        ("ACTEST.EXE", embedded["ACTEST.EXE"], False, False, False),
+        ("WAVTEST.EXE", embedded["WAVTEST.EXE"], False, False, False),
+        ("ECCTL.EXE", embedded["ECCTL.EXE"], False, False, False),
+        ("USBCTL.EXE", embedded["USBCTL.EXE"], False, False, False),
+        ("WIFICTL.EXE", embedded["WIFICTL.EXE"], False, False, False),
     ]
-    for rel, need_dma_flush, need_kesync, need_rsrc in pe_targets:
-        raw = (CAND_PKG / rel).read_bytes()
+    for rel, raw, need_dma_flush, need_kesync, need_rsrc in pe_targets:
         pe_off, = struct.unpack_from("<I", raw, 0x3C)
         nsec, = struct.unpack_from("<H", raw, pe_off + 6)
         optsz, = struct.unpack_from("<H", raw, pe_off + 20)
@@ -388,7 +404,7 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
             cops = {(w >> 16) & 0x1F for w in words if (w >> 26) == 0x2F}
             assert {0x15, 0x17}.issubset(cops), f"{rel} missing KSEG0 L1/L2 cache ops 0x15/0x17: {cops}"
 
-    print("[PASS] G1 Static/Disasm Gate: NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization (0 KeSynchronizeExecution) verified.")
+    print(f"[PASS] G1 Static/Disasm Gate: Clean 5-file release, YLPK8089 (17 embedded files, {len(ylsetup_raw)}B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.")
 
 
 # ============================================================================

@@ -418,10 +418,18 @@ def build_driver(source, out_dir, out_name, import_spec, subsystem=1, entry_sym=
     for index, rva, sz in dirs:
         struct.pack_into('<II', result, opt + 96 + 8 * index, rva, sz)
     for i, (n, rva, content, sflags) in enumerate(sections):
-        sz = align(len(content), 512)
+        if n == '.data':
+            iat_end = (first_iat - data_rva) + total_iat_bytes
+            trimmed_len = len(bytes(content).rstrip(b'\x00'))
+            raw_len = max(trimmed_len, iat_end, 1)
+            sz = align(raw_len, 512)
+            raw_content = bytes(content[:raw_len])
+        else:
+            sz = align(len(content), 512)
+            raw_content = bytes(content)
         struct.pack_into('<8sIIIIIIHHI', result, opt + 224 + 40 * i,
                          n.encode(), len(content), rva, sz, len(result), 0, 0, 0, 0, sflags)
-        result += content + bytes(sz - len(content))
+        result += raw_content + bytes(sz - len(raw_content))
     struct.pack_into('<I', result, opt + 64, pe_checksum(bytes(result), opt + 64))
 
     check = PE(bytes(result))

@@ -104,20 +104,26 @@ PY
     mkdir -p "$work/dist"
     cp "$work/arc/build/nt8089b.elf"       "$work/dist/NT8089B.ELF"
     cp "$work/arc/build/nt8089b-debug.elf" "$work/dist/nt8089b-debug.elf"
-    cp "$out/sm712/SM712.SYS"              "$work/dist/SM712.SYS"
-    cp "$out/rtl8139/RTL8139.SYS"          "$work/dist/RTL8139.SYS"
-    cp "$out/ac/CS5536AC.SYS"              "$work/dist/CS5536AC.SYS"
-    cp "$out/acdll/CS5536AC.DLL"           "$work/dist/CS5536AC.DLL"
-    cp "$out/actest/ACTEST.EXE"            "$work/dist/ACTEST.EXE"
-    cp "$out/wavtest/WAVTEST.EXE"          "$work/dist/WAVTEST.EXE"
-    cp "$out/ylpower/YLPOWER.SYS"          "$work/dist/YLPOWER.SYS"
-    cp "$out/ecctl/ECCTL.EXE"              "$work/dist/ECCTL.EXE"
-    cp "$out/usb8089/USB8089.SYS"          "$work/dist/USB8089.SYS"
-    cp "$out/usbctl/USBCTL.EXE"            "$work/dist/USBCTL.EXE"
-    cp "$out/rtl8187b/RTL8187B.SYS"        "$work/dist/RTL8187B.SYS"
-    cp "$out/wifictl/WIFICTL.EXE"          "$work/dist/WIFICTL.EXE"
-    cp "$out/ylsetup/YLSETUP.EXE"          "$work/dist/YLSETUP.EXE"
-    cp "$out/ylpanel/YLPANEL.EXE"          "$work/dist/YLPANEL.EXE"
+    python3 "$tc/pack_ylsetup.py" \
+        --exe "$out/ylsetup/YLSETUP.EXE" \
+        --out "$work/dist/YLSETUP.EXE" \
+        --add "SM712.SYS=$out/sm712/SM712.SYS" \
+        --add "SM712.INF=$tc/inf/SM712.INF" \
+        --add "CS5536AC.SYS=$out/ac/CS5536AC.SYS" \
+        --add "CS5536AC.DLL=$out/acdll/CS5536AC.DLL" \
+        --add "YLPOWER.SYS=$out/ylpower/YLPOWER.SYS" \
+        --add "USB8089.SYS=$out/usb8089/USB8089.SYS" \
+        --add "RTL8139.SYS=$out/rtl8139/RTL8139.SYS" \
+        --add "OEMNADRL.INF=$tc/inf/OEMNADRL.INF" \
+        --add "RTL8187B.SYS=$out/rtl8187b/RTL8187B.SYS" \
+        --add "OEMNADWL.INF=$tc/inf/OEMNADWL.INF" \
+        --add "OEMSETUP.INF=$tc/inf/OEMSETUP.INF" \
+        --add "YLPANEL.EXE=$out/ylpanel/YLPANEL.EXE" \
+        --add "ACTEST.EXE=$out/actest/ACTEST.EXE" \
+        --add "WAVTEST.EXE=$out/wavtest/WAVTEST.EXE" \
+        --add "ECCTL.EXE=$out/ecctl/ECCTL.EXE" \
+        --add "USBCTL.EXE=$out/usbctl/USBCTL.EXE" \
+        --add "WIFICTL.EXE=$out/wifictl/WIFICTL.EXE"
 }
 
 if [[ "${1:-}" == "--inner" ]]; then
@@ -167,35 +173,15 @@ else
     echo "[3/3] Updating release/nt351/Yeeloong8089B-NT351 and ZIP archive..."
 fi
 
-mkdir -p "$REL/M1_Display" "$REL/M2_Ethernet_RTL8139" "$REL/M2_Audio_CS5536AC" \
-         "$REL/M25_Power_KB3310B" "$REL/M4_USB" "$REL/M4_WiFi_RTL8187B" "$REL/CLI"
+rm -rf "$REL/M1_Display" "$REL/M2_Ethernet_RTL8139" "$REL/M2_Audio_CS5536AC" \
+       "$REL/M25_Power_KB3310B" "$REL/M4_USB" "$REL/M4_WiFi_RTL8187B" \
+       "$REL/CLI" "$REL/YLPANEL.EXE"
 
 cp "$DIST_TMP/NT8089B.ELF"       "$REL/NT8089B.ELF"
 cp "$DIST_TMP/nt8089b-debug.elf" "$OUT_ROOT/nt8089b-debug.elf"
 cp "$DIST_TMP/YLSETUP.EXE"       "$REL/YLSETUP.EXE"
-cp "$DIST_TMP/YLPANEL.EXE"       "$REL/YLPANEL.EXE"
-cp "$DIST_TMP/SM712.SYS"         "$REL/M1_Display/SM712.SYS"
-cp "$DIST_TMP/RTL8139.SYS"       "$REL/M2_Ethernet_RTL8139/RTL8139.SYS"
-cp "$DIST_TMP/CS5536AC.SYS"      "$REL/M2_Audio_CS5536AC/CS5536AC.SYS"
-cp "$DIST_TMP/CS5536AC.DLL"      "$REL/M2_Audio_CS5536AC/CS5536AC.DLL"
-cp "$DIST_TMP/YLPOWER.SYS"       "$REL/M25_Power_KB3310B/YLPOWER.SYS"
-cp "$DIST_TMP/USB8089.SYS"       "$REL/M4_USB/USB8089.SYS"
-cp "$DIST_TMP/RTL8187B.SYS"      "$REL/M4_WiFi_RTL8187B/RTL8187B.SYS"
-cp "$DIST_TMP/ACTEST.EXE"        "$REL/CLI/ACTEST.EXE"
-cp "$DIST_TMP/WAVTEST.EXE"       "$REL/CLI/WAVTEST.EXE"
-cp "$DIST_TMP/ECCTL.EXE"         "$REL/CLI/ECCTL.EXE"
-cp "$DIST_TMP/USBCTL.EXE"        "$REL/CLI/USBCTL.EXE"
-cp "$DIST_TMP/WIFICTL.EXE"       "$REL/CLI/WIFICTL.EXE"
 
-(cd "$REL" && shasum -a 256 \
-    NT8089B.ELF boot.cfg YLSETUP.EXE YLPANEL.EXE README.txt \
-    M1_Display/SM712.SYS M1_Display/SM712.INF \
-    M2_Ethernet_RTL8139/RTL8139.SYS M2_Ethernet_RTL8139/OEMNADRL.INF \
-    M2_Audio_CS5536AC/CS5536AC.SYS M2_Audio_CS5536AC/CS5536AC.DLL \
-    M25_Power_KB3310B/YLPOWER.SYS \
-    M4_USB/USB8089.SYS \
-    M4_WiFi_RTL8187B/RTL8187B.SYS M4_WiFi_RTL8187B/OEMNADWL.INF M4_WiFi_RTL8187B/OEMSETUP.INF \
-    CLI/ACTEST.EXE CLI/WAVTEST.EXE CLI/ECCTL.EXE CLI/USBCTL.EXE CLI/WIFICTL.EXE > SHA256SUMS)
+(cd "$REL" && shasum -a 256 NT8089B.ELF boot.cfg YLSETUP.EXE README.txt > SHA256SUMS)
 
 find "$REL" -name ".DS_Store" -delete
 rm -f "$OUT_ROOT/Yeeloong8089B-NT351.zip"

@@ -287,17 +287,21 @@ def run_desktop_smoke(work_dir: Path, syms: dict[str, int]) -> None:
     disk_raw = work_dir / "desktop_cand.raw"
     subprocess.run([str(QEMU_IMG), "convert", "-f", "qcow2", "-O", "raw", str(qcow2), str(disk_raw)], check=True)
 
+    sys.path.insert(0, str(ROOT / "src" / "nt-toolchain"))
+    from pack_ylsetup import extract_all
+    embedded = extract_all(CAND_REL / "YLSETUP.EXE")
+
     injected = []
-    for drv_name, rel_sub in [
-        ("SM712.SYS", "M1_Display/SM712.SYS"),
-        ("RTL8139.SYS", "M2_Ethernet_RTL8139/RTL8139.SYS"),
-        ("CS5536AC.SYS", "M2_Audio_CS5536AC/CS5536AC.SYS"),
-        ("USB8089.SYS", "M4_USB/USB8089.SYS"),
-        ("RTL8187B.SYS", "M4_WiFi_RTL8187B/RTL8187B.SYS"),
-        ("YLPOWER.SYS", "M25_Power_KB3310B/YLPOWER.SYS"),
+    for drv_name in [
+        "SM712.SYS",
+        "RTL8139.SYS",
+        "CS5536AC.SYS",
+        "USB8089.SYS",
+        "RTL8187B.SYS",
+        "YLPOWER.SYS",
     ]:
         if update_fat16_file_in_place(disk_raw, 262144, ["WINNT35", "SYSTEM32", "DRIVERS"], drv_name,
-                                      (CAND_REL / rel_sub).read_bytes()):
+                                      embedded[drv_name]):
             injected.append(drv_name)
     assert {"SM712.SYS", "RTL8139.SYS", "CS5536AC.SYS"}.issubset(set(injected)), f"Missing base drivers: {injected}"
 

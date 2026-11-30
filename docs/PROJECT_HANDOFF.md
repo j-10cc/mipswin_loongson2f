@@ -1,6 +1,6 @@
 # Lemote Yeeloong 8089B — 中文版 Windows NT 3.51 MIPS 完整项目交接与审查指南 (Handoff & Review Guide)
 
-- **文档更新日期**：2026-11-29
+- **文档更新日期**：2026-11-30
 - **目标硬件平台**：龙梦逸珑 **Lemote Yeeloong 8089B** 笔记本
   - **CPU**：龙芯 2F (`Loongson-2F`，797 MHz，MIPS III / MIPS64 兼容，64 KiB 4-way VIPT L1 I/D + 512 KiB 4-way L2 缓存，64 项联合 TLB)
   - **北桥 / PCI 主桥**：`Bonito64` (`0x1fe00000` 寄存器空间，`0x1fe80000` PCI 配置窗口，PCI DMA 窗口基址 `0x80000000`)
@@ -18,9 +18,9 @@
 |---|---|
 | `src/build-all.sh` | **唯一顶层可复现构建入口**：默认从源码完整重构建并更新 `release/nt351/`，亦支持 `--candidate-dir <dir>` 与 `--check-only` 无副作用构建自检（含可执行 ELF 段零 `0x00000000` 机器字门禁） |
 | `src/arc/` | 统一 ARC 引导固件、PMON2000 交接参数解析、Bonito64 / CS5536 VSA2 PCI 配置读写、SM712 板级初始化及 NT 内核/HAL 内存态热补丁（双中断路由、软关机、L1/L2 同色感知缓存、常驻 `IP7` 硬件看门狗）源码 |
-| `src/nt-toolchain/` | 纯 Python PE/COFF 构建器 (`build_nt_driver.py` 含 `.rsrc` 16 色图标生成、`pe.py`)、全部 NT 3.51 驱动/DLL/GUI/CLI C 源码、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 (`ntoskrnl.exe`、`hal.dll`、`ndis.sys`、`videoprt.sys`、`kernel32.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`、`comdlg32.dll`、`winmm.dll`) |
+| `src/nt-toolchain/` | 纯 Python PE/COFF 构建器 (`build_nt_driver.py` 含 `.rsrc` 16 色图标生成与 `.bss` 文件体积裁剪、`pe.py`)、单文件自解压覆盖区打包器 (`pack_ylsetup.py`)、驱动安装清单 (`inf/*.INF`)、全部 NT 3.51 驱动/DLL/GUI/CLI C 源码、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 (`ntoskrnl.exe`、`hal.dll`、`ndis.sys`、`videoprt.sys`、`kernel32.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`、`comdlg32.dll`、`winmm.dll`) |
 | `src/tests/` | **配套 `G1`–`G4` 可复现验证套件与日志**（`run_all.sh`、`test_g1_g2_boot_cache.py`、`test_g2_*.c`、`test_g3_qemu_smoke.py`、`test_g4_gui_suite.py`、`latest_gate_results.log`） |
-| `release/nt351/` | **最终正式交付产物目录**（含 `Yeeloong8089B-NT351/` 发布目录、`Yeeloong8089B-NT351.zip` 真机部署压缩包与带符号表的 `nt8089b-debug.elf`） |
+| `release/nt351/` | **最终正式交付产物目录**（`Yeeloong8089B-NT351/` 精简 5 文件：`NT8089B.ELF`、`boot.cfg`、`YLSETUP.EXE` 单文件自解压安装包、`README.txt`、`SHA256SUMS`；另含 `Yeeloong8089B-NT351.zip` 与带符号表的 `nt8089b-debug.elf`） |
 | `tools/qemu-8089b/` & `tools/qemu-sm712/` | 基于 QEMU 10.0.13 的 8089B 仿真测试夹具（`Loongson-2F-8089B` 64-TLB 补丁、`Bonito` INT0/IP2 补丁、`SM712` `1024×600` 设备模型） |
 | `media/` | `desktop-nt351.qcow2`（已装好中文 NT 3.51 桌面的 QEMU 回归测试盘）与 `SM712-R7-SATA.img.gz`（8089B 中文文本安装源镜像） |
 | `docs/` | 本项目交接指南 (`PROJECT_HANDOFF.md`)、8089B 硬件寄存器实测基线 (`8089b-hardware.md`)、两轮发布前审查与修复记录 (`8089b-pre-release-code-review-20261129.md`)、路线图与 M3/M4 定版记录 |
@@ -41,7 +41,7 @@
 | **M4.1 / M4.2** | `USBCTL.EXE` | Win32 CLI | `nt-toolchain/usbctl.c` | `usbctl.json` | USB 拓扑/HID 诊断、`NT8089B.ELF` 看门狗查看 (`usbctl diag`)、EHCI/OHCI 在线切换、FAT32 写时复制传输（LFN 校验读取 + 严格 `8.3` 写入） |
 | **M4.3** | `RTL8187B.SYS` | NDIS 3.0 微端口 | `nt-toolchain/rtl8187b.c`, `rtl8187b_hw.h`, `rtl8187b_crypto.h` | `rtl8187b.json` (导入 `USB8089.SYS`) | 板载 `0bda:8189` RTL8187B + RTL8225z2 802.11b/g 无线驱动（Open / WEP / WPA2-PSK AES-CCMP + 标准 Group-TKIP + 48-bit 防重放 + EC 射频控制） |
 | **M4.3** | `CLI/WIFICTL.EXE` | Win32 CLI | `nt-toolchain/wifictl.c` | `wifictl.json` | 无线扫描、PBKDF2 密钥派生与连接（支持隐藏 SSID）、EC 射频开关与开机自动重连管理（归档于 `CLI/` 备用） |
-| **M5** | `YLSETUP.EXE` | Win32 GUI | `nt-toolchain/ylsetup.c`, `yl_win32_gui.h` | `ylsetup.json` (`--icon setup`) | **逸珑 8089B 驱动安装程序**：一键部署显示/音频/电源/USB/有线与无线网卡驱动（支持 `MoveFileW` 原子升级在用映像、`FlushFileBuffers` + `RegFlushKey` 即时落盘、NCPA 网卡绑定引导及 Unicode DDE 创建「逸珑 8089B」程序组） |
+| **M5** | `YLSETUP.EXE` | Win32 GUI (单文件自解压) | `nt-toolchain/ylsetup.c`, `yl_win32_gui.h`, `pack_ylsetup.py`, `inf/*.INF` | `ylsetup.json` (`--icon setup`) | **逸珑 8089B 驱动安装程序**：内嵌 `YLPK8089`（LZSS + CRC32 校验）PE 覆盖区打包全部 17 个驱动/INF/控制中心/CLI 产物（~238 KB 单文件零外部依赖），支持 `MoveFileW` 原子升级在用映像、`FlushFileBuffers` + `RegFlushKey` 即时落盘、网卡 NCPA 引导、`C:\DRV8089\` INF/CLI 归档及 Unicode DDE 创建「逸珑 8089B」程序组 |
 | **M5** | `YLPANEL.EXE` | Win32 GUI | `nt-toolchain/ylpanel.c`, `ylpanel_backend.h`, `yl_win32_gui.h` | `ylpanel.json` (`--icon panel`) | **8089B 控制中心**：原生 NT 3.51 3D 五选项卡管理套件（`电源`、`无线网络`、`USB` 含点击总线状态查看挂载拓扑详情弹窗及双栏 FAT32/FAT16 传输、`音频`、`高级` 含同色缓存遥测/常驻 IP7 看门狗/USB 键鼠状态/EC 寄存器读写 Dump） |
 
 ---

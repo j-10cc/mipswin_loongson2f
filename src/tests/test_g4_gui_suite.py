@@ -153,27 +153,10 @@ class Fat16Injector:
 
 
 def stage_release_pkg(disk_raw: Path) -> None:
+    """Stage ONLY the single self-contained YLSETUP.EXE onto C:\\YLSETUP.EXE (zero external files!)."""
     fat = Fat16Injector(disk_raw)
     try:
-        yl = fat.mkdir(0, "YL8089")
-        for fn in ["YLSETUP.EXE", "YLPANEL.EXE", "README.txt", "SHA256SUMS", "boot.cfg"]:
-            p = REL_DIR / fn
-            if p.exists():
-                fat.put_file(yl, fn, p.read_bytes())
-        subdirs = [
-            ("M1_DISPL", "M1_Display"),
-            ("M2_AUDIO", "M2_Audio_CS5536AC"),
-            ("M25_POWE", "M25_Power_KB3310B"),
-            ("M4_USB",   "M4_USB"),
-            ("M4_WIFI_", "M4_WiFi_RTL8187B"),
-            ("M2_ETHER", "M2_Ethernet_RTL8139"),
-            ("CLI",      "CLI"),
-        ]
-        for d83, src_sub in subdirs:
-            dc = fat.mkdir(yl, d83)
-            for item in sorted((REL_DIR / src_sub).iterdir()):
-                if item.is_file():
-                    fat.put_file(dc, item.name, item.read_bytes())
+        fat.put_file(0, "YLSETUP.EXE", (REL_DIR / "YLSETUP.EXE").read_bytes())
     finally:
         fat.close()
 
@@ -285,7 +268,7 @@ def main() -> None:
         try:
             time.sleep(36.0)
             logon_to_progman(qmp)
-            progman_run(qmp, "c:\\yl8089\\ylsetup.exe")
+            progman_run(qmp, "c:\\ylsetup.exe")
             time.sleep(3.5)
             hmp_key(qmp, "alt-n")
             time.sleep(1.0)

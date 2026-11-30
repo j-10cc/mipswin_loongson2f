@@ -22,6 +22,7 @@ static HFONT   g_font;
 static HFONT   g_font_bold;
 static HBRUSH  g_br_face;
 
+static WCHAR   g_self_exe[260];
 static WCHAR   g_pkg_dir[260];
 static WCHAR   g_win_dir[260];
 static WCHAR   g_log_line[200];
@@ -29,6 +30,30 @@ static WCHAR   g_status_line[200];
 static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u };
 static DWORD   g_prog_cur = 0u;
 static DWORD   g_prog_max = 20u;
+
+#define YLPK_MAX_ENTRIES 32u
+#define YLPK_BUF_MAX     393216u
+
+typedef struct {
+    char  name[32];
+    DWORD data_off;
+    DWORD packed_size;
+    DWORD raw_size;
+    DWORD crc32;
+} YLPK_ENTRY;
+
+typedef struct {
+    char  magic[8];
+    DWORD version;
+    DWORD entry_count;
+    DWORD table_off;
+    DWORD table_crc32;
+} YLPK_TRAILER;
+
+static YLPK_ENTRY g_pk_entries[YLPK_MAX_ENTRIES];
+static DWORD      g_pk_count = 0u;
+static BYTE       g_pk_src_buf[YLPK_BUF_MAX];
+static BYTE       g_pk_dst_buf[YLPK_BUF_MAX];
 
 static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"SM712 显示驱动 (1024×600, 65536色 60Hz)",
@@ -67,36 +92,102 @@ static BOOL file_exists_w(const WCHAR *p)
     return (a != 0xffffffffu) && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static BOOL copy_pkg_file(const WCHAR *rel_src, const WCHAR *abs_dst)
+static DWORD yl_crc32(const BYTE *buf, DWORD len)
 {
-    WCHAR src[260];
-    build_path2(src, g_pkg_dir, rel_src);
-    if (!file_exists_w(src)) {
-        /* Fallback 1: 8.3 DOS-truncated directory name (e.g. M1_DISPL\SM712.SYS or M1_DIS~1\SM712.SYS) */
-        DWORD sep = 0xffffffffu;
-        for (DWORD i = 0u; rel_src[i]; ++i) {
-            if (rel_src[i] == '\\') { sep = i; break; }
+    DWORD crc = 0xffffffffu;
+    for (DWORD i = 0u; i < len; ++i) {
+        crc ^= (DWORD)buf[i];
+        for (DWORD b = 0u; b < 8u; ++b) {
+            DWORD mask = (crc & 1u) ? 0xedb88320u : 0u;
+            crc = (crc >> 1) ^ mask;
         }
-        if (sep != 0xffffffffu && sep > 8u) {
-            WCHAR rel8[128];
-            for (DWORD j = 0u; j < 8u; ++j) rel8[j] = rel_src[j];
-            rel8[8] = 0u;
-            yl_wcat(rel8, &rel_src[sep], 128u);
-            build_path2(src, g_pkg_dir, rel8);
-            if (!file_exists_w(src)) {
-                rel8[6] = '~'; rel8[7] = '1';
-                build_path2(src, g_pkg_dir, rel8);
+    }
+    return ~crc;
+}
+
+static BOOL yl_lzss_decompress(const BYTE *src, DWORD src_len, BYTE *dst, DWORD raw_len)
+{
+    DWORD si = 0u, di = 0u;
+    while (di < raw_len) {
+        if (si >= src_len) return 0u;
+        BYTE fl = src[si++];
+        for (DWORD bit = 0u; bit < 8u && di < raw_len; ++bit) {
+            if ((fl & (BYTE)(1u << bit)) == 0u) {
+                if (si >= src_len) return 0u;
+                dst[di++] = src[si++];
+            } else {
+                if (si + 1u >= src_len) return 0u;
+                DWORD b0 = src[si++];
+                DWORD b1 = src[si++];
+                DWORD dist = (((b0 >> 4) << 8) | b1) + 1u;
+                DWORD mlen = (b0 & 0x0fu) + 3u;
+                if (dist > di) return 0u;
+                for (DWORD k = 0u; k < mlen && di < raw_len; ++k) {
+                    BYTE v = dst[di - dist];
+                    dst[di++] = v;
+                }
             }
         }
     }
-    if (!file_exists_w(src)) {
-        /* Fallback 2: running from System32 or flattened folder */
-        const WCHAR *leaf = rel_src;
-        for (DWORD i = 0u; rel_src[i]; ++i) {
-            if (rel_src[i] == '\\') leaf = &rel_src[i + 1u];
-        }
-        build_path2(src, g_pkg_dir, leaf);
+    return 1u;
+}
+
+static BOOL ascii_eq_ci(const char *a, const char *b)
+{
+    for (DWORD i = 0u; ; ++i) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+        if (ca != cb) return 0u;
+        if (ca == 0) return 1u;
     }
+}
+
+static void ylpk_init(void)
+{
+    g_pk_count = 0u;
+    HANDLE hf = CreateFileW(g_self_exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            0, OPEN_EXISTING, 0u, 0);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD fsz = GetFileSize(hf, 0);
+    if (fsz == 0xffffffffu || fsz < sizeof(YLPK_TRAILER)) {
+        CloseHandle(hf);
+        return;
+    }
+    YLPK_TRAILER tr;
+    yl_zero(&tr, sizeof(tr));
+    SetFilePointer(hf, (LONG)(fsz - sizeof(YLPK_TRAILER)), 0, 0u);
+    DWORD rd = 0u;
+    if (!ReadFile(hf, &tr, sizeof(tr), &rd, 0) || rd != sizeof(tr)) {
+        CloseHandle(hf);
+        return;
+    }
+    static const char k_magic[8] = { 'Y','L','P','K','8','0','8','9' };
+    for (DWORD i = 0u; i < 8u; ++i) {
+        if (tr.magic[i] != k_magic[i]) {
+            CloseHandle(hf);
+            return;
+        }
+    }
+    if (tr.version != 1u || tr.entry_count == 0u || tr.entry_count > YLPK_MAX_ENTRIES) {
+        CloseHandle(hf);
+        return;
+    }
+    DWORD tbl_bytes = tr.entry_count * sizeof(YLPK_ENTRY);
+    if (tr.table_off + tbl_bytes > fsz - sizeof(YLPK_TRAILER)) {
+        CloseHandle(hf);
+        return;
+    }
+    SetFilePointer(hf, (LONG)tr.table_off, 0, 0u);
+    if (ReadFile(hf, g_pk_entries, tbl_bytes, &rd, 0) && rd == tbl_bytes) {
+        if (yl_crc32((const BYTE *)g_pk_entries, tbl_bytes) == tr.table_crc32)
+            g_pk_count = tr.entry_count;
+    }
+    CloseHandle(hf);
+}
+
+static void move_existing_aside(const WCHAR *abs_dst)
+{
     if (file_exists_w(abs_dst)) {
         WCHAR bak[260];
         yl_wcpy(bak, abs_dst, 252u);
@@ -105,6 +196,48 @@ static BOOL copy_pkg_file(const WCHAR *rel_src, const WCHAR *abs_dst)
         if (MoveFileW(abs_dst, bak))
             MoveFileExW(bak, 0, 0x00000004u /* MOVEFILE_DELAY_UNTIL_REBOOT */);
     }
+}
+
+static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
+{
+    for (DWORD i = 0u; i < g_pk_count; ++i) {
+        if (!ascii_eq_ci(g_pk_entries[i].name, key)) continue;
+        DWORD psz = g_pk_entries[i].packed_size;
+        DWORD rsz = g_pk_entries[i].raw_size;
+        if (psz > YLPK_BUF_MAX || rsz > YLPK_BUF_MAX) return 0u;
+
+        HANDLE hf = CreateFileW(g_self_exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                0, OPEN_EXISTING, 0u, 0);
+        if (hf == INVALID_HANDLE_VALUE) return 0u;
+        SetFilePointer(hf, (LONG)g_pk_entries[i].data_off, 0, 0u);
+        DWORD rd = 0u;
+        BOOL rok = ReadFile(hf, g_pk_src_buf, psz, &rd, 0) && (rd == psz);
+        CloseHandle(hf);
+        if (!rok) return 0u;
+
+        if (!yl_lzss_decompress(g_pk_src_buf, psz, g_pk_dst_buf, rsz))
+            return 0u;
+        if (yl_crc32(g_pk_dst_buf, rsz) != g_pk_entries[i].crc32)
+            return 0u;
+
+        move_existing_aside(abs_dst);
+        HANDLE out = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ,
+                                 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        if (out == INVALID_HANDLE_VALUE) return 0u;
+        DWORD wr = 0u;
+        BOOL wok = WriteFile(out, g_pk_dst_buf, rsz, &wr, 0) && (wr == rsz);
+        if (wok) FlushFileBuffers(out);
+        CloseHandle(out);
+        return wok;
+    }
+
+    /* Fallback: loose file in same directory (dev/unpacked builds) */
+    WCHAR wkey[64], src[260];
+    wkey[0] = 0u;
+    yl_wcat_ascii(wkey, key, 64u);
+    build_path2(src, g_pkg_dir, wkey);
+    if (!file_exists_w(src)) return 0u;
+    move_existing_aside(abs_dst);
     BOOL ok = CopyFileW(src, abs_dst, 0);
     if (ok) {
         HANDLE hf = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -175,7 +308,7 @@ static BOOL step_install_sm712(void)
 {
     WCHAR dst[260];
     build_path2(dst, g_win_dir, u"System32\\drivers\\sm712.sys");
-    BOOL ok = copy_pkg_file(u"M1_Display\\SM712.SYS", dst);
+    BOOL ok = extract_pkg_file("SM712.SYS", dst);
 
     HKEY hk = 0, d0 = 0;
     DWORD disp = 0u;
@@ -207,8 +340,8 @@ static BOOL step_install_audio(void)
     WCHAR d_sys[260], d_dll[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\cs5536ac.sys");
     build_path2(d_dll, g_win_dir, u"System32\\cs5536ac.dll");
-    BOOL ok1 = copy_pkg_file(u"M2_Audio_CS5536AC\\CS5536AC.SYS", d_sys);
-    BOOL ok2 = copy_pkg_file(u"M2_Audio_CS5536AC\\CS5536AC.DLL", d_dll);
+    BOOL ok1 = extract_pkg_file("CS5536AC.SYS", d_sys);
+    BOOL ok2 = extract_pkg_file("CS5536AC.DLL", d_dll);
 
     install_or_update_service(u"cs5536ac", u"AMD CS5536 AC'97 Audio (Yeeloong 8089B)",
                               SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
@@ -235,7 +368,7 @@ static BOOL step_install_power(void)
 {
     WCHAR d_sys[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylpower.sys");
-    BOOL ok = copy_pkg_file(u"M25_Power_KB3310B\\YLPOWER.SYS", d_sys);
+    BOOL ok = extract_pkg_file("YLPOWER.SYS", d_sys);
 
     install_or_update_service(u"ylpower", u"Yeeloong 8089B Power / KB3310B EC",
                               SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
@@ -256,7 +389,7 @@ static BOOL step_install_usb(void)
 {
     WCHAR d_sys[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\usb8089.sys");
-    BOOL ok = copy_pkg_file(u"M4_USB\\USB8089.SYS", d_sys);
+    BOOL ok = extract_pkg_file("USB8089.SYS", d_sys);
 
     install_or_update_service(u"usb8089", u"Yeeloong 8089B USB 1.1/2.0 Stack",
                               SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
@@ -286,25 +419,25 @@ static BOOL step_install_network(void)
 {
     WCHAR dst[260];
     build_path2(dst, g_win_dir, u"System32\\drivers\\rtl8139.sys");
-    BOOL ok1 = copy_pkg_file(u"M2_Ethernet_RTL8139\\RTL8139.SYS", dst);
+    BOOL ok1 = extract_pkg_file("RTL8139.SYS", dst);
 
     build_path2(dst, g_win_dir, u"System32\\OEMNADRL.INF");
-    copy_pkg_file(u"M2_Ethernet_RTL8139\\OEMNADRL.INF", dst);
+    extract_pkg_file("OEMNADRL.INF", dst);
 
     build_path2(dst, g_win_dir, u"System32\\drivers\\rtl8187b.sys");
-    BOOL ok2 = copy_pkg_file(u"M4_WiFi_RTL8187B\\RTL8187B.SYS", dst);
+    BOOL ok2 = extract_pkg_file("RTL8187B.SYS", dst);
 
     build_path2(dst, g_win_dir, u"System32\\OEMNADWL.INF");
-    copy_pkg_file(u"M4_WiFi_RTL8187B\\OEMNADWL.INF", dst);
+    extract_pkg_file("OEMNADWL.INF", dst);
 
     /* Stage clean fallback directories on C:\DRV8089 for NCPA media prompts */
     CreateDirectoryW(u"C:\\DRV8089", 0);
-    CreateDirectoryW(u"C:\\DRV8089\\RTL8139", 0);
-    CreateDirectoryW(u"C:\\DRV8089\\RTL8187B", 0);
-    copy_pkg_file(u"M2_Ethernet_RTL8139\\RTL8139.SYS", u"C:\\DRV8089\\RTL8139\\RTL8139.SYS");
-    copy_pkg_file(u"M2_Ethernet_RTL8139\\OEMNADRL.INF", u"C:\\DRV8089\\RTL8139\\OEMSETUP.INF");
-    copy_pkg_file(u"M4_WiFi_RTL8187B\\RTL8187B.SYS", u"C:\\DRV8089\\RTL8187B\\RTL8187B.SYS");
-    copy_pkg_file(u"M4_WiFi_RTL8187B\\OEMSETUP.INF", u"C:\\DRV8089\\RTL8187B\\OEMSETUP.INF");
+    CreateDirectoryW(u"C:\\DRV8089\\Ethernet", 0);
+    CreateDirectoryW(u"C:\\DRV8089\\WiFi", 0);
+    extract_pkg_file("RTL8139.SYS",  u"C:\\DRV8089\\Ethernet\\RTL8139.SYS");
+    extract_pkg_file("OEMNADRL.INF", u"C:\\DRV8089\\Ethernet\\OEMSETUP.INF");
+    extract_pkg_file("RTL8187B.SYS", u"C:\\DRV8089\\WiFi\\RTL8187B.SYS");
+    extract_pkg_file("OEMSETUP.INF", u"C:\\DRV8089\\WiFi\\OEMSETUP.INF");
     return ok1 && ok2;
 }
 
@@ -327,17 +460,35 @@ static BOOL step_install_panel_and_group(void)
     WCHAR dst_panel[260], dst_setup[260];
     build_path2(dst_panel, g_win_dir, u"System32\\YLPANEL.EXE");
     build_path2(dst_setup, g_win_dir, u"System32\\YLSETUP.EXE");
-    BOOL ok = copy_pkg_file(u"YLPANEL.EXE", dst_panel);
-    copy_pkg_file(u"YLSETUP.EXE", dst_setup);
+    BOOL ok = extract_pkg_file("YLPANEL.EXE", dst_panel);
+    if (g_self_exe[0]) {
+        /* Copy self-contained YLSETUP.EXE to System32 if not already running from there */
+        BOOL same = 1u;
+        for (DWORD i = 0u; ; ++i) {
+            WCHAR a = g_self_exe[i], b = dst_setup[i];
+            if (a >= 'a' && a <= 'z') a = (WCHAR)(a - 32u);
+            if (b >= 'a' && b <= 'z') b = (WCHAR)(b - 32u);
+            if (a != b) { same = 0u; break; }
+            if (a == 0u) break;
+        }
+        if (!same) {
+            move_existing_aside(dst_setup);
+            if (CopyFileW(g_self_exe, dst_setup, 0)) {
+                HANDLE hf = CreateFileW(dst_setup, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        0, OPEN_EXISTING, 0u, 0);
+                if (hf != INVALID_HANDLE_VALUE) { FlushFileBuffers(hf); CloseHandle(hf); }
+            }
+        }
+    }
 
-    /* Silently archive CLI fallback utilities if present in package */
+    /* Silently archive CLI fallback utilities into C:\DRV8089\CLI */
     CreateDirectoryW(u"C:\\DRV8089", 0);
     CreateDirectoryW(u"C:\\DRV8089\\CLI", 0);
-    copy_pkg_file(u"CLI\\ACTEST.EXE",  u"C:\\DRV8089\\CLI\\ACTEST.EXE");
-    copy_pkg_file(u"CLI\\WAVTEST.EXE", u"C:\\DRV8089\\CLI\\WAVTEST.EXE");
-    copy_pkg_file(u"CLI\\ECCTL.EXE",   u"C:\\DRV8089\\CLI\\ECCTL.EXE");
-    copy_pkg_file(u"CLI\\USBCTL.EXE",  u"C:\\DRV8089\\CLI\\USBCTL.EXE");
-    copy_pkg_file(u"CLI\\WIFICTL.EXE", u"C:\\DRV8089\\CLI\\WIFICTL.EXE");
+    extract_pkg_file("ACTEST.EXE",  u"C:\\DRV8089\\CLI\\ACTEST.EXE");
+    extract_pkg_file("WAVTEST.EXE", u"C:\\DRV8089\\CLI\\WAVTEST.EXE");
+    extract_pkg_file("ECCTL.EXE",   u"C:\\DRV8089\\CLI\\ECCTL.EXE");
+    extract_pkg_file("USBCTL.EXE",  u"C:\\DRV8089\\CLI\\USBCTL.EXE");
+    extract_pkg_file("WIFICTL.EXE", u"C:\\DRV8089\\CLI\\WIFICTL.EXE");
 
     DWORD dde_inst = 0u;
     if (DdeInitializeW(&dde_inst, (PVOID)dde_callback, 0x00000010u /* APPCMD_CLIENTONLY */, 0u) == 0u) {
@@ -657,12 +808,14 @@ void mainCRTStartup(void)
     g_inst = GetModuleHandleW(0);
     GetWindowsDirectoryW(g_win_dir, 256u);
 
-    GetModuleFileNameW(0, g_pkg_dir, 256u);
+    GetModuleFileNameW(0, g_self_exe, 256u);
+    yl_wcpy(g_pkg_dir, g_self_exe, 260u);
     DWORD last_sep = 0u;
     for (DWORD i = 0u; g_pkg_dir[i]; ++i) {
         if (g_pkg_dir[i] == '\\') last_sep = i;
     }
     g_pkg_dir[last_sep] = 0u;
+    ylpk_init();
 
     yl_wcpy(g_log_line, u"请选择要安装的组件，点击「开始安装」继续。", 200u);
     yl_wcpy(g_status_line, u"就绪 ― 请选择要安装的组件", 200u);
