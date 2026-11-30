@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CAND_DIR = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(os.environ.get("CAND_DIR", str(ROOT / "release" / "nt351")))
 CAND_PKG = CAND_DIR / "Yeeloong8089B-NT351"
 ELF_PATH = CAND_PKG / "NT8089B.ELF"
-DBG_ELF_PATH = CAND_DIR / "nt8089b-debug.elf"
+DBG_ELF_PATH = (CAND_DIR / "nt8089b-debug.elf") if (CAND_DIR / "nt8089b-debug.elf").exists() else ELF_PATH
 
 
 def load_elf_sections_and_symbols(elf_path: Path, dbg_path: Path):
@@ -347,9 +347,9 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
     zp_words = [cpu.rd32(zp_va + off) for off in range(0, max(zp_sz, 64), 4)]
     assert reclaim_jal in zp_words or reclaim_j in zp_words
 
-    # 1e. Verify Plan-A clean 5-file release layout + YLPK8089 embedded payloads + PE audits
+    # 1e. Verify clean 6-file end-user release layout + YLPK8089 embedded payloads + PE audits
     top_entries = {p.name for p in CAND_PKG.iterdir() if p.name != ".DS_Store"}
-    expected_top = {"NT8089B.ELF", "boot.cfg", "YLSETUP.EXE", "README.txt", "SHA256SUMS"}
+    expected_top = {"NT8089B.ELF", "boot.cfg", "HAL8089B.DLL", "YLSETUP.EXE", "README.txt", "SHA256SUMS"}
     assert top_entries == expected_top, f"Unexpected release directory entries: {sorted(top_entries)}"
 
     sys.path.insert(0, str(ROOT / "src" / "nt-toolchain"))

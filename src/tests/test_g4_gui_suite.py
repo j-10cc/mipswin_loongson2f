@@ -27,8 +27,8 @@ from test_g3_qemu_smoke import QMP, bootstrap_pmon, find_elf_symbols, parse_xp_w
 ROOT = Path(__file__).resolve().parents[2]
 CAND_ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (ROOT / "release" / "nt351")
 REL_DIR = CAND_ROOT / "Yeeloong8089B-NT351"
-DBG_ELF = CAND_ROOT / "nt8089b-debug.elf"
 ELF_BIN = REL_DIR / "NT8089B.ELF"
+DBG_ELF = (CAND_ROOT / "nt8089b-debug.elf") if (CAND_ROOT / "nt8089b-debug.elf").exists() else ELF_BIN
 QEMU_BIN = ROOT / "tools" / "qemu-8089b" / "bin" / "qemu-system-mips64el"
 QEMU_IMG = Path("/opt/homebrew/bin/qemu-img") if Path("/opt/homebrew/bin/qemu-img").exists() else Path(shutil.which("qemu-img") or "qemu-img")
 

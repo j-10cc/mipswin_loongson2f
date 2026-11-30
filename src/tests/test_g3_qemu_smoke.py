@@ -38,7 +38,7 @@ CAND_REL = CAND_ROOT / "Yeeloong8089B-NT351"
 QEMU_BIN = ROOT / "tools" / "qemu-8089b" / "bin" / "qemu-system-mips64el"
 QEMU_IMG = Path("/opt/homebrew/bin/qemu-img") if Path("/opt/homebrew/bin/qemu-img").exists() else Path(shutil.which("qemu-img") or "qemu-img")
 ELF_BIN = CAND_REL / "NT8089B.ELF"
-DBG_ELF = CAND_ROOT / "nt8089b-debug.elf"
+DBG_ELF = (CAND_ROOT / "nt8089b-debug.elf") if (CAND_ROOT / "nt8089b-debug.elf").exists() else ELF_BIN
 
 
 def s64(v: int) -> int:

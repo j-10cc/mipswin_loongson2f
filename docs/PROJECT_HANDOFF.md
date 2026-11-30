@@ -22,10 +22,10 @@
 | `src/tools/` | 用户态配套工具源码：`gui/`（`ylsetup.c`、`ylpanel.c`、`ylpanel_backend.h`、`yl_win32_gui.h`）与 `cli/`（`actest.c`、`wavtest.c`、`ecctl.c`、`usbctl.c`、`wifictl.c`） |
 | `src/nt-toolchain/` | 纯 Python PE/COFF 构建工具链（`build_nt_driver.py` 含 `.rsrc` 16 色图标生成与 `.bss` 文件体积裁剪、`pe.py`）、单文件自解压覆盖区打包器 (`pack_ylsetup.py`)、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 |
 | `src/tests/` | **配套 `G1`–`G4` 可复现验证套件与日志**（`run_all.sh`、`test_g1_g2_boot_cache.py`、`test_g2_*.c`、`test_g3_qemu_smoke.py`、`test_g4_gui_suite.py`、`latest_gate_results.log`） |
-| `release/nt351/` | **最终正式交付产物目录**（`Yeeloong8089B-NT351/` 精简 5 文件：`NT8089B.ELF`、`boot.cfg`、`YLSETUP.EXE` 单文件自解压安装包、`README.txt`、`SHA256SUMS`；另含 `Yeeloong8089B-NT351.zip` 与带符号表的 `nt8089b-debug.elf`） |
+| `release/nt351/` | **最终用户交付产物目录**（`Yeeloong8089B-NT351/` 精简 6 文件：`NT8089B.ELF`、`boot.cfg`、`HAL8089B.DLL`、`YLSETUP.EXE`、`README.txt`、`SHA256SUMS`，以及对应的 `Yeeloong8089B-NT351.zip`） |
 | `tools/qemu-8089b/` & `tools/qemu-sm712/` | 基于 QEMU 10.0.13 的 8089B 仿真测试夹具（`Loongson-2F-8089B` 64-TLB 补丁、`Bonito` INT0/IP2 补丁、`SM712` `1024×600` 设备模型） |
-| `media/` | `desktop-nt351.qcow2`（已装好中文 NT 3.51 桌面的 QEMU 回归测试盘）与 `SM712-R7-SATA.img.gz`（8089B 中文文本安装源镜像） |
-| `docs/` | 本项目交接指南 (`PROJECT_HANDOFF.md`)、8089B 硬件寄存器实测基线 (`8089b-hardware.md`)、两轮发布前审查与修复记录 (`8089b-pre-release-code-review-20261129.md`)、路线图与 M3/M4 定版记录 |
+| `media/` | 本地回归测试磁盘镜像（gitignored：`desktop-nt351.qcow2`、`SM712-R7-SATA.img.gz`） |
+| `docs/` | 用户使用手册 (`USER_MANUAL.md` 及 `images/` 实机截图)、项目技术架构与交接指南 (`PROJECT_HANDOFF.md`) 与 8089B 硬件寄存器实测基线 (`8089b-hardware.md`) |
 
 ### 1.2 全量构建产物与源码对照表
 

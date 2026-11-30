@@ -106,7 +106,7 @@ PY
 
     mkdir -p "$work/dist"
     cp "$work/arc/build/nt8089b.elf"       "$work/dist/NT8089B.ELF"
-    cp "$work/arc/build/nt8089b-debug.elf" "$work/dist/nt8089b-debug.elf"
+    cp "$tc/ref/hal.dll"                   "$work/dist/HAL8089B.DLL"
     python3 "$tc/pack_ylsetup.py" \
         --exe "$out/ylsetup/YLSETUP.EXE" \
         --out "$work/dist/YLSETUP.EXE" \
@@ -178,13 +178,13 @@ fi
 
 rm -rf "$REL/M1_Display" "$REL/M2_Ethernet_RTL8139" "$REL/M2_Audio_CS5536AC" \
        "$REL/M25_Power_KB3310B" "$REL/M4_USB" "$REL/M4_WiFi_RTL8187B" \
-       "$REL/CLI" "$REL/YLPANEL.EXE"
+       "$REL/CLI" "$REL/YLPANEL.EXE" "$OUT_ROOT/nt8089b-debug.elf"
 
 cp "$DIST_TMP/NT8089B.ELF"       "$REL/NT8089B.ELF"
-cp "$DIST_TMP/nt8089b-debug.elf" "$OUT_ROOT/nt8089b-debug.elf"
+cp "$DIST_TMP/HAL8089B.DLL"      "$REL/HAL8089B.DLL"
 cp "$DIST_TMP/YLSETUP.EXE"       "$REL/YLSETUP.EXE"
 
-(cd "$REL" && shasum -a 256 NT8089B.ELF boot.cfg YLSETUP.EXE README.txt > SHA256SUMS)
+(cd "$REL" && shasum -a 256 NT8089B.ELF boot.cfg HAL8089B.DLL YLSETUP.EXE README.txt > SHA256SUMS)
 
 find "$REL" -name ".DS_Store" -delete
 rm -f "$OUT_ROOT/Yeeloong8089B-NT351.zip"
