@@ -20,7 +20,9 @@
 ├── src/
 │   ├── build-all.sh             # 一键全量可复现构建脚本（生成 NT8089B.ELF + 单文件自解压 YLSETUP.EXE 并打包至 release/nt351/）
 │   ├── arc/                     # M0/M2/M3/M4 统一 ARC 引导器、PMON 交接、HAL 总线扩展与龙芯 2F 缓存/TLB 源码
-│   ├── nt-toolchain/            # NT 3.51 MIPS PE 构建器（含 .rsrc 图标与 .bss 裁剪）、YLPK 打包器、驱动/GUI/CLI 源码、inf/ 与参考导入库
+│   ├── drivers/                 # 全部 NT 3.51 内核/MME 硬件驱动源码（显卡/有线/音频/电源/USB/无线）与 inf/ 安装清单
+│   ├── tools/                   # 用户态配套工具源码：gui/（YLSETUP/YLPANEL 图形工具）与 cli/（备用命令行工具）
+│   ├── nt-toolchain/            # 纯构建工具链：MIPS PE 构建器（含 .rsrc 图标与 .bss 裁剪）、YLPK 打包器、specs/ 与 ref/ 导入库
 │   └── tests/                   # 配套 G1–G4 自动化回归测试套件（MIPS III 机器码单测、宿主驱动单测、QEMU 冒烟与单文件双阶段 GUI 验收）
 ├── docs/                        # 完整项目交接文档 (PROJECT_HANDOFF.md)、硬件寄存器基线、路线图与发布审查记录
 ├── release/

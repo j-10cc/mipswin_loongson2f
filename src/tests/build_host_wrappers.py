@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-"""Generates host-clang wrappers in a temp build dir directly from live nt-toolchain/ sources
+"""Generates host-clang wrappers in a temp build dir directly from live src/drivers/ sources
 (changing only MIPS inline `cache`/`sync`/`mtc0` asm & fixed KSEG1 MMIO constants to host hooks)
-so G2 C harnesses execute the exact production C functions without polluting nt-toolchain/.
+so G2 C harnesses execute the exact production C functions without polluting src/drivers/.
 """
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NT = ROOT / "src" / "nt-toolchain"
+NT = ROOT / "src" / "drivers"
 
 
 def strip_mips_asm(src: str) -> str:

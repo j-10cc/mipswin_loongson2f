@@ -18,7 +18,9 @@
 |---|---|
 | `src/build-all.sh` | **唯一顶层可复现构建入口**：默认从源码完整重构建并更新 `release/nt351/`，亦支持 `--candidate-dir <dir>` 与 `--check-only` 无副作用构建自检（含可执行 ELF 段零 `0x00000000` 机器字门禁） |
 | `src/arc/` | 统一 ARC 引导固件、PMON2000 交接参数解析、Bonito64 / CS5536 VSA2 PCI 配置读写、SM712 板级初始化及 NT 内核/HAL 内存态热补丁（双中断路由、软关机、L1/L2 同色感知缓存、常驻 `IP7` 硬件看门狗）源码 |
-| `src/nt-toolchain/` | 纯 Python PE/COFF 构建器 (`build_nt_driver.py` 含 `.rsrc` 16 色图标生成与 `.bss` 文件体积裁剪、`pe.py`)、单文件自解压覆盖区打包器 (`pack_ylsetup.py`)、驱动安装清单 (`inf/*.INF`)、全部 NT 3.51 驱动/DLL/GUI/CLI C 源码、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 (`ntoskrnl.exe`、`hal.dll`、`ndis.sys`、`videoprt.sys`、`kernel32.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`、`comdlg32.dll`、`winmm.dll`) |
+| `src/drivers/` | 全部 NT 3.51 内核与 MME 硬件驱动 C 源码（`sm712`、`rtl8139`、`cs5536ac`、`ylpower`、`usb8089`、`rtl8187b`）及 `inf/*.INF` 安装清单 |
+| `src/tools/` | 用户态配套工具源码：`gui/`（`ylsetup.c`、`ylpanel.c`、`ylpanel_backend.h`、`yl_win32_gui.h`）与 `cli/`（`actest.c`、`wavtest.c`、`ecctl.c`、`usbctl.c`、`wifictl.c`） |
+| `src/nt-toolchain/` | 纯 Python PE/COFF 构建工具链（`build_nt_driver.py` 含 `.rsrc` 16 色图标生成与 `.bss` 文件体积裁剪、`pe.py`）、单文件自解压覆盖区打包器 (`pack_ylsetup.py`)、`specs/*.json` 导入符号表及 `ref/` 原版参考导入库 |
 | `src/tests/` | **配套 `G1`–`G4` 可复现验证套件与日志**（`run_all.sh`、`test_g1_g2_boot_cache.py`、`test_g2_*.c`、`test_g3_qemu_smoke.py`、`test_g4_gui_suite.py`、`latest_gate_results.log`） |
 | `release/nt351/` | **最终正式交付产物目录**（`Yeeloong8089B-NT351/` 精简 5 文件：`NT8089B.ELF`、`boot.cfg`、`YLSETUP.EXE` 单文件自解压安装包、`README.txt`、`SHA256SUMS`；另含 `Yeeloong8089B-NT351.zip` 与带符号表的 `nt8089b-debug.elf`） |
 | `tools/qemu-8089b/` & `tools/qemu-sm712/` | 基于 QEMU 10.0.13 的 8089B 仿真测试夹具（`Loongson-2F-8089B` 64-TLB 补丁、`Bonito` INT0/IP2 补丁、`SM712` `1024×600` 设备模型） |
@@ -30,19 +32,19 @@
 | 阶段 | 产物文件 | 类型 | 对应核心源码 (`src/`) | 导入规范 (`src/nt-toolchain/specs/`) | 核心功能 |
 |---|---|---|---|---|---|
 | **M0 / M2 / M3 / M4** | `NT8089B.ELF` | MIPS3 ELF32 | `arc/pmon-m0-boot.c`, `pmon-m0-ecoff.c`, `pmon-m0-entry.S`, `pmon-m2-hal.c`, `pmon-m0-diag.c`, `pmon-coherency-2f.c` | `arc/Makefile` + `pmon-clean.ld` | ARC 引导双项菜单、只读预检热补丁、Bonito/CS5536 PCI 桥、IP6+IP2 中断、软关机、PFN 状态位图同色 L1/L2 缓存、IP7 看门狗 |
-| **M1** | `SM712.SYS` | 视频微端口 | `nt-toolchain/sm712.c`, `sm712-nt351.h` | `sm712.json` | Silicon Motion SM712 `1024×600` 16-bit RGB565 (`60 Hz`) 显示驱动 |
-| **M2.1** | `RTL8139.SYS` | NDIS 3.0 微端口 | `nt-toolchain/rtl8139.c` | `rtl8139.json` | 板载 Realtek RTL8139 (`10ec:8139`, `bonito_irq 37`) 10/100M 有线以太网驱动（4 槽 FIFO 背压与卡死自愈） |
-| **M2.2** | `CS5536AC.SYS` | 内核音频驱动 | `nt-toolchain/cs5536ac.c` | `cs5536ac.json` | CS5536 ACC (`1022:2093`) PRD 环形 DMA + ALC203 48 kHz AC'97 音频驱动（支持硬件指针单调统计与 BM0 原地暂停/恢复） |
-| **M2.2** | `CS5536AC.DLL` | 用户态 MME DLL | `nt-toolchain/cs5536ac_dll.c` | `cs5536ac_dll.json` | WinMM `wodMessage` 异步 WaveOut 驱动（独立后台工作线程、无溢出分相重采样、硬件进度 `WOM_DONE` 与无损 `Pause/Restart/Reset`） |
-| **M2.2** | `ACTEST.EXE` / `WAVTEST.EXE` | Win32 CLI | `nt-toolchain/actest.c`, `wavtest.c` | `actest.json`, `wavtest.json` | 内核 AC'97 直通蜂鸣自检与标准 MME `waveOutWrite` 音频回放验证工具 |
-| **M2.5 / M3** | `YLPOWER.SYS` | 内核 EC 驱动 | `nt-toolchain/ylpower.c` | `ylpower.json` | KB3310B EC 电池/温度/风扇/背光读写、跨驱动共享 EC 自旋锁、软关机/EC 重启接口与 M3 缓存遥测读取 |
-| **M2.5 / M3** | `ECCTL.EXE` | Win32 CLI | `nt-toolchain/ecctl.c` | `ecctl.json` | 命令行电源状态、背光调节 (`0..8`)、M3 同色 TLB 装填遥测 (`ecctl cache`) 与关机/重启工具 |
-| **M4.1 / M4.2** | `USB8089.SYS` | 内核总线+外设驱动 | `nt-toolchain/usb8089.c`, `usb8089_defs.h`, `usb8089_hcd.h`, `usb8089_hid.h`, `usb8089_msc.h` | `usb8089.json` (导出 5 个 URB API) | NEC + CS5536 EHCI 2.0 (IAA 门铃安全回收) / OHCI 1.1 (SOF 帧推进回收)、Hub、HID 键鼠、BOT 存储 (`S:/U:/V:`) |
-| **M4.1 / M4.2** | `USBCTL.EXE` | Win32 CLI | `nt-toolchain/usbctl.c` | `usbctl.json` | USB 拓扑/HID 诊断、`NT8089B.ELF` 看门狗查看 (`usbctl diag`)、EHCI/OHCI 在线切换、FAT32 写时复制传输（LFN 校验读取 + 严格 `8.3` 写入） |
-| **M4.3** | `RTL8187B.SYS` | NDIS 3.0 微端口 | `nt-toolchain/rtl8187b.c`, `rtl8187b_hw.h`, `rtl8187b_crypto.h` | `rtl8187b.json` (导入 `USB8089.SYS`) | 板载 `0bda:8189` RTL8187B + RTL8225z2 802.11b/g 无线驱动（Open / WEP / WPA2-PSK AES-CCMP + 标准 Group-TKIP + 48-bit 防重放 + EC 射频控制） |
-| **M4.3** | `CLI/WIFICTL.EXE` | Win32 CLI | `nt-toolchain/wifictl.c` | `wifictl.json` | 无线扫描、PBKDF2 密钥派生与连接（支持隐藏 SSID）、EC 射频开关与开机自动重连管理（归档于 `CLI/` 备用） |
-| **M5** | `YLSETUP.EXE` | Win32 GUI (单文件自解压) | `nt-toolchain/ylsetup.c`, `yl_win32_gui.h`, `pack_ylsetup.py`, `inf/*.INF` | `ylsetup.json` (`--icon setup`) | **逸珑 8089B 驱动安装程序**：内嵌 `YLPK8089`（LZSS + CRC32 校验）PE 覆盖区打包全部 17 个驱动/INF/控制中心/CLI 产物（~238 KB 单文件零外部依赖），支持 `MoveFileW` 原子升级在用映像、`FlushFileBuffers` + `RegFlushKey` 即时落盘、网卡 NCPA 引导、`C:\DRV8089\` INF/CLI 归档及 Unicode DDE 创建「逸珑 8089B」程序组 |
-| **M5** | `YLPANEL.EXE` | Win32 GUI | `nt-toolchain/ylpanel.c`, `ylpanel_backend.h`, `yl_win32_gui.h` | `ylpanel.json` (`--icon panel`) | **8089B 控制中心**：原生 NT 3.51 3D 五选项卡管理套件（`电源`、`无线网络`、`USB` 含点击总线状态查看挂载拓扑详情弹窗及双栏 FAT32/FAT16 传输、`音频`、`高级` 含同色缓存遥测/常驻 IP7 看门狗/USB 键鼠状态/EC 寄存器读写 Dump） |
+| **M1** | `SM712.SYS` | 视频微端口 | `drivers/sm712.c`, `sm712-nt351.h` | `sm712.json` | Silicon Motion SM712 `1024×600` 16-bit RGB565 (`60 Hz`) 显示驱动 |
+| **M2.1** | `RTL8139.SYS` | NDIS 3.0 微端口 | `drivers/rtl8139.c` | `rtl8139.json` | 板载 Realtek RTL8139 (`10ec:8139`, `bonito_irq 37`) 10/100M 有线以太网驱动（4 槽 FIFO 背压与卡死自愈） |
+| **M2.2** | `CS5536AC.SYS` | 内核音频驱动 | `drivers/cs5536ac.c` | `cs5536ac.json` | CS5536 ACC (`1022:2093`) PRD 环形 DMA + ALC203 48 kHz AC'97 音频驱动（支持硬件指针单调统计与 BM0 原地暂停/恢复） |
+| **M2.2** | `CS5536AC.DLL` | 用户态 MME DLL | `drivers/cs5536ac_dll.c` | `cs5536ac_dll.json` | WinMM `wodMessage` 异步 WaveOut 驱动（独立后台工作线程、无溢出分相重采样、硬件进度 `WOM_DONE` 与无损 `Pause/Restart/Reset`） |
+| **M2.2** | `ACTEST.EXE` / `WAVTEST.EXE` | Win32 CLI | `tools/cli/actest.c`, `wavtest.c` | `actest.json`, `wavtest.json` | 内核 AC'97 直通蜂鸣自检与标准 MME `waveOutWrite` 音频回放验证工具 |
+| **M2.5 / M3** | `YLPOWER.SYS` | 内核 EC 驱动 | `drivers/ylpower.c` | `ylpower.json` | KB3310B EC 电池/温度/风扇/背光读写、跨驱动共享 EC 自旋锁、软关机/EC 重启接口与 M3 缓存遥测读取 |
+| **M2.5 / M3** | `ECCTL.EXE` | Win32 CLI | `tools/cli/ecctl.c` | `ecctl.json` | 命令行电源状态、背光调节 (`0..8`)、M3 同色 TLB 装填遥测 (`ecctl cache`) 与关机/重启工具 |
+| **M4.1 / M4.2** | `USB8089.SYS` | 内核总线+外设驱动 | `drivers/usb8089.c`, `usb8089_defs.h`, `usb8089_hcd.h`, `usb8089_hid.h`, `usb8089_msc.h` | `usb8089.json` (导出 5 个 URB API) | NEC + CS5536 EHCI 2.0 (IAA 门铃安全回收) / OHCI 1.1 (SOF 帧推进回收)、Hub、HID 键鼠、BOT 存储 (`S:/U:/V:`) |
+| **M4.1 / M4.2** | `USBCTL.EXE` | Win32 CLI | `tools/cli/usbctl.c` | `usbctl.json` | USB 拓扑/HID 诊断、`NT8089B.ELF` 看门狗查看 (`usbctl diag`)、EHCI/OHCI 在线切换、FAT32 写时复制传输（LFN 校验读取 + 严格 `8.3` 写入） |
+| **M4.3** | `RTL8187B.SYS` | NDIS 3.0 微端口 | `drivers/rtl8187b.c`, `rtl8187b_hw.h`, `rtl8187b_crypto.h` | `rtl8187b.json` (导入 `USB8089.SYS`) | 板载 `0bda:8189` RTL8187B + RTL8225z2 802.11b/g 无线驱动（Open / WEP / WPA2-PSK AES-CCMP + 标准 Group-TKIP + 48-bit 防重放 + EC 射频控制） |
+| **M4.3** | `CLI/WIFICTL.EXE` | Win32 CLI | `tools/cli/wifictl.c` | `wifictl.json` | 无线扫描、PBKDF2 密钥派生与连接（支持隐藏 SSID）、EC 射频开关与开机自动重连管理（安装后归档于 `C:\DRV8089\CLI\` 备用） |
+| **M5** | `YLSETUP.EXE` | Win32 GUI (单文件自解压) | `tools/gui/ylsetup.c`, `yl_win32_gui.h`, `nt-toolchain/pack_ylsetup.py`, `drivers/inf/*.INF` | `ylsetup.json` (`--icon setup`) | **逸珑 8089B 驱动安装程序**：内嵌 `YLPK8089`（LZSS + CRC32 校验）PE 覆盖区打包全部 17 个驱动/INF/控制中心/CLI 产物（~238 KB 单文件零外部依赖），支持 `MoveFileW` 原子升级在用映像、`FlushFileBuffers` + `RegFlushKey` 即时落盘、网卡 NCPA 引导、`C:\DRV8089\` INF/CLI 归档及 Unicode DDE 创建「逸珑 8089B」程序组 |
+| **M5** | `YLPANEL.EXE` | Win32 GUI | `tools/gui/ylpanel.c`, `ylpanel_backend.h`, `yl_win32_gui.h` | `ylpanel.json` (`--icon panel`) | **8089B 控制中心**：原生 NT 3.51 3D 五选项卡管理套件（`电源`、`无线网络`、`USB` 含点击总线状态查看挂载拓扑详情弹窗及双栏 FAT32/FAT16 传输、`音频`、`高级` 含同色缓存遥测/常驻 IP7 看门狗/USB 键鼠状态/EC 寄存器读写 Dump） |
 
 ---
 

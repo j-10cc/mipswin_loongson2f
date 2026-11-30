@@ -24,7 +24,7 @@ echo "=== [G1 + G2.1] Bootloader ELF Static Audit & MIPS III Machine-Code Execut
 python3 "$SUITE_DIR/test_g1_g2_boot_cache.py" "$CAND_DIR"
 
 echo ""
-echo "=== [G2 Prep] Generating Host Wrappers from Live nt-toolchain/ C Sources ==="
+echo "=== [G2 Prep] Generating Host Wrappers from Live src/drivers/ C Sources ==="
 python3 "$SUITE_DIR/build_host_wrappers.py" "$WORK_DIR/inc"
 python3 "$SUITE_DIR/format_fat_images.py" "$WORK_DIR/fat"
 
@@ -36,7 +36,7 @@ clang "${CC_FLAGS[@]}" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_usb_hcd_msc.c" -o "
 
 echo ""
 echo "=== [G2.3] USBCTL FAT16/FAT32 Mirror Rollback, Media Lease & Flush Gating + fsck_msdos (RR06, RR07, RR09, R07, R20) ==="
-clang "${CC_FLAGS[@]}" -I"$ROOT_DIR/src/nt-toolchain" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_fat_usbctl.c" -o "$WORK_DIR/test_g2_fat_usbctl"
+clang "${CC_FLAGS[@]}" -I"$ROOT_DIR/src/tools/cli" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_fat_usbctl.c" -o "$WORK_DIR/test_g2_fat_usbctl"
 "$WORK_DIR/test_g2_fat_usbctl" \
     "$WORK_DIR/fat/part_fat32.img" \
     "$WORK_DIR/fat/part_fat32_cardb.img" \
@@ -50,7 +50,7 @@ clang "${CC_FLAGS[@]}" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_cs5536ac_sys.c" -o 
 
 echo ""
 echo "=== [G2.5] RTL8187B GTK Idempotency, TKIP S-Box GF(2^8) & CS5536AC.DLL Stall/Error Paths (RR10, RR11, RR13, R02, R12, R17-R19) ==="
-clang "${CC_FLAGS[@]}" -I"$ROOT_DIR/src/nt-toolchain" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_wifi_audio.c" -lpthread -o "$WORK_DIR/test_g2_wifi_audio"
+clang "${CC_FLAGS[@]}" -I"$ROOT_DIR/src/drivers" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_wifi_audio.c" -lpthread -o "$WORK_DIR/test_g2_wifi_audio"
 "$WORK_DIR/test_g2_wifi_audio"
 
 if [[ "$WITH_QEMU" -eq 1 ]]; then

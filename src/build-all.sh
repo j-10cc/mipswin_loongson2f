@@ -74,31 +74,34 @@ PY
     echo "[2/3] Building NT 3.51 MIPS drivers, MME DLL, and utilities..."
     local py="python3 $work/nt-toolchain/build_nt_driver.py"
     local tc="$work/nt-toolchain"
+    local drv="$work/drivers"
+    local gui="$work/tools/gui"
+    local cli="$work/tools/cli"
     local out="$work/build-pe"
     rm -rf "$out" && mkdir -p "$out"
 
-    $py --source "$tc/sm712.c"        --output-dir "$out/sm712"   --output-name SM712.SYS    --spec "$tc/specs/sm712.json"
-    $py --source "$tc/rtl8139.c"      --output-dir "$out/rtl8139" --output-name RTL8139.SYS  --spec "$tc/specs/rtl8139.json"
-    $py --source "$tc/cs5536ac.c"     --output-dir "$out/ac"      --output-name CS5536AC.SYS --spec "$tc/specs/cs5536ac.json"
-    $py --source "$tc/cs5536ac_dll.c" --output-dir "$out/acdll"   --output-name CS5536AC.DLL --spec "$tc/specs/cs5536ac_dll.json" \
+    $py --source "$drv/sm712.c"        --output-dir "$out/sm712"   --output-name SM712.SYS    --spec "$tc/specs/sm712.json"
+    $py --source "$drv/rtl8139.c"      --output-dir "$out/rtl8139" --output-name RTL8139.SYS  --spec "$tc/specs/rtl8139.json"
+    $py --source "$drv/cs5536ac.c"     --output-dir "$out/ac"      --output-name CS5536AC.SYS --spec "$tc/specs/cs5536ac.json"
+    $py --source "$drv/cs5536ac_dll.c" --output-dir "$out/acdll"   --output-name CS5536AC.DLL --spec "$tc/specs/cs5536ac_dll.json" \
         --subsystem 2 --entry DllMain --base 0x10000000 --dll --exports DriverProc,wodMessage
-    $py --source "$tc/actest.c"       --output-dir "$out/actest"  --output-name ACTEST.EXE   --spec "$tc/specs/actest.json" \
+    $py --source "$cli/actest.c"       --output-dir "$out/actest"  --output-name ACTEST.EXE   --spec "$tc/specs/actest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/wavtest.c"      --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$tc/specs/wavtest.json" \
+    $py --source "$cli/wavtest.c"      --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$tc/specs/wavtest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/ylpower.c"      --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$tc/specs/ylpower.json"
-    $py --source "$tc/ecctl.c"        --output-dir "$out/ecctl"   --output-name ECCTL.EXE    --spec "$tc/specs/ecctl.json" \
+    $py --source "$drv/ylpower.c"      --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$tc/specs/ylpower.json"
+    $py --source "$cli/ecctl.c"        --output-dir "$out/ecctl"   --output-name ECCTL.EXE    --spec "$tc/specs/ecctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/usb8089.c"      --output-dir "$out/usb8089"  --output-name USB8089.SYS  --spec "$tc/specs/usb8089.json" \
+    $py --source "$drv/usb8089.c"      --output-dir "$out/usb8089"  --output-name USB8089.SYS  --spec "$tc/specs/usb8089.json" \
         --exports Usb8089FindDevice,Usb8089ControlTransfer,Usb8089BulkTransfer,Usb8089SubmitAsyncBulk,Usb8089CancelEndpoint
-    $py --source "$tc/usbctl.c"       --output-dir "$out/usbctl"   --output-name USBCTL.EXE   --spec "$tc/specs/usbctl.json" \
+    $py --source "$cli/usbctl.c"       --output-dir "$out/usbctl"   --output-name USBCTL.EXE   --spec "$tc/specs/usbctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/rtl8187b.c"     --output-dir "$out/rtl8187b" --output-name RTL8187B.SYS --spec "$tc/specs/rtl8187b.json"
-    $py --source "$tc/wifictl.c"      --output-dir "$out/wifictl"  --output-name WIFICTL.EXE  --spec "$tc/specs/wifictl.json" \
+    $py --source "$drv/rtl8187b.c"     --output-dir "$out/rtl8187b" --output-name RTL8187B.SYS --spec "$tc/specs/rtl8187b.json"
+    $py --source "$cli/wifictl.c"      --output-dir "$out/wifictl"  --output-name WIFICTL.EXE  --spec "$tc/specs/wifictl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/ylsetup.c"      --output-dir "$out/ylsetup"  --output-name YLSETUP.EXE  --spec "$tc/specs/ylsetup.json" \
+    $py --source "$gui/ylsetup.c"      --output-dir "$out/ylsetup"  --output-name YLSETUP.EXE  --spec "$tc/specs/ylsetup.json" \
         --subsystem 2 --entry mainCRTStartup --base 0x00400000 --icon setup
-    $py --source "$tc/ylpanel.c"      --output-dir "$out/ylpanel"  --output-name YLPANEL.EXE  --spec "$tc/specs/ylpanel.json" \
+    $py --source "$gui/ylpanel.c"      --output-dir "$out/ylpanel"  --output-name YLPANEL.EXE  --spec "$tc/specs/ylpanel.json" \
         --subsystem 2 --entry mainCRTStartup --base 0x00400000 --icon panel
 
     mkdir -p "$work/dist"
@@ -108,16 +111,16 @@ PY
         --exe "$out/ylsetup/YLSETUP.EXE" \
         --out "$work/dist/YLSETUP.EXE" \
         --add "SM712.SYS=$out/sm712/SM712.SYS" \
-        --add "SM712.INF=$tc/inf/SM712.INF" \
+        --add "SM712.INF=$drv/inf/SM712.INF" \
         --add "CS5536AC.SYS=$out/ac/CS5536AC.SYS" \
         --add "CS5536AC.DLL=$out/acdll/CS5536AC.DLL" \
         --add "YLPOWER.SYS=$out/ylpower/YLPOWER.SYS" \
         --add "USB8089.SYS=$out/usb8089/USB8089.SYS" \
         --add "RTL8139.SYS=$out/rtl8139/RTL8139.SYS" \
-        --add "OEMNADRL.INF=$tc/inf/OEMNADRL.INF" \
+        --add "OEMNADRL.INF=$drv/inf/OEMNADRL.INF" \
         --add "RTL8187B.SYS=$out/rtl8187b/RTL8187B.SYS" \
-        --add "OEMNADWL.INF=$tc/inf/OEMNADWL.INF" \
-        --add "OEMSETUP.INF=$tc/inf/OEMSETUP.INF" \
+        --add "OEMNADWL.INF=$drv/inf/OEMNADWL.INF" \
+        --add "OEMSETUP.INF=$drv/inf/OEMSETUP.INF" \
         --add "YLPANEL.EXE=$out/ylpanel/YLPANEL.EXE" \
         --add "ACTEST.EXE=$out/actest/ACTEST.EXE" \
         --add "WAVTEST.EXE=$out/wavtest/WAVTEST.EXE" \
@@ -141,7 +144,7 @@ if command -v mipsel-linux-gnu-gcc >/dev/null 2>&1; then
 else
     echo "Using Lima VM ($SSH_HOST) for MIPS cross-compilation..."
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$SRC_DIR" \
-        build-all.sh arc nt-toolchain | \
+        build-all.sh arc drivers tools nt-toolchain | \
     ssh -F "$SSH_CFG" "$SSH_HOST" '
         set -euo pipefail
         export TMPDIR=/dev/shm
