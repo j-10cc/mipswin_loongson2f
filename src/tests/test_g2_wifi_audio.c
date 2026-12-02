@@ -733,10 +733,50 @@ static void test_rr13_audio_stall_shortwrite_and_errors(void)
     printf("[PASS] RR13/R17-R19: 450ms stall stays 0 consumed/0 WOM_DONE, stall recovery, 8x short-write, write/query error abort & RESET recovery verified.\n");
 }
 
+static void test_full_duplex_mme_interfaces(void)
+{
+    assert(mxdMessage(0, MXDM_GETNUMDEVS, 0, 0, 0) == 1u);
+    assert(auxMessage(0, AUXDM_GETNUMDEVS, 0, 0, 0) == 1u);
+    assert(widMessage(0, WIDM_GETNUMDEVS, 0, 0, 0) == 1u);
+    assert(modMessage(0, MODM_GETNUMDEVS, 0, 0, 0) == 1u);
+
+    MIXERCAPSW mxc;
+    memset(&mxc, 0, sizeof(mxc));
+    assert(mxdMessage(0, MXDM_GETDEVCAPS, 0, (DWORD_PTR)&mxc, sizeof(mxc)) == MMSYSERR_NOERROR);
+    assert(mxc.cDestinations == 2u);
+
+    MIXERLINEW ml;
+    memset(&ml, 0, sizeof(ml));
+    ml.cbStruct = sizeof(ml);
+    ml.dwDestination = 0u;
+    assert(mxdMessage(0, MXDM_GETLINEINFO, 0, (DWORD_PTR)&ml, MIXER_GETLINEINFOF_DESTINATION) == MMSYSERR_NOERROR);
+    assert(ml.cConnections == 3u && ml.cControls == 2u);
+
+    MIDIOUTCAPSW moc;
+    memset(&moc, 0, sizeof(moc));
+    assert(modMessage(0, MODM_GETDEVCAPS, 0, (DWORD_PTR)&moc, sizeof(moc)) == MMSYSERR_NOERROR);
+    assert(moc.wVoices >= 16u);
+
+    WAVEINCAPSW wic;
+    memset(&wic, 0, sizeof(wic));
+    assert(widMessage(0, WIDM_GETDEVCAPS, 0, (DWORD_PTR)&wic, sizeof(wic)) == MMSYSERR_NOERROR);
+    assert(wic.wChannels == 2u);
+
+    DWORD_PTR midi_user = 0;
+    DWORD_PTR midi_desc[4] = { (DWORD_PTR)0x3001u, 0, 0, 0 };
+    assert(modMessage(0, MODM_OPEN, (DWORD_PTR)&midi_user, (DWORD_PTR)midi_desc, 0) == MMSYSERR_NOERROR);
+    assert(modMessage(0, MODM_DATA, midi_user, 0x00403C90u, 0) == MMSYSERR_NOERROR); /* Note On C4 */
+    assert(modMessage(0, MODM_DATA, midi_user, 0x00003C80u, 0) == MMSYSERR_NOERROR); /* Note Off C4 */
+    assert(modMessage(0, MODM_CLOSE, midi_user, 0, 0) == MMSYSERR_NOERROR);
+
+    printf("[PASS] Full-Duplex MME: mxdMessage (2 dests), auxMessage, widMessage (WaveIn) & modMessage (16-ch GM MIDI synth) verified.\n");
+}
+
 int main(void)
 {
     test_rr10_gtk_idempotency();
     test_rr11_tkip_sbox_256_and_0xbc_vector();
     test_rr13_audio_stall_shortwrite_and_errors();
+    test_full_duplex_mme_interfaces();
     return 0;
 }

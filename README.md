@@ -17,7 +17,7 @@
 | **引导 / HAL / 缓存** | `NT8089B.ELF` + `HAL8089B.DLL` | PMON2000 交接与免手敲自启、3 秒桌面/安装双项菜单、Bonito64 + CS5536 PCI 桥接、`IP6` + `IP2` 双中断路由、龙芯 2F `64 KiB` L1 + `512 KiB` L2 同色感知写回缓存（桌面同色装填率 ~99%）、常驻 `IP7` 硬件看门狗与顶部诊断横幅 |
 | **显示** | `SM712.SYS` | Silicon Motion SM712 `1024×600` 16-bit（65,536 色 RGB565，60 Hz）原生高彩显示 |
 | **有线网络** | `RTL8139.SYS` | Realtek RTL8139 NDIS 3.0 10/100M 以太网（4 槽 FIFO 背压、DHCP / TCP/IP） |
-| **音频** | `CS5536AC.SYS` + `CS5536AC.DLL` | AMD CS5536 AC'97 + Realtek ALC203 48 kHz 音频，标准 WinMM 异步 WaveOut（支持硬件进度与 BM0 原地暂停/续播） |
+| **音频** | `CS5536AC.SYS` + `CS5536AC.DLL` | AMD CS5536 AC'97 + Realtek ALC203 全双工 48 kHz 音频，完整实现 WinMM 异步 WaveOut（含 BM0 原地暂停/续播）、WaveIn 录音（BM1）、系统混音器 (`mxdMessage`/`auxMessage`) 与 16 通道 General MIDI 软波表合成器 (`modMessage`) |
 | **电源与 EC** | `YLPOWER.SYS` | 软关机自动断电、ENE KB3310B EC 电池/温度/风扇监控、0–8 级 LCD 背光调节、M3 缓存遥测 |
 | **USB 1.1/2.0** | `USB8089.SYS` | NEC `uPD720102` + CS5536 双引擎 EHCI 2.0 / OHCI 1.1、Hub、有线/2.4GHz 无线复合 HID 键鼠、板载 SD 读卡器（`S:`）与外接 U 盘（`U:`/`V:`）热插拔 |
 | **无线网络** | `RTL8187B.SYS` | 板载 Realtek RTL8187B (`0bda:8189` + `RTL8225z2`) NDIS 3.0 802.11b/g 驱动（开放 / 隐藏 SSID / WEP / WPA2-PSK AES-CCMP + Group-TKIP + EC 射频开关 + 开机自动重连） |

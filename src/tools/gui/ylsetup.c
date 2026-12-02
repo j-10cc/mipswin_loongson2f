@@ -353,12 +353,32 @@ static BOOL step_install_audio(void)
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
         reg_set_sz(hk, u"wave", u"cs5536ac.dll");
+        reg_set_sz(hk, u"mixer", u"cs5536ac.dll");
+        reg_set_sz(hk, u"midi", u"cs5536ac.dll");
+        reg_set_sz(hk, u"aux", u"cs5536ac.dll");
+        reg_set_sz(hk, u"midimapper", u"midimap.dll");
         RegCloseKey(hk);
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\drivers.desc",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"cs5536ac.dll", u"AMD CS5536 AC'97 Audio (ALC203)");
+        reg_set_sz(hk, u"cs5536ac.dll", u"AMD CS5536 AC'97 Full-Duplex Audio, Mixer & GM Synth (ALC203)");
+        RegCloseKey(hk);
+    }
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SYSTEM\\CurrentControlSet\\Control\\MediaResources\\MIDI\\cs5536ac.dll<0000>",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        reg_set_sz(hk, u"Driver", u"cs5536ac.dll");
+        reg_set_sz(hk, u"FriendlyName", u"CS5536 AC97 Synth (ALC203)");
+        reg_set_dword(hk, u"Active", 1u);
+        RegCloseKey(hk);
+    }
+    if (RegCreateKeyExW((HKEY)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,
+                        u"Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        reg_set_sz(hk, u"CurrentInstrument", u"cs5536ac.dll<0000>");
+        reg_set_dword(hk, u"UseScheme", 0u);
+        reg_set_dword(hk, u"AutoScheme", 0u);
         RegCloseKey(hk);
     }
     return ok1 && ok2;

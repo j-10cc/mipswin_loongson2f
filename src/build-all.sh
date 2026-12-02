@@ -84,7 +84,7 @@ PY
     $py --source "$drv/rtl8139.c"      --output-dir "$out/rtl8139" --output-name RTL8139.SYS  --spec "$tc/specs/rtl8139.json"
     $py --source "$drv/cs5536ac.c"     --output-dir "$out/ac"      --output-name CS5536AC.SYS --spec "$tc/specs/cs5536ac.json"
     $py --source "$drv/cs5536ac_dll.c" --output-dir "$out/acdll"   --output-name CS5536AC.DLL --spec "$tc/specs/cs5536ac_dll.json" \
-        --subsystem 2 --entry DllMain --base 0x10000000 --dll --exports DriverProc,wodMessage
+        --subsystem 2 --entry DllMain --base 0x10000000 --dll --exports DriverProc,wodMessage,widMessage,mxdMessage,modMessage,auxMessage
     $py --source "$cli/actest.c"       --output-dir "$out/actest"  --output-name ACTEST.EXE   --spec "$tc/specs/actest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$cli/wavtest.c"      --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$tc/specs/wavtest.json" \

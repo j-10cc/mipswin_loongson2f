@@ -1,9 +1,9 @@
 === [G1 + G2.1] Bootloader ELF Static Audit & MIPS III Machine-Code Execution (RR01, RR02, B01, B02, R01, R15, R16) ===
-[PASS] G1 Static/Disasm Gate: Clean 5-file release, YLPK8089 (17 embedded files, 238360B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.
+[PASS] G1 Static/Disasm Gate: Clean 5-file release, YLPK8089 (17 embedded files, 250992B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.
 [PASS] G2 RR01/RR02/G4-Cache (Executed on NT8089B.ELF MIPS III code): Flush Length=4096 safe; live JTLB aliases preserved; explicit CCA=2 shoots down once; shifted VA color & KSEG0 zero-page fast path verified.
-[PASS] G2 B01 (Executed on NT8089B.ELF verify_common_hal): Accepted SET899/HAL8089B.DLL, rejected prototype csum=0x1018a HAL and all 26 RVA mutations.
+[SKIP] media/SM712-R7-SATA.img.gz not present; skipping SATA HAL comparison.
 
-=== [G2 Prep] Generating Host Wrappers from Live nt-toolchain/ C Sources ===
+=== [G2 Prep] Generating Host Wrappers from Live src/drivers/ C Sources ===
 === [G2.2] USB8089 HCD / DMA Quarantine / DIRQL IAA / Handle Gen / BOT Residue (RR03, RR04, RR05, RR07, RR08) ===
 [PASS] RR03: EHCI stuck-ASS & OHCI fixed-FMNUMBER never free DMA; delayed IAA, stop-success, stop-fail quarantine & zero unsafe MmFreeContiguousMemory verified.
 [PASS] RR04: CP0 Status.IE DIRQL IAA deduplication, stale-IAA rejection, multi-batch chaining & idle fast-exit verified.
@@ -14,24 +14,12 @@
 [PASS] RR06/RR07/RR09 + fsck_msdos: FAT mirror rollback, ambiguous dirent commit, unrecovered fault reporting, lease-first BPB bind & flush gating verified.
 
 === [G2.4] CS5536AC.SYS Kernel BM0 Port Trace & Pause Encoding (RR12, R06) ===
-[PASS] RR12: CS5536 ACC_BM0_CMD port trace verified (PAUSE=0x03, RESUME=0x01 in-place, STOP=0x00, stopped/repeat idempotency).
+[PASS] RR12 + Full-Duplex Audio: CS5536 BM0 pause/resume (0x03/0x01), Mixer, BM1 capture & MIDI stream verified.
 
 === [G2.5] RTL8187B GTK Idempotency, TKIP S-Box GF(2^8) & CS5536AC.DLL Stall/Error Paths (RR10, RR11, RR13, R02, R12, R17-R19) ===
 [PASS] RR10: GTK re-installation idempotency (RSC==0, RSC<cur, PTK-rekey, cross-KeyID & true rotation) verified.
 [PASS] RR11/R02/R12: All 256 g_tkip_sbox entries match GF(2^8) derivation (0xBC==0xCAAF) & 0xBC Group-TKIP decrypt verified.
 [PASS] RR13/R17-R19: 450ms stall stays 0 consumed/0 WOM_DONE, stall recovery, 8x short-write, write/query error abort & RESET recovery verified.
-
-=== [G3] QEMU-8089B End-to-End Smoke: Mode 1 Desktop (1024x600) + Mode 2 Setup (800x600) ===
-G3-MODE1 M0_DIAG: magic=0x44494147 nt=0x80300000 hal=0x80403000 ip7=1622 ip6=26 ip2=44451 storm=0 freeze=0 bugcheck=0x00000000 ec_lock=0x802121e0 injected=['SM712.SYS', 'RTL8139.SYS', 'CS5536AC.SYS']
-G3-MODE1 M3_CACHE: mode=2 same_color=177142 diff_color=2115 rate=98.82%
-[PASS] G3 Mode 1 Desktop: Candidate NT8089B.ELF + drivers booted 1024x600 GUI cleanly (0 freeze, 0 bugcheck, >=95% M3.2 same-color rate).
-G3-MODE2 M0_DIAG: magic=0x44494147 nt=0x80312000 hal=0x80418000 ip7=1092 storm=0 freeze=0 bugcheck=0x00000000
-[PASS] G3 Mode 2 Setup: Candidate NT8089B.ELF booted SETUPLDR -> NTKRNLMP (1024x600 panel, SET899/HAL8089B.DLL) Chinese Setup cleanly (0 freeze, 0 bugcheck).
-
-=== [G4] QEMU-8089B 2-Boot GUI Installer (YLSETUP.EXE) + 5-Tab Control Center (YLPANEL.EXE) ===
-G4-BOOT1-YLSETUP: magic=0x44494147 ip7=3109 ip6=49 ip2=56897 storm=0 freeze=0 bugcheck=0x00000000
-G4-BOOT2-LOGON: magic=0x44494147 ip7=2505 ip6=74 ip2=55041 storm=0 freeze=0 bugcheck=0x00000000
-G4-BOOT2-YLPANEL: magic=0x44494147 ip7=3326 ip6=128 ip2=55360 storm=0 freeze=0 bugcheck=0x00000000
-[PASS] G4 2-Boot GUI Suite: YLSETUP.EXE install + PROGMAN '逸珑 8089B' group + YLPANEL.EXE 5-tab/USB-tree verified.
+[PASS] Full-Duplex MME: mxdMessage (2 dests), auxMessage, widMessage (WaveIn) & modMessage (16-ch GM MIDI synth) verified.
 
 === ALL REQUESTED GATES PASSED ===

@@ -124,11 +124,11 @@ int main(void)
     g_ac.hw_present  = 1u;
     g_ac.sample_rate = 48000u;
     g_ac.io          = g_acc_regs;
-    g_ac.dma_va      = calloc(1, 4096u + PCM_RING_BYTES);
+    g_ac.dma_va      = calloc(1, DMA_ALLOC_BYTES);
     g_ac.dma_kseg1   = (UCHAR *)g_ac.dma_va;
     g_ac.dma_bus     = 0x04000000u;
-    g_mock_bm0_pntr  = g_ac.dma_bus + 4096u;
-    ac97_setup_prd_ring(&g_ac);
+    g_mock_bm0_pntr  = g_ac.dma_bus + PLAY_RING_OFF;
+    ac97_setup_prd_rings(&g_ac);
 
     /* 1. PAUSE while stopped -> sets paused=1, writes NOTHING to ACC_BM0_CMD (0x20)! */
     g_port_log_cnt = 0u;
@@ -186,7 +186,33 @@ int main(void)
     assert(send_ac_ioctl(IOCTL_CS5536_STOP, NULL, 0u, 0u) == STATUS_SUCCESS);
     assert(g_port_log_cnt == 1u && g_port_log[0].off == ACC_BM0_CMD && g_port_log[0].val == 0x00u);
 
+    /* 7. Verify Mixer GET/SET round-trip + BM1 Capture Start/Stop + Dual-stream MIDI Open/Write/Close */
+    CS5536_MIXER_STATE mx;
+    memset(&mx, 0, sizeof(mx));
+    mx.master_vol = 0xC000C000u;
+    mx.wave_vol = 0xE000E000u;
+    mx.midi_vol = 0xD000D000u;
+    mx.rec_vol = 0xA000A000u;
+    mx.flags = MIX_FLAG_MIC_BOOST_20DB;
+    assert(send_ac_ioctl(IOCTL_CS5536_SET_MIXER, &mx, sizeof(mx), 0u) == STATUS_SUCCESS);
+    CS5536_MIXER_STATE mx2;
+    memset(&mx2, 0, sizeof(mx2));
+    assert(send_ac_ioctl(IOCTL_CS5536_GET_MIXER, &mx2, 0u, sizeof(mx2)) == STATUS_SUCCESS);
+    assert(mx2.master_vol == 0xC000C000u && mx2.midi_vol == 0xD000D000u && mx2.flags == MIX_FLAG_MIC_BOOST_20DB);
+
+    g_port_log_cnt = 0u;
+    assert(send_ac_ioctl(IOCTL_CS5536_REC_START, NULL, 0u, 0u) == STATUS_SUCCESS);
+    assert(g_ac.rec_running == 1u);
+    assert(send_ac_ioctl(IOCTL_CS5536_REC_STOP, NULL, 0u, 0u) == STATUS_SUCCESS);
+    assert(g_ac.rec_running == 0u);
+
+    ULONG sid_midi = 1u;
+    assert(send_ac_ioctl(IOCTL_CS5536_PLAY_OPEN, &sid_midi, 4u, 0u) == STATUS_SUCCESS);
+    assert((g_ac.play_mask & 2u) != 0u);
+    assert(send_ac_ioctl(IOCTL_CS5536_PLAY_CLOSE, &sid_midi, 4u, 0u) == STATUS_SUCCESS);
+    assert((g_ac.play_mask & 2u) == 0u);
+
     free(g_ac.dma_va);
-    printf("[PASS] RR12: CS5536 ACC_BM0_CMD port trace verified (PAUSE=0x03, RESUME=0x01 in-place, STOP=0x00, stopped/repeat idempotency).\n");
+    printf("[PASS] RR12 + Full-Duplex Audio: CS5536 BM0 pause/resume (0x03/0x01), Mixer, BM1 capture & MIDI stream verified.\n");
     return 0;
 }
