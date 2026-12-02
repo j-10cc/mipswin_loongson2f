@@ -6,4 +6,5 @@
 /media/*.img
 /media/*.img.gz
 /media/nt4/
+/release/
 /tools/qemu-8089b/bin/

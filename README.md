@@ -3,7 +3,7 @@
 本项目实现了 **Windows NT Workstation 3.51 (MIPS)** 在 **龙梦逸珑 8089B**（`Loongson-2F` + `Bonito64` + `CS5536` + `SM712` + `ENE KB3310B EC`）真机上的完整原生移植，提供统一 ARC 引导固件、全套板载硬件驱动、龙芯 2F L1/L2 同色缓存加速、USB 1.1/2.0 协议栈、板载 802.11b/g WPA2-PSK 无线网卡驱动，以及 Windows NT 3.51 原生风格的图形化单文件安装程序与控制中心。
 
 - **终端用户安装与使用指南**：[`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（含从原装未修改 NT 3.51 MIPS 安装介质出发的完整步骤、控制中心截图与 FAQ）
-- **发布包下载目录**：[`release/nt351/`](release/nt351/)（[`Yeeloong8089B-NT351.zip`](release/nt351/Yeeloong8089B-NT351.zip)）
+- **发布包下载**：[GitHub Releases](https://github.com/j-10cc/mipswin_loongson2f/releases)（下载 `Yeeloong8089B-NT351.zip`）
 - **技术架构与硬件参考**：[`docs/PROJECT_HANDOFF.md`](docs/PROJECT_HANDOFF.md) · [`docs/8089b-hardware.md`](docs/8089b-hardware.md)
 
 ---
@@ -38,10 +38,6 @@
 │   ├── PROJECT_HANDOFF.md           # 完整技术架构与代码索引
 │   ├── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
 │   └── skill/                       # 面向其他龙芯 2F 机型复用的双适配 Skill（引导/内核 + 驱动）
-├── release/
-│   └── nt351/
-│       ├── Yeeloong8089B-NT351/     # 最终用户发布目录（6 个文件：ELF/boot.cfg/HAL/YLSETUP/README/SHA256SUMS）
-│       └── Yeeloong8089B-NT351.zip  # 最终用户一键下载压缩包
 ├── src/
 │   ├── build-all.sh                 # 一键全量可复现构建脚本
 │   ├── arc/                         # 统一 ARC 引导器、HAL 扩展、龙芯 2F 缓存/TLB 与看门狗源码 (NT8089B.ELF)
