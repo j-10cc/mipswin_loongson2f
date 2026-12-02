@@ -1,33 +1,32 @@
-# New Loongson-2F Board Bring-Up Checklist
+# 新龙芯 2F 机型板级移植检查清单
 
-Use this checklist when porting `NT8089B.ELF` to another Loongson-2F machine
-(e.g., Fuloong 2F, Yeeloong 8101B, LynLoong, Gdium).
+将 `NT8089B.ELF` 移植到其他龙芯 2F 机型（如福珑 2F、逸珑 8101B、灵龙、Gdium 等）时，按本清单逐项核对：
 
-## 1. PMON2000 Handoff & Memory Map
-- [ ] Verify PMON entry registers (`$a0=argc`, `$a1=argv`, `$a2=envp`, `$a3=callvec`) and `memsize` / `highmemsize` parsing.
-- [ ] Confirm safe low-RAM reservation window (default `0x80200000 - 0x802FFFFF`) does not collide with PMON resident code or `SETUPLDR` (`0x80600000`).
-- [ ] Confirm `M0_DIAG` physical page (`0x002ff000`) is reserved and mapped uncached (`CCA=2`).
+## 1. PMON2000 交接与内存布局
+- [ ] 核实 PMON 入口参数（`$a0=argc`、`$a1=argv`、`$a2=envp`、`$a3=callvec`）及 `memsize` / `highmemsize` 解析。
+- [ ] 确认低端常驻保留区（默认 `0x80200000 - 0x802FFFFF`）与该机型 PMON 常驻区及 `SETUPLDR`（`0x80600000`）无冲突。
+- [ ] 确认 `M0_DIAG` 物理共享页（`0x002ff000`）已保留且恒定映射为 `CCA=2`。
 
-## 2. Northbridge (Bonito64) & Southbridge PCI Topology
-- [ ] Enumerate Bus 0 PCI devices via PMON `pcicfg` / Linux `lspci -nnvv` and record exact `(dev, fn)` and BARs for:
-  - Display controller (e.g., SM712 `00:08.0` or SiS315E on Fuloong 2F)
-  - Ethernet controller (e.g., RTL8139 / RTL8111)
-  - Southbridge (`CS5536` `00:0e.0` or `VIA VT82C686B`)
-  - IDE/SATA controller (legacy `0x1F0/0x3F6` vs PCI native BARs)
-  - USB OHCI / EHCI controllers (`NEC uPD720102`, `CS5536 00:0e.4/5`, etc.)
-- [ ] If the southbridge uses virtual/hidden PCI headers (like CS5536 VSA2 `00:0e.4/5`), capture their 64-byte config headers during ARC init into `M0_DIAG` so NT's built-in PCI probe is undisturbed while the USB driver consumes them directly.
+## 2. 北桥（Bonito64）与南桥 PCI 拓扑
+- [ ] 通过 PMON `pcicfg` 或 Linux `lspci -nnvv` 采集 Bus 0 全部设备的 `(dev, fn)`、Vendor/Device ID 与 BAR：
+  - 显示控制器（如逸珑 SM712 `00:08.0`、福珑 2F SiS315E 等）
+  - 有线网卡（如 RTL8139 / RTL8111）
+  - 南桥芯片（`CS5536` `00:0e.0` 或 `VIA VT82C686B`）
+  - IDE/SATA 控制器（传统 `0x1F0/0x3F6` 端口 vs PCI 原生 BAR）
+  - USB OHCI / EHCI 控制器（如 `NEC uPD720102`、`CS5536 00:0e.4/5` 等）
+- [ ] 若南桥存在虚拟/隐藏 PCI 配置头（如 CS5536 VSA2 `00:0e.4/5`），在 ARC 初始化阶段读取其 64 字节配置头存入 `M0_DIAG`，避免干扰 NT 原生 PCI 探测，专供 USB 驱动消费。
 
-## 3. Dual Interrupt Routing (`IP6` + `IP2`)
-- [ ] Map every onboard PCI device to its exact Bonito64 IRQ line (`IP6`) or Southbridge 8259 PIC IRQ line (`IP2`).
-- [ ] Set `BONITO_INTPOL` (active-low for PCI) **once** during init; never toggle `BONITO_INTPOL` at runtime.
-- [ ] For shared level-triggered 8259 IRQs (e.g., `IRQ 11` for CS5536 AC'97 + USB), explicitly set the corresponding bit in `ELCR2` (`0x4d1`) to level-triggered mode.
-- [ ] Keep storm-guard threshold conservative (only mask an IRQ if `< 40 us` tight loop with zero `EPC` progress for `>= 16384` consecutive interrupts).
+## 3. 双中断控制器路由（`IP6` + `IP2`）
+- [ ] 逐一核实每个板载外设的 Bonito64 IRQ 线（`IP6`）或南桥 8259 PIC IRQ 线（`IP2`）。
+- [ ] 在初始化阶段一次性设定 `BONITO_INTPOL`（PCI 低电平有效），**运行时严禁翻转**。
+- [ ] 对共享电平触发的 8259 IRQ（如 CS5536 AC'97/USB 共享 `IRQ 9`/`IRQ 11`），显式置位 `ELCR2`（`0x4d1`）对应电平触发位。
+- [ ] 中断风暴保护阈值保持保守（仅当 `< 40 µs` 紧循环且被抢占 `EPC` 连续 `>= 16384` 次未推进时才屏蔽）。
 
-## 4. Board Power-Off, EC & Display Console
-- [ ] Implement board-specific `HalReturnToFirmware` power-off sequence (e.g. Loongson-2F GPIO0 low on Yeeloong 8089B, or ACPI/PM1_CNT on Fuloong 2F).
-- [ ] If an EC (like KB3310B) is present, allocate a resident `KSEG0` spinlock (`M0_DIAG->ec_lock_kseg0`) shared across power/RF-kill drivers.
-- [ ] Configure framebuffer geometry (`width`, `height`, `stride`, `bpp`, VRAM phys) for ARC console and resident `IP7` watchdog banner.
+## 4. 软关机、EC 与控制台显存
+- [ ] 适配新机型的 `HalReturnToFirmware` 软关机断电序列（如逸珑 8089B 拉低龙芯 2F GPIO0，福珑 2F 操作南桥 ACPI `PM1_CNT`）。
+- [ ] 若存在共享 EC（如 KB3310B），在 `KSEG0` 分配常驻自旋锁并通过 `M0_DIAG->ec_lock_kseg0` 发布。
+- [ ] 配置新机型的帧缓冲参数（宽、高、行跨度、位深、显存物理基址），供 ARC 文本控制台与 `IP7` 看门狗横幅使用。
 
-## 5. Resident Watchdog & Dual-Mode Verification
-- [ ] Hook `CP0 IP7` (`CLOCK2_LEVEL = 28`) and `KeBugCheckEx`; read preempted `OldIrql` from `KTRAP_FRAME + 0x114` and exclude `KiIdleLoop` range.
-- [ ] Run `audit_elf_2f.py` -> MIPS III cache/TLB unit tests -> Mode 1 Desktop + Mode 2 Setup boot tests.
+## 5. 常驻看门狗与双模式验收
+- [ ] 挂接 `CP0 IP7`（`CLOCK2_LEVEL = 28`）与 `KeBugCheckEx`；从 `KTRAP_FRAME + 0x114` 读取真实被抢占 `OldIrql` 并排除 `KiIdleLoop` 区间。
+- [ ] 依次通过 `audit_elf_2f.py` → MIPS III 缓存/TLB 机器码单测 → Mode 1 桌面与 Mode 2 安装启动实测。

@@ -1,15 +1,11 @@
-# Interrupt Synchronization, BTB Erratum & Handle Lifetime Rules
+# 中断同步、BTB 勘误与句柄生命周期规范
 
-## 1. Ban `KeSynchronizeExecution` -> Use Inline `CP0 Status.IE` (`RR04`)
+## 1. 禁用 `KeSynchronizeExecution` → 改用内联 `CP0 Status.IE`（`RR04`）
 
-### Why `KeSynchronizeExecution` Fails on Loongson-2F
-Windows NT's `KeSynchronizeExecution(Interrupt, SynchronizeRoutine, Context)`
-executes inside `KSEG0` (`NTOSKRNL.EXE`) and performs an indirect `jalr` to
-`SynchronizeRoutine` in `KSEG2` (driver image) at DIRQL. On Loongson-2F, this
-cross-segment indirect jump pattern triggers a BTB pipeline/bus lockup under
-interrupt load.
+### 为何龙芯 2F 上必须禁用 `KeSynchronizeExecution`
+Windows NT 的 `KeSynchronizeExecution(Interrupt, SynchronizeRoutine, Context)` 运行在 `KSEG0`（`NTOSKRNL.EXE`）内，会在 DIRQL 通过间接跳转 `jalr` 跳入 `KSEG2`（驱动映像）中的回调。在龙芯 2F 上，该跨段间接跳转模式在高并发中断下会触发 BTB 流水线/总线死锁。
 
-### Approved Replacement (Inline `CP0 Status.IE` Critical Section)
+### 标准替代实现（内联 `CP0 Status.IE` 临界区）
 
 ```c
 static inline ULONG loongson_irq_save_disable(void) {
@@ -34,49 +30,34 @@ static inline void loongson_irq_restore(ULONG sr) {
 }
 ```
 
-*(With `-Wa,-mfix-loongson2f-nop`, each `nop` assembles to `or $at, $at, $zero`,
-never `0x00000000`.)*
+*（配合 `-Wa,-mfix-loongson2f-nop`，每条 `nop` 自动汇编为 `or $at, $at, $zero`，绝不会产生 `0x00000000`。）*
 
-### Rules for Inline `CP0 Status.IE` Sections
-- Keep the critical section **strictly bounded** (only pointer swaps, flag
-  checks, or ringing a single doorbell register like `EHCI IAAD`).
-- Never call pageable code, `KeStallExecutionProcessor` for long waits, or NT
-  dispatcher APIs while `Status.IE == 0`.
-- Enforce via `audit_pe_driver.py` that `KeSynchronizeExecution\0` never appears
-  in any driver PE binary.
+### 使用约束
+- 临界区必须**极短且无阻塞**（仅做链表指针摘挂、标志位更新或敲响单个门铃寄存器如 `EHCI IAAD`）。
+- `Status.IE == 0` 期间严禁调用分页代码、长延时 `KeStallExecutionProcessor` 或 NT 调度器 API。
+- 通过 `audit_pe_driver.py` 强制门禁校验：任意驱动二进制中绝不允许出现 `KeSynchronizeExecution\0`。
 
 ---
 
-## 2. Cross-Driver Shared Hardware Spinlock (e.g., EC `0x1fd00380`)
+## 2. 跨驱动共享硬件自旋锁（如 EC `0x1fd00380`）
 
-When two independent drivers access the same indexed I/O port pair (e.g.
-`YLPOWER.SYS` reading battery/backlight and `RTL8187B.SYS` toggling RF-kill on
-ENE KB3310B EC):
-1. Allocate a single 32-bit spinlock word in resident `KSEG0` firmware RAM and
-   publish its `KSEG0` address via `M0_DIAG->ec_lock_kseg0`.
-2. Every driver accessing the shared hardware MUST:
+当多个独立驱动共享同一组索引/数据 I/O 端口（例如 `YLPOWER.SYS` 读写电池/背光、`RTL8187B.SYS` 切换无线射频开关）时：
+1. 在常驻 `KSEG0` 固件内存中分配唯一 32 位自旋锁字，经 `M0_DIAG->ec_lock_kseg0` 发布地址。
+2. 每个访问该硬件的驱动必须遵循：
    - `sr = loongson_irq_save_disable();`
-   - Acquire the `KSEG0` spinlock (`ll`/`sc` or single-core test-and-set under `IE=0`).
-   - Perform the complete index-high / index-low / data transaction.
-   - Release the spinlock and `loongson_irq_restore(sr);`.
+   - 获取 `KSEG0` 自旋锁；
+   - 完成完整的高字节索引 / 低字节索引 / 数据读写事务；
+   - 释放自旋锁并 `loongson_irq_restore(sr);`。
 
 ---
 
-## 3. Hotplug Device Handle Generations & Media Leases (`RR05`, `RR07`)
+## 3. 热插拔设备句柄代数与存储介质租约（`RR05`、`RR07`）
 
-### 3.1 Generation-Tagged Exported Handles
-When a bus driver (e.g. `USB8089.SYS`) exports transfer APIs to client drivers
-(e.g. `RTL8187B.SYS`), raw slot numbers `1..16` are unsafe across hotplug:
-- Encode `handle = ((gen & 0x03FFFFFFu) << 5) | (slot & 0x1Fu)` (bit 31 reserved
-  for simulator/special flags; `gen` is monotonically incremented and never 0).
-- Every exported entry (`ControlTransfer`, `BulkTransfer`, `SubmitAsyncBulk`,
-  `CancelEndpoint`) MUST re-verify `(handle_gen == slot->gen && slot->present)`
-  **inside** `xfer_lock` / `async_lock` before touching any HCD structure.
+### 3.1 带代数的跨驱动设备句柄
+总线驱动（如 `USB8089.SYS`）向客户端驱动（如 `RTL8187B.SYS`）导出传输 API 时，绝不能直接暴露裸槽位号 `1..16`：
+- 句柄编码格式：`handle = ((gen & 0x03FFFFFFu) << 5) | (slot & 0x1Fu)`（第 31 位保留作仿真标记；`gen` 单调递增且永不为 0）。
+- 所有导出入口（`ControlTransfer`、`BulkTransfer`、`SubmitAsyncBulk`、`CancelEndpoint`）都必须在 `xfer_lock` / `async_lock` 内二次校验 `(handle_gen == slot->gen && slot->present)`。
 
-### 3.2 Removable Storage Media Leases
-- Maintain a monotonic `media_gen` counter per storage slot; increment on
-  `UNIT ATTENTION`, disconnect, or media change.
-- User-mode raw-sector tools (e.g. FAT32 transfer utilities) MUST bind their
-  BPB/FAT cache to the current `media_gen` and pass it in every sector R/W
-  IOCTL; the kernel rejects stale `media_gen` immediately to prevent corrupting
-  a newly inserted card/drive.
+### 3.2 可移动存储介质租约
+- 每个存储槽位维护单调递增的 `media_gen`，在收到 `UNIT ATTENTION`、拔出或换卡时立即递增。
+- 用户态裸扇区工具（如 FAT32 传输工具）必须将 BPB/FAT 缓存绑定到当前 `media_gen` 并在每次扇区读写 IOCTL 中传回；内核检测到过期 `media_gen` 立即拒绝，防止旧盘偏移写入新插卡片。

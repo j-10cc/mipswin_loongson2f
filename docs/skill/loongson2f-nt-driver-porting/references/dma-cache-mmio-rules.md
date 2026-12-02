@@ -1,39 +1,30 @@
-# PCI DMA, Cache Maintenance & MMIO Boundary Rules (Loongson-2F)
+# PCI DMA、缓存维护与 MMIO 边界规范（龙芯 2F）
 
-## 1. Bonito64 PCI Bus-Master DMA Address Translation
+## 1. Bonito64 PCI 总线主控 DMA 地址换算
 
-On Loongson-2F + Bonito64 boards, physical RAM at `0x00000000..0x0FFFFFFF` is
-mapped into PCI bus space at `0x80000000..0x8FFFFFFF` (controlled by
-`BONITO_PCIMAP_CFG` at `0xbfe00010`):
+在龙芯 2F + Bonito64 平台上，物理内存 `0x00000000..0x0FFFFFFF` 映射至 PCI 总线空间的 `0x80000000..0x8FFFFFFF`（由 `0xbfe00010` 处的 `BONITO_PCIMAP_CFG` 控制）：
 
 ```c
 static inline ULONG phys_to_pci_dma(ULONG phys) {
-    /* Verify board pcimap_cfg if porting to a non-8089B northbridge */
+    /* 若移植到非 8089B 北桥，请读取对应 pcimap_cfg 寄存器动态换算 */
     return phys | 0x80000000u;
 }
 ```
 
-- Always pass `phys_to_pci_dma(phys)` into PCI DMA descriptor/ring base
-  registers (`RTL8139` `RBSTART`/`TSAD0..3`, `CS5536` `ACC_BM0_PRD`, `EHCI`
-  `ASYNCLISTADDR`/`PERIODICLISTBASE`, `OHCI` `HcHCCA`).
-- Keep DMA allocations strictly below `256 MiB` (`max_addr.LowPart = 0x0FFFFFFFu`).
+- 写入 PCI DMA 描述符/环基址寄存器（`RTL8139` `RBSTART`/`TSAD0..3`、`CS5536` `ACC_BM0_PRD`/`ACC_BM1_PRD`、`EHCI` `ASYNCLISTADDR`/`PERIODICLISTBASE`、`OHCI` `HcHCCA`）时必须使用 `phys_to_pci_dma(phys)`。
+- 连续 DMA 内存分配上限必须限制在低 `256 MiB` 以内（`max_addr.LowPart = 0x0FFFFFFFu`）。
 
 ---
 
-## 2. Descriptor Rings (`KSEG1`) vs Data Buffers (`KSEG0`)
+## 2. 描述符环（`KSEG1`）与数据缓冲（`KSEG0`）分层纪律
 
-### 2.1 Hardware Descriptors / Rings -> `KSEG1` Only
-- Allocate contiguous physical memory via `MmAllocateContiguousMemory`.
-- Convert the physical address to `KSEG1`:
+### 2.1 硬件描述符与环 → 仅经 `KSEG1` 无缓存访问
+- 通过 `MmAllocateContiguousMemory` 申请连续物理页，并将物理地址转换为 `KSEG1`：
   `volatile UCHAR *ring_kseg1 = (volatile UCHAR *)(uintptr_t)(0xA0000000u | phys);`
-- After writing descriptor fields (`next`, `buf_ptr`, `status`/`OWN` bit last),
-  issue `__asm__ volatile("sync" ::: "memory");` before ringing the hardware
-  doorbell.
-- **Why**: Eliminates any possibility of VIPT L1 or L2 write-back aliasing
-  between CPU descriptor updates and PCI bus-master reads/writes.
+- 写入描述符字段（最后写入 `OWN`/激活位）后执行 `__asm__ volatile("sync" ::: "memory");`，再触发硬件门铃。
+- **目的**：从根源消除 CPU 与 PCI 总线主控之间的 L1 VIPT / L2 写回缓存别名。
 
-### 2.2 Large Data Buffers via `KSEG0` -> Explicit `0x15` + `0x17` Cache Ops
-When using `KSEG0` (`0x80000000 | phys`) for bulk DMA payloads:
+### 2.2 经 `KSEG0` 访问的大块 DMA 数据缓冲 → 显式 `0x15` + `0x17` 缓存操作
 
 ```c
 static inline void dma_flush_kseg0_range(ULONG phys, ULONG len) {
@@ -50,41 +41,36 @@ static inline void dma_flush_kseg0_range(ULONG phys, ULONG len) {
 }
 ```
 
-- **DMA Write (CPU -> Device)**: Fill buffer -> `dma_flush_kseg0_range(phys, len)` -> arm hardware descriptor.
-- **DMA Read (Device -> CPU)**:
-  1. `dma_flush_kseg0_range(phys, len)` **before** arming hardware (prevents
-     stale dirty lines from evicting into RAM while DMA is in flight).
-  2. Wait for hardware completion.
-  3. `dma_flush_kseg0_range(phys, len)` **again** before CPU reads received bytes.
+- **DMA 写（CPU → 外设）**：填数据 → `dma_flush_kseg0_range(phys, len)` → 提交硬件描述符。
+- **DMA 读（外设 → CPU）**：
+  1. 提交前先 `dma_flush_kseg0_range(phys, len)`（防止旧脏缓存行在 DMA 进行期间被驱逐回写覆盖接收数据）。
+  2. 等待硬件完成。
+  3. 完成后再次 `dma_flush_kseg0_range(phys, len)`，再由 CPU 读取数据。
 
 ---
 
-## 3. DMA Hardware Ownership Quarantine (`RR03`)
+## 3. DMA 硬件所有权隔离铁律（`RR03`）
 
-**Never free a DMA buffer unless hardware has proven it stopped referencing it.**
+**除非硬件已明确证明停止引用该 DMA 内存，否则绝不允许释放！**
 
-| Controller / Engine | Mandatory Hardware Release Proof | If Proof Fails (Timeout / Wedged HW) |
+| 控制器 / 引擎 | 必须等待的硬件释放确认 | 确认失败（超时 / 硬件卡死）处理 |
 |---|---|---|
-| **EHCI Async QH** | `USBCMD.IAAD` doorbell rung -> `USBSTS.IAA` asserted in ISR | Mark `PIPE_STATE_QUARANTINED`; **do NOT call `MmFreeContiguousMemory`** |
-| **OHCI ED/TD** | `HcFmNumber` strictly advances across >= 2 SOF frames after unlink | Mark `PIPE_STATE_QUARANTINED`; retain DMA |
-| **EHCI / OHCI Halt** | `USBSTS.HCHalted == 1` (EHCI) or `HCR == 0` & non-`OPERATIONAL` (OHCI) | Set `hc->dma_quarantined = 1`; retain entire controller DMA pool |
-| **Audio BM0 / NIC Ring** | Stop command written + status register confirms halted | Retain ring until clean stop |
+| **EHCI 异步 QH** | 敲响 `USBCMD.IAAD` → ISR 收到 `USBSTS.IAA` | 标记 `PIPE_STATE_QUARANTINED`；**严禁调用 `MmFreeContiguousMemory`** |
+| **OHCI ED/TD** | 摘链后 `HcFmNumber` 严格推进 `>= 2` 个 SOF 帧 | 标记 `PIPE_STATE_QUARANTINED`；永久扣留 DMA |
+| **EHCI / OHCI 停机** | `USBSTS.HCHalted == 1`（EHCI）或 `HCR == 0` 且脱离 `OPERATIONAL`（OHCI） | 置位 `hc->dma_quarantined = 1`；扣留整组 DMA 池 |
+| **音频 BM0/BM1 / 网卡环** | 写入停止命令并读回状态确认停机 | 确认前不释放环形缓冲 |
 
-- **Anti-Pattern (Forbidden)**: `if (++retries > 20) MmFreeContiguousMemory(...)`.
-  A wedged controller can still DMA-write into freed kernel pool pages seconds
-  later and cause random bugchecks.
+- **严禁反模式**：`if (++retries > 20) MmFreeContiguousMemory(...)`。卡死的硬件可能数秒后仍发起 DMA 写，直接踩踏已重新分配给内核的内存引发随机蓝屏。
 
 ---
 
-## 4. MMIO Access & PCI Posted-Write Readback
+## 4. MMIO 访存与 PCI Posted Write 回读刷写
 
-- Map MMIO BARs strictly uncached (`MmMapIoSpace(pa, size, FALSE)` or direct
-  `KSEG1`).
-- PCI writes through Bonito64 are **posted** (buffered in the bridge).
-- **Mandatory IRQ Ordering**:
-  1. Mask device interrupts (`IMR = 0` / `USBINTR = 0`) and clear pending status.
-  2. **Read back a register on the same device** (`(void)READ_REG(dev, REG_ISR)` + `sync`) to flush the posted write.
-  3. Register ISR (`NdisMRegisterInterrupt` / `IoConnectInterrupt`).
-  4. Enable interrupts.
-- Inside an ISR: ack/mask the hardware source and **read back** before returning
-  so the level-triggered line deasserts before the CPU re-enables interrupts.
+- 所有 MMIO BAR 必须以无缓存方式映射（`MmMapIoSpace(pa, size, FALSE)` 或直走 `KSEG1`）。
+- 经 Bonito64 发出的 PCI 写操作为 **Posted Write**（会在北桥写缓冲中驻留）。
+- **强制中断初始化与退出顺序**：
+  1. 屏蔽设备中断掩码（`IMR = 0` / `USBINTR = 0`）并清除挂起状态位。
+  2. **回读同一设备寄存器一次**（`(void)READ_REG(dev, REG_ISR)` + `sync`）刷清写队列。
+  3. 注册 ISR（`NdisMRegisterInterrupt` / `IoConnectInterrupt`）。
+  4. 开启设备中断。
+- 在 ISR 内应答/屏蔽硬件中断源后同样必须**回读一次**，确保电平触发中断线在 CPU 重新开中断前已撤除。

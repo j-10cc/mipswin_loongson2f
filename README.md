@@ -4,7 +4,7 @@
 
 - **终端用户安装与使用指南**：[`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（含从原装未修改 NT 3.51 MIPS 安装介质出发的完整步骤、控制中心截图与 FAQ）
 - **发布包下载**：[GitHub Releases](https://github.com/j-10cc/mipswin_loongson2f/releases)（下载 `Yeeloong8089B-NT351.zip`）
-- **技术架构与硬件参考**：[`docs/PROJECT_HANDOFF.md`](docs/PROJECT_HANDOFF.md) · [`docs/8089b-hardware.md`](docs/8089b-hardware.md)
+- **硬件寄存器基线与复用技能**：[`docs/8089b-hardware.md`](docs/8089b-hardware.md) · [`docs/skill/`](docs/skill/)
 
 ---
 
@@ -35,7 +35,6 @@
 ├── docs/
 │   ├── USER_MANUAL.md               # 终端用户完整安装、驱动部署与控制中心使用手册
 │   ├── images/                      # 用户手册配套实机/仿真截图
-│   ├── PROJECT_HANDOFF.md           # 完整技术架构与代码索引
 │   ├── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
 │   └── skill/                       # 面向其他龙芯 2F 机型复用的双适配 Skill（引导/内核 + 驱动）
 ├── src/

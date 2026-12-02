@@ -1,81 +1,50 @@
 ---
 name: loongson2f-nt-boot-kernel
 description: >-
-  Port and verify ARC bootloaders, PMON2000 handoff, HAL in-memory patching,
-  dual-controller IRQ routing, and Loongson-2F L1/L2 VIPT color-aware cache/TLB
-  coherency for Windows NT (MIPS) on Loongson-2F machines (e.g., Yeeloong 8089B,
-  Fuloong 2F, Yeeloong 8101B, Gdium). Use whenever adapting a bootloader, HAL,
-  TLB refill path, cache flush routine, or watchdog for a Loongson-2F board.
+  用于将 Windows NT (MIPS) 的 ARC 引导固件、PMON2000 交接、HAL 内存态热补丁、
+  双中断路由、龙芯 2F L1/L2 VIPT 同色感知缓存/TLB 一致性状态机及常驻硬件看门狗
+  适配到其他龙芯 2F 机型（如福珑 2F、逸珑 8101B、灵龙、Gdium 等）。在编写或修改
+  龙芯 2F 引导器、HAL、TLB 装填路径、缓存刷洗例程或看门狗时激活本技能。
 ---
 
-# Loongson-2F Windows NT Bootloader & Kernel Porting
+# 龙芯 2F Windows NT 内核与引导程序适配指南
 
-This skill codifies the mandatory cache-coherency, memory-boundary, errata, and
-bring-up invariants required to boot and run unmodified Windows NT MIPS kernels
-on Loongson-2F hardware.
+本技能沉淀了在龙芯 2F 硬件上运行**原版未修改 Windows NT MIPS 内核**所必须遵守的缓存一致性、访存物理边界、处理器勘误规避与板级移植硬性红线。
 
-## Mandatory Hard Invariants (Never Violate)
+## 必须遵守的硬性红线（严禁违反）
 
-1. **Physical Address Boundary First**:
-   In every TLB refill / `tlbwi` / `tlbwr` path, evaluate physical boundaries
-   **before** cache-mode or page-color logic:
-   - `PA >= 0x10000000` (MMIO, PCI config/IO/MEM windows, VRAM) -> force `CCA=2` (Uncached). Never touch the uncached PFN bitmap or issue cache ops.
-   - Firmware/kernel shared diagnostic/handoff pages (e.g. `0x002ff000`) -> force `CCA=2`, accessed via `KSEG1` only.
-2. **VIPT L1 Color-Aware + Explicit Uncached Promotion**:
-   Loongson-2F has a 64 KiB 4-way VIPT L1 (16 KiB/way) vs NT's 4 KiB pages
-   (`VA[13:12]` vs `PA[13:12]` = 4 page colors). Any RAM PFN (`PA < 256 MiB`,
-   excluding shared diag pages) mapped with mismatched color **or** explicit
-   `CCA != 3` (such as `MmMapIoSpace(..., FALSE)`) MUST be promoted into the
-   per-PFN uncached bitmap (`pfn_uncached[PFN] = 1`), shooting down all 4 L1
-   colors + L1-I + KSEG0 L1/L2 and downgrading all 64 JTLB slots (including
-   sibling `EntryLo0`/`EntryLo1`) on the `0 -> 1` transition.
-3. **Safe Bitmap Reclamation Only**:
-   - `HalFlushDcachePage(ColorVa, PageFrame, Length)` MUST read `PageFrame` from
-     `$a1` and `Length` from `$a2`, and **MUST NEVER clear `pfn_uncached`**.
-   - Only `HalChangeColorPage` / `HalZeroPage` may clear `pfn_uncached[PFN]`,
-     and **only after** scanning all 64 JTLB slots to prove zero live `V=1`
-     mappings remain.
-   - Handle both NT shifted page colors `((color & 7) << 12)` and raw `0..3`.
-     Clean same-color zero-page calls MUST take the `KSEG0` fast path.
-4. **Full-Cache Flush Order**:
-   Full D-cache sweeps MUST flush **64 KiB L1-D (`cache 0x01`) BEFORE 512 KiB L2
-   (`cache 0x03`)**, and intercept all 9 HAL cache exports.
-5. **Loongson-2F Hardware Errata & Read-Only Pre-Flight**:
-   - Compile with `-Wa,-mfix-loongson2f-nop` (and `-mfix-loongson2f-jump` for
-     bootloader code); enforce **zero `0x00000000` words** in all executable ELF
-     sections.
-   - Preserve full **64-bit GPRs** across TLB shootdown trampolines and keep
-     `CP0 Status.IE = 0` throughout the trampoline.
-   - Never mutate kernel/HAL memory before a complete **read-only pre-flight**
-     validates PE checksum and every target patch RVA.
-   - Configure PCI IRQ polarity (`BONITO_INTPOL`) once at init; never toggle it
-     at runtime.
+1. **物理地址边界前置硬裁决**：
+   在每一条 TLB 装填 / `tlbwi` / `tlbwr` 路径中，**必须在缓存模式和页色分支之前**优先判断物理边界：
+   - `PA >= 0x10000000`（MMIO、PCI 配置/IO/MEM 窗口、显存）→ **无条件强制 `CCA=2`（Uncached）**，严禁写入 PFN 无缓存位图或触发缓存刷洗。
+   - 固件与内核共享的常驻诊断/交接页（如 `0x002ff000`）→ **无条件强制 `CCA=2`**，仅经 `KSEG1` 访问。
+2. **VIPT L1 同色感知 + 显式无缓存统一升级**：
+   龙芯 2F 拥有 `64 KiB` 4 路 VIPT L1（每路 `16 KiB`），而 NT 页大小为 `4 KiB`（`VA[13:12]` vs `PA[13:12]` 形成 4 种页色）。任何合法 RAM PFN（`PA < 256 MiB` 且非共享诊断页）只要出现异色映射 **或** 显式 `CCA != 3` 请求（如 `MmMapIoSpace(..., FALSE)`），都必须置位 `pfn_uncached[PFN] = 1`；在首次 `0 → 1` 升级时刷清 L1 四色 + L1-I + KSEG0 L1/L2，并扫描全部 64 个 JTLB 槽位（含兄弟页 `EntryLo0`/`EntryLo1`）将活动 `CCA=3` 映射原地降级为 `CCA=2`。
+3. **仅允许在安全路径回收无缓存位图**：
+   - `HalFlushDcachePage(ColorVa, PageFrame, Length)` 必须严格从 `$a1` 取 `PageFrame`、`$a2` 取 `Length`，且**绝不能清除 `pfn_uncached`**。
+   - 仅允许 `HalChangeColorPage` / `HalZeroPage` 在扫描全部 64 个 JTLB 槽确认**零残留有效 (`V=1`) 映射**后清除 `pfn_uncached[PFN]`。
+   - 必须同时兼容 NT 传入的**移位页色 `((color & 7) << 12)`** 与原始 `0..3`；干净同色页清零必须走 `KSEG0` 快路径。
+4. **全刷缓存顺序铁律**：
+   全刷数据缓存必须**先刷 `64 KiB` L1-D（`cache 0x01`），后刷 `512 KiB` L2（`cache 0x03`）**，并完整接管 HAL 全部 9 个缓存导出函数。
+5. **龙芯 2F 勘误与只读预检**：
+   - 编译强制 `-Wa,-mfix-loongson2f-nop`（引导器加 `-mfix-loongson2f-jump`），并强制所有可执行 ELF 段 **0 个 `0x00000000` 机器字**。
+   - TLB 降级蹦床全程保持 `CP0 Status.IE = 0`，并完整保存/恢复 **64 位通用寄存器**。
+   - 写入内核/HAL 内存态热补丁前必须先完成**只读预检**（核验 PE 校验和及全部补丁位点原指令），不匹配直接零写入拒绝。
+   - 北桥 PCI 中断极性（`BONITO_INTPOL`）仅在初始化阶段配置一次，运行时严禁动态翻转。
 
-## Standard Porting Workflow
+## 标准适配流程
 
-1. **Collect Board Differences**:
-   Follow [board-bringup-checklist.md](./references/board-bringup-checklist.md) to
-   document PMON2000 handoff, memory size, northbridge (`Bonito64`), southbridge
-   (`CS5536` / `VIA686B`), PCI IRQ routing (`IP6` vs `IP2`), panel/VGA init, and
-   GPIO/EC shutdown sequence.
-2. **Implement Memory & Errata Boundaries**:
-   Apply all physical-window, `KSEG0`/`KSEG1`/`KSEG2`, and 2F errata rules in
-   [memory-boundaries-errata.md](./references/memory-boundaries-errata.md).
-3. **Implement Cache & TLB Coherency State Machine**:
-   Wire the `KiTbMiss` / `tlbwi` / `tlbwr` trampolines, `pfn_uncached` bitmap,
-   64-slot JTLB shootdown, and all 9 HAL cache hooks per
-   [cache-tlb-coherency.md](./references/cache-tlb-coherency.md).
-4. **Deploy Resident `IP7` Hardware Watchdog**:
-   Hook `CP0 Count/Compare` (`IP7`, `IRQL 28`) and `KeBugCheckEx` into a fixed
-   `KSEG1` diagnostic page, filtering out normal `KiIdleLoop` `IRQL 2`.
-5. **Verify Mandatory Gates**:
-   - Run the ELF static gate:
+1. **采集新机型板级差异**：
+   按 [板级移植检查清单](./references/board-bringup-checklist.md) 记录 PMON2000 交接参数、内存布局、北桥/南桥 PCI 拓扑、双中断路由（`IP6` / `IP2`）、显示控制台与软关机时序。
+2. **落实访存边界与 2F 勘误防线**：
+   按 [访存边界与龙芯 2F 勘误规范](./references/memory-boundaries-errata.md) 划分 `KSEG0/1/2` 保留区、物理边界与只读预检。
+3. **实现缓存与 TLB 一致性状态机**：
+   按 [VIPT L1/L2 缓存与 TLB 一致性规范](./references/cache-tlb-coherency.md) 接管 `KiTbMiss`/`tlbwi`/`tlbwr` 与全部 9 个 HAL 缓存导出。
+4. **部署常驻 `IP7` 硬件看门狗**：
+   挂接 `CP0 Count/Compare`（`IP7`，`IRQL 28`）与 `KeBugCheckEx` 钩子至固定 `KSEG1` 诊断页，排除正常 `KiIdleLoop` `IRQL 2`。
+5. **执行强制验证门禁**：
+   - 运行 ELF 静态门禁脚本：
      ```bash
-     python3 docs/skill/loongson2f-nt-boot-kernel/scripts/audit_elf_2f.py <path/to/NT8089B.ELF>
+     python3 docs/skill/loongson2f-nt-boot-kernel/scripts/audit_elf_2f.py <NT8089B.ELF路径>
      ```
-   - Execute MIPS III machine-code unit tests covering: MMIO/diag `CCA=2`
-     bypass, `CCA=3 -> explicit CCA=2` shootdown, `HalFlushDcachePage(Length=4096)`
-     non-reclaim, live-JTLB reclaim block, shifted VA color, and read-only
-     pre-flight rejection on mutated HAL RVAs.
-   - Boot-test both Mode 1 (Installed Desktop, verifying `same_color_rate >= 95%`,
-     `0` freeze/bugcheck/storm) and Mode 2 (Text Setup).
+   - 运行 MIPS III 机器码单测：覆盖 MMIO/诊断页 `CCA=2` 旁路、`CCA=3 → 显式 CCA=2` 降级、`HalFlushDcachePage(Length=4096)` 不回收、活动 JTLB 阻止回收、移位页色与突变 HAL 只读预检拒绝。
+   - 在 QEMU 或真机验证双模式启动（Mode 1 桌面同色装填率 `>= 95%`、`0` 卡死/蓝屏/风暴；Mode 2 文本安装正常）。
