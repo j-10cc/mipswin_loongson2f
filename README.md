@@ -36,7 +36,8 @@
 │   ├── USER_MANUAL.md               # 终端用户完整安装、驱动部署与控制中心使用手册
 │   ├── images/                      # 用户手册配套实机/仿真截图
 │   ├── PROJECT_HANDOFF.md           # 完整技术架构与代码索引
-│   └── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
+│   ├── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
+│   └── skill/                       # 面向其他龙芯 2F 机型复用的双适配 Skill（引导/内核 + 驱动）
 ├── release/
 │   └── nt351/
 │       ├── Yeeloong8089B-NT351/     # 最终用户发布目录（6 个文件：ELF/boot.cfg/HAL/YLSETUP/README/SHA256SUMS）
