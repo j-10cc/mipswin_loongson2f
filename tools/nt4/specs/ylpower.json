@@ -1,0 +1,22 @@
+[
+  [
+    "NTOSKRNL.EXE",
+    "../tools/nt4/refs/ntoskrnl_ref.exe",
+    [
+      "IoCreateDevice",
+      "IoDeleteDevice",
+      "IoCreateSymbolicLink",
+      "IoDeleteSymbolicLink",
+      "IofCompleteRequest",
+      "MmMapIoSpace",
+      "MmUnmapIoSpace"
+    ]
+  ],
+  [
+    "HAL.DLL",
+    "../tools/nt4/refs/hal_ref.dll",
+    [
+      "KeStallExecutionProcessor"
+    ]
+  ]
+]

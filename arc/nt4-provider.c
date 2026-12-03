@@ -124,20 +124,38 @@ static __attribute__((section(".pde.text"), noinline)) int nt4_select_system_par
     return 0;
 }
 
+extern void nt4_boot_puts(const char *text);
+extern void nt4_boot_hex(const char *prefix, uint32_t v);
+
 int nt4_arc_main(void)
 {
     struct arc_spb *const spb = (struct arc_spb *)(uintptr_t)ARC_SPB_ADDRESS;
     if (!arc_build_memory_map(&memory_map, regions, sizeof(regions) / sizeof(regions[0])))
         return 1;
-    if (arc_fat_init(&files, pmon_native_sector_read, NULL, DISK_SECTORS) != ARC_SUCCESS)
-        return 1;
+    nt4_boot_puts("  [2/5] IDE IDENTIFY...");
+    const uint32_t disk_secs = DISK_SECTORS;
+    nt4_boot_hex(" secs=0x", disk_secs);
+    nt4_boot_puts(" FAT16...");
+    const int32_t fat_rc = arc_fat_init(&files, pmon_native_sector_read, NULL, disk_secs);
+    if (fat_rc != ARC_SUCCESS) {
+        nt4_boot_hex(" FAIL=0x", (uint32_t)fat_rc);
+        return 0x100 + (int)fat_rc;
+    }
+    nt4_boot_puts(" OK\r\n");
     const int status = pmon_native_check_source(&files);
     if (status)
         return status;
-    if (!nt4_select_system_partition())
+    nt4_boot_puts("  [3/5] SystemPartition: ");
+    if (!nt4_select_system_partition()) {
+        nt4_boot_puts("NOT FOUND\r\n");
         return 0x21;
-    if (!pmon_keyboard_start())
+    }
+    nt4_boot_puts(nt_get_environment_variable("SystemPartition"));
+    nt4_boot_puts("\r\n");
+    if (!pmon_keyboard_start()) {
+        nt4_boot_puts("  [!] pmon_keyboard_start FAILED\r\n");
         return 0x22;
+    }
     if (arc_config_build_nt_8089b(&config, (uintptr_t)&config, 0) != ARC_SUCCESS)
         return 1;
 

@@ -144,7 +144,7 @@ def bootstrap_pmon(gdb_sock: socket.socket, open_pc: int, begin_pc: int) -> None
         rsp.write_reg(idx, s64(val))
     rsp.until(open_pc)
     ret = rsp.read_reg(31) & 0xFFFFFFFF
-    rsp.write_reg(4, s64(0xB4010040))
+    rsp.write_reg(4, s64(0xB401C040))
     rsp.write_reg(37, s64(begin_pc))
     rsp.until(ret)
     rsp.write_reg(2, 0)

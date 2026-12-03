@@ -16,4 +16,8 @@
 /media/nt4/zh-display-prep/
 /tools/nt4/__pycache__/
 /media/nt4/test-vm/
+/media/nt4/_tools_nt4_build_cache/
 /tools/nt4/build/
+/arc/build-nt4/
+/build-pe-nt4/
+/dist-nt4/

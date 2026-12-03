@@ -2,9 +2,10 @@
  *   Mode 1 (OS / Phase 2 GUI Setup / Desktop): UP NTOSKRNL.EXE (ts=0x32559b0a) + HAL8089B.DLL
  *   Mode 2 (Text Setup):                       MP NTKRNLMP.EXE (ts=0x32559b0a) + HAL8089B.DLL
  *
- * IMPORTANT: Unlike NT 3.51, NT 4.0 GDI & FRAMEBUF.DLL run inside WIN32K.SYS in kernel mode.
- * nt4_ensure_sm712_display() ONLY ensures the Services\sm712 registry key points to NT 4.0's
- * native System32\framebuf.dll and NEVER overwrites framebuf.dll with an NT 3.51 binary!
+ * IMPORTANT: Unlike NT 3.51, NT 4.0 GDI display drivers run inside WIN32K.SYS in kernel mode.
+ * nt4_ensure_sm712_display() deploys System32\sm712fb.dll (cached System-RAM shadow + strictly
+ * 32-bit `sw` PCI VRAM blitter) and leaves Microsoft's native System32\framebuf.dll untouched
+ * so sm712fb.dll can delegate mode/palette/PDEV setup via EngLoadImage(L"framebuf.dll").
  */
 #include "pmon-native.h"
 #include "pmon-console.h"
@@ -15,6 +16,7 @@
 #include "../probe/handoff/pmon_handoff.h"
 #include "pmon-m0-diag.h"
 #include "nt4-kernel-offsets-generated.h"
+#include "nt4-sm712fb-generated.h"
 
 #define PMON_SAFE_NOP 0x00200825u
 #define NT4_BOOT_TEXT __attribute__((section(".pde.text")))
@@ -23,6 +25,8 @@ extern int nt4_arc_main(void);
 extern uint32_t m0_boot_mode;
 extern uint32_t m3_cache_mode;
 extern uint32_t m3_tlb_resume;
+extern uint32_t m3_pfn_uncached[2048];
+extern void m3_reclaim_pfn_if_unmapped(uint32_t page_frame);
 extern void m3_tlb_refill_80000024(void);
 extern void nt4_mp_tlb_refill_80000034(void);
 extern void m3_tlb_refill_800001c8(void);
@@ -30,6 +34,8 @@ extern void m3_tlb_wi_common(void);
 extern void m3_tlb_wr_common(void);
 extern void m3_hal_sweep_dcache(void);
 extern void m3_hal_sweep_icache(void);
+extern void nt4_cca2_sweep_icache(void);
+extern void nt4_cca2_flush_io_buffers(void);
 extern void m3_hal_flush_io_buffers(void);
 extern void m3_hal_change_color_page(void);
 extern void m3_hal_flush_dcache_page(void);
@@ -38,14 +44,21 @@ extern void m0_setup_kernel_handoff(void);
 extern void nt4_2f_dispatch(void);
 extern void r14_sync_only(void);
 extern void pmon_clean_refill_install(void);
-extern void pmon_native_general_vector(void);
+extern void nt4_general_vector(void);
 extern void pmon_native_general_restore_k1(void);
 extern void pmon_native_general_cause(void);
 extern void pmon_native_refill_load_pte(void);
 extern void pmon_native_refill_clear_general(void);
 extern void pmon_native_refill_clear_nested(void);
-extern void pmon_native_flush_random_tlb(void);
-extern void pmon_native_flush_range_tlb(void);
+extern void nt4_flush_random_tlb(void);
+extern void nt4_flush_range_tlb(void);
+extern void nt4_hal_processor_idle(void);
+extern void nt4_hal_stub_void(void);
+extern void nt4_hal_stub_zero(void);
+extern void nt4_hal_stub_one(void);
+extern void nt4_hal_stub_arg0(void);
+extern void nt4_hal_stub_not_supported(void);
+extern const uint32_t nt4_btb_jalr_table[];
 extern void r14_refill_save_pte(void);
 extern void r14_refill_clear_fast(void);
 extern void nt4_mp_refill_save_pte(void);
@@ -66,9 +79,10 @@ extern void m2_init_cs5536_usb_cache(void);
 extern void nt4_up_bugcheck_tramp(void);
 extern void nt4_mp_bugcheck_tramp(void);
 extern uint32_t m0_bugcheck_resume;
+extern void nt4_pre_ioinit_tramp(void);
 extern void nt4_phase1_sm712_tramp(void);
 extern void pmon_text_query(uint32_t *, uint32_t *, uint32_t *, uint32_t *);
-extern void pmon_text_acquire(void (*)(void));
+extern void pmon_text_acquire(uint8_t (*)(uint32_t, uint32_t));
 extern void pmon_text_set(uint32_t, uint32_t);
 
 static uint32_t arc_boot_status[174];
@@ -76,6 +90,7 @@ volatile uint32_t *pmon_native_report(void) { return arc_boot_status; }
 uint32_t clean_tlb_slots;
 uint32_t r14_large_page_resume;
 uint32_t r14_nt_base;
+uint32_t r14_io_init_system;
 uint32_t r14_rtl_append_unicode;
 uint32_t r17_hal_irq_resume;
 uint32_t nt4_ex_dispatch_target;
@@ -106,15 +121,16 @@ void pmon_native_sweep_instruction(void)
         __asm__ volatile("cache 0,0(%0)\n\tcache 0,1(%0)\n\tcache 0,2(%0)\n\tcache 0,3(%0)"
                          :: "r"(index) : "memory");
     }
-    __asm__ volatile("sync" ::: "memory");
+    const uint32_t diag_all = 7u; /* ITLB_CLEAR (4) | BTB_CLEAR (2) | RAS_DISABLE (1) */
+    __asm__ volatile("mtc0 %0,$22\n\tsync" :: "r"(diag_all) : "memory");
 }
 
 NT4_BOOT_TEXT static void sync_native_code(volatile uint32_t *address, bool two_words)
 {
     const bool crosses_line = two_words && ((uintptr_t)address & 31u) == 28u;
-    __asm__ volatile("cache 0x15,0(%0)" :: "r"(address) : "memory");
+    __asm__ volatile("cache 0x15,0(%0)\n\tcache 0x17,0(%0)" :: "r"(address) : "memory");
     if (crosses_line)
-        __asm__ volatile("cache 0x15,4(%0)" :: "r"(address) : "memory");
+        __asm__ volatile("cache 0x15,4(%0)\n\tcache 0x17,4(%0)" :: "r"(address) : "memory");
     __asm__ volatile("sync\n\tcache 0x00,0(%0)" :: "r"(address) : "memory");
     if (crosses_line)
         __asm__ volatile("cache 0x00,4(%0)" :: "r"(address) : "memory");
@@ -129,19 +145,54 @@ NT4_BOOT_TEXT static void set_native_vector(uint32_t address, uint32_t first, ui
     sync_native_code(vector, true);
 }
 
-NT4_BOOT_TEXT static void m0_zero_page(uint32_t new_color, uint32_t old_color, uint32_t page_frame)
+static inline uint32_t m0_extract_color(uint32_t color_or_va)
 {
-    (void)new_color;
-    (void)old_color;
+    return ((color_or_va >= 16u) ? (color_or_va >> 12) : color_or_va) & 3u;
+}
+
+NT4_BOOT_TEXT static void m0_flush_l1_color(uint32_t color)
+{
+    const uint32_t start = 0x80000000u | ((color & 3u) << 12);
+    for (uint32_t va = start; va < start + 4096u; va += 32u) {
+        __asm__ volatile(
+            "cache 1,0(%0)\n\tcache 1,1(%0)\n\tcache 1,2(%0)\n\tcache 1,3(%0)"
+            :: "r"(va) : "memory");
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
+NT4_BOOT_TEXT void m0_zero_page(uint32_t new_color, uint32_t old_color, uint32_t page_frame)
+{
     const uint32_t physical = page_frame << 12;
-    const uint32_t seg = m3_cache_mode ? 0x80000000u : 0xa0000000u;
-    volatile uint32_t *const dst = (volatile uint32_t *)(uintptr_t)(seg | physical);
+    if (m3_cache_mode && page_frame < 0x10000u) {
+        const uint32_t pfn_c  = page_frame & 3u;
+        const uint32_t oc     = m0_extract_color(old_color);
+        const uint32_t nc     = m0_extract_color(new_color);
+        const uint32_t is_unc = (m3_pfn_uncached[page_frame >> 5] >> (page_frame & 31u)) & 1u;
+        if (!is_unc && oc == pfn_c && nc == pfn_c && page_frame != 0x02ffu) {
+            volatile uint32_t *const k0_dst = (volatile uint32_t *)(uintptr_t)(0x80000000u | physical);
+            for (unsigned i = 0; i < 4096u / sizeof(*k0_dst); ++i)
+                k0_dst[i] = 0;
+            __asm__ volatile("sync" ::: "memory");
+            return;
+        }
+        m0_flush_l1_color(oc);
+        if (nc != oc)
+            m0_flush_l1_color(nc);
+        const uint32_t k0_base = 0x80000000u | physical;
+        for (uint32_t va = k0_base; va < k0_base + 4096u; va += 32u)
+            __asm__ volatile("cache 0x15,0(%0)\n\tcache 0x17,0(%0)" :: "r"(va) : "memory");
+        __asm__ volatile("sync" ::: "memory");
+        if (is_unc)
+            m3_reclaim_pfn_if_unmapped(page_frame);
+    }
+    volatile uint32_t *const dst = (volatile uint32_t *)(uintptr_t)(0xa0000000u | physical);
     for (unsigned i = 0; i < 4096u / sizeof(*dst); ++i)
         dst[i] = 0;
     __asm__ volatile("sync" ::: "memory");
 }
 
-NT4_BOOT_TEXT static void m0_hal_display_string(const char *text)
+NT4_BOOT_TEXT void m0_hal_display_string(const char *text)
 {
     if (!text)
         return;
@@ -149,6 +200,23 @@ NT4_BOOT_TEXT static void m0_hal_display_string(const char *text)
     while (size < 4096u && text[size])
         ++size;
     (void)pmon_console_write(1, text, size, &written);
+}
+
+NT4_BOOT_TEXT void nt4_boot_puts(const char *text)
+{
+    m0_hal_display_string(text);
+}
+
+NT4_BOOT_TEXT void nt4_boot_hex(const char *prefix, uint32_t v)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char buf[9];
+    if (prefix)
+        m0_hal_display_string(prefix);
+    for (int i = 0; i < 8; ++i)
+        buf[i] = hex[(v >> (28 - i * 4)) & 15u];
+    buf[8] = 0;
+    m0_hal_display_string(buf);
 }
 
 NT4_BOOT_TEXT static void m0_hex(const char *prefix, uint32_t v)
@@ -208,13 +276,21 @@ struct nt_object_attributes {
     uint32_t length; uint32_t root; const struct nt_unicode_string *name;
     uint32_t attributes; void *sd; void *sqos;
 };
+struct nt_io_status_block { int32_t status; uint32_t information; };
 
 typedef int32_t (*zw_create_key_fn)(uint32_t *, uint32_t, const struct nt_object_attributes *,
                                     uint32_t, const struct nt_unicode_string *, uint32_t, uint32_t *);
 typedef int32_t (*zw_set_value_key_fn)(uint32_t, const struct nt_unicode_string *, uint32_t,
                                        uint32_t, const void *, uint32_t);
+typedef int32_t (*zw_create_file_fn)(uint32_t *, uint32_t, const struct nt_object_attributes *,
+                                     struct nt_io_status_block *, void *, uint32_t, uint32_t,
+                                     uint32_t, uint32_t, void *, uint32_t);
+typedef int32_t (*zw_write_file_fn)(uint32_t, uint32_t, void *, void *, struct nt_io_status_block *,
+                                    const void *, uint32_t, void *, void *);
 typedef int32_t (*zw_close_fn)(uint32_t);
 typedef int32_t (*zw_load_driver_fn)(const struct nt_unicode_string *);
+typedef uint32_t (*mi_reserve_sys_ptes_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*mi_release_sys_ptes_fn)(uint32_t, uint32_t, uint32_t);
 
 NT4_BOOT_TEXT static void init_ustr(struct nt_unicode_string *u, const uint16_t *s, uint16_t chars)
 {
@@ -223,20 +299,64 @@ NT4_BOOT_TEXT static void init_ustr(struct nt_unicode_string *u, const uint16_t 
     u->buffer = s;
 }
 
-/* Ensures Services\sm712 registry entries exist for Phase 2 GUI Setup & Desktop,
- * pointing InstalledDisplayDrivers to NT 4.0's native WIN32K kernel-mode framebuf.dll. */
-NT4_BOOT_TEXT void nt4_ensure_sm712_display(void)
+/* Carves out any top-of-SystemPteSpace virtual addresses >= 0xFB800000 before IoInitSystem loads
+ * drivers, ensuring ALL KSEG2 kernel drivers (NPFS.SYS, NDIS.SYS, WIN32K.SYS, SM712.SYS, etc.)
+ * land in 0xF6C00000..0xFB7FFFFF where (VA & 0x1FFFFFFF) is strictly inside Bonito64's safe PCI
+ * Memory Window (0x10000000..0x1BFFFFFF, with an 8 MiB guard margin below 0xFC000000) and NEVER
+ * aliases the 0x1C000000..0x1FBFFFFF Local-IO dead zone that hard-locks Loongson-2F's BIU! */
+NT4_BOOT_TEXT static void nt4_vacate_kseg2_dead_zone(void)
 {
-    static uint32_t ran;
-    if (ran)
-        return;
-    ran = 1u;
+    const uint32_t b = r14_nt_base;
+    const mi_reserve_sys_ptes_fn MiReserveSystemPtes =
+        (mi_reserve_sys_ptes_fn)(uintptr_t)(b + NT4_UP_MI_RESERVE_PTES_RVA);
+    const mi_release_sys_ptes_fn MiReleaseSystemPtes =
+        (mi_release_sys_ptes_fn)(uintptr_t)(b + NT4_UP_MI_RELEASE_PTES_RVA);
 
+    const uint32_t cutoff_va = 0xfb800000u;
+    const uint32_t chunk_ptes = 256u; /* 1 MiB (> 16 PTEs: bypasses lookaside bins) */
+
+    for (unsigned i = 0; i < 96u; ++i) {
+        const uint32_t pte = MiReserveSystemPtes(chunk_ptes, 0u, 0u, 0u, 0u);
+        if (!pte)
+            break;
+        const uint32_t va = pte << 10;
+        if (va >= cutoff_va) {
+            /* Keep sealed permanently (zero physical RAM used; PTEs remain invalid). */
+            continue;
+        }
+        /* Crossed below cutoff_va: merge probe back onto cluster top, then seal exact remainder. */
+        MiReleaseSystemPtes(pte, chunk_ptes, 0u);
+        const uint32_t top_va = va + (chunk_ptes << 12);
+        if (top_va > cutoff_va) {
+            uint32_t rem = (top_va - cutoff_va) >> 12;
+            if (rem < 17u)
+                rem = 17u;
+            (void)MiReserveSystemPtes(rem, 0u, 0u, 0u, 0u);
+        }
+        break;
+    }
+}
+
+/* Writes Yeeloong 8089B hardware service parameters into CurrentControlSet:
+ *   1. Services\i8042prt\Parameters\EnableWheelDetection = 0 (prevents NT 4.0's new
+ *      IntelliMouse 0xF3 200/100/80 + 0xF2 knock from putting KB3310B/Sentelic FSP
+ *      touchpad into 4-byte/command mode before IoInitSystem loads i8042prt.sys).
+ *   2. Services\sm712 + Device0 pointing to System32\sm712fb.dll (cached System-RAM shadow +
+ *      32-bit `sw`-only VRAM blitter, eliminating 64-bit/unaligned PCI MMIO bus lockups). */
+NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
+{
     const uint32_t b = r14_nt_base;
     const zw_create_key_fn ZwCreateKey = (zw_create_key_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_KEY_RVA);
     const zw_set_value_key_fn ZwSetValueKey = (zw_set_value_key_fn)(uintptr_t)(b + NT4_UP_ZW_SET_VALUE_KEY_RVA);
+    const zw_create_file_fn ZwCreateFile = (zw_create_file_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_FILE_RVA);
+    const zw_write_file_fn ZwWriteFile = (zw_write_file_fn)(uintptr_t)(b + NT4_UP_ZW_WRITE_FILE_RVA);
     const zw_close_fn ZwClose = (zw_close_fn)(uintptr_t)(b + NT4_UP_ZW_CLOSE_RVA);
     const zw_load_driver_fn ZwLoadDriver = (zw_load_driver_fn)(uintptr_t)(b + NT4_UP_ZW_LOAD_DRIVER_RVA);
+
+    static const uint16_t w_sm712fb_path[] = u"\\SystemRoot\\System32\\sm712fb.dll";
+    static const uint16_t w_i8042_path[] = u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\i8042prt";
+    static const uint16_t w_params[] = u"Parameters";
+    static const uint16_t w_wheel[] = u"EnableWheelDetection";
 
     static const uint16_t w_svc_path[] = u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\sm712";
     static const uint16_t w_dev0[] = u"Device0";
@@ -251,14 +371,33 @@ NT4_BOOT_TEXT void nt4_ensure_sm712_display(void)
     static const uint16_t w_def_y[] = u"DefaultSettings.YResolution";
     static const uint16_t w_def_bpp[] = u"DefaultSettings.BitsPerPel";
     static const uint16_t w_def_hz[] = u"DefaultSettings.VRefresh";
-    static const uint16_t w_fb_multi[] = { 'f','r','a','m','e','b','u','f',0,0 };
+    static const uint16_t w_fb_multi[] = { 's','m','7','1','2','f','b',0,0 };
+
+    uint32_t one = 1u, zero = 0u, disp = 0;
+
+    struct nt_unicode_string u_i8042;
+    init_ustr(&u_i8042, w_i8042_path, (uint16_t)(sizeof(w_i8042_path) / 2u - 1u));
+    struct nt_object_attributes oa_i8042 = { sizeof(oa_i8042), 0, &u_i8042, 0x40u, 0, 0 };
+    uint32_t i8h = 0;
+    if (ZwCreateKey(&i8h, 0x000f003fu, &oa_i8042, 0, 0, 0, &disp) >= 0) {
+        struct nt_unicode_string u_par;
+        init_ustr(&u_par, w_params, 10);
+        struct nt_object_attributes oa_par = { sizeof(oa_par), i8h, &u_par, 0x40u, 0, 0 };
+        uint32_t ph = 0;
+        if (ZwCreateKey(&ph, 0x000f003fu, &oa_par, 0, 0, 0, &disp) >= 0) {
+            struct nt_unicode_string vn_w;
+            init_ustr(&vn_w, w_wheel, 20);
+            (void)ZwSetValueKey(ph, &vn_w, 0, 4u, &zero, 4u);
+            (void)ZwClose(ph);
+        }
+        (void)ZwClose(i8h);
+    }
 
     struct nt_unicode_string u_svc;
     init_ustr(&u_svc, w_svc_path, (uint16_t)(sizeof(w_svc_path) / 2u - 1u));
     struct nt_object_attributes oa_svc = { sizeof(oa_svc), 0, &u_svc, 0x40u, 0, 0 };
-    uint32_t kh = 0, disp = 0;
+    uint32_t kh = 0;
     if (ZwCreateKey(&kh, 0x000f003fu, &oa_svc, 0, 0, 0, &disp) >= 0) {
-        uint32_t one = 1u, zero = 0u;
         uint32_t xres = 1024u, yres = 600u, bpp = 16u, hz = 60u;
         struct nt_unicode_string vn;
         init_ustr(&vn, w_type, 4);  (void)ZwSetValueKey(kh, &vn, 0, 4u, &one, 4u);
@@ -282,7 +421,37 @@ NT4_BOOT_TEXT void nt4_ensure_sm712_display(void)
         (void)ZwClose(kh);
     }
 
-    (void)ZwLoadDriver(&u_svc);
+    if (load_sm712_now) {
+        struct nt_unicode_string u_fb;
+        init_ustr(&u_fb, w_sm712fb_path, (uint16_t)(sizeof(w_sm712fb_path) / 2u - 1u));
+        struct nt_object_attributes oa_fb = { sizeof(oa_fb), 0, &u_fb, 0x40u, 0, 0 };
+        struct nt_io_status_block iosb = { 0, 0 };
+        uint32_t fh = 0;
+        if (ZwCreateFile(&fh, 0x40100000u, &oa_fb, &iosb, 0, 0x80u, 1u, 5u, 0x60u, 0, 0) >= 0) {
+            (void)ZwWriteFile(fh, 0, 0, 0, &iosb, nt4_sm712fb_dll, sizeof(nt4_sm712fb_dll), 0, 0);
+            (void)ZwClose(fh);
+        }
+        (void)ZwLoadDriver(&u_svc);
+    }
+}
+
+NT4_BOOT_TEXT void nt4_configure_pre_ioinit_registry(void)
+{
+    static uint32_t pre_ran;
+    if (pre_ran)
+        return;
+    pre_ran = 1u;
+    nt4_vacate_kseg2_dead_zone();
+    nt4_apply_8089b_registry_fixes(false);
+}
+
+NT4_BOOT_TEXT void nt4_ensure_sm712_display(void)
+{
+    static uint32_t ran;
+    if (ran)
+        return;
+    ran = 1u;
+    nt4_apply_8089b_registry_fixes(true);
 }
 
 NT4_BOOT_TEXT static uint32_t emit_tlb_trampoline(unsigned slot, uint32_t op_word, uint32_t resume_va)
@@ -301,7 +470,7 @@ NT4_BOOT_TEXT static uint32_t emit_tlb_trampoline(unsigned slot, uint32_t op_wor
     t[4] = 0x08000000u | ((target >> 2) & 0x03ffffffu);
     t[5] = PMON_SAFE_NOP;
     for (uint32_t a = (uintptr_t)t; a < (uintptr_t)(t + 6); a += 32u)
-        __asm__ volatile("cache 0x15,0(%0)\n\tsync\n\tcache 0x00,0(%0)" :: "r"(a) : "memory");
+        __asm__ volatile("cache 0x15,0(%0)\n\tcache 0x17,0(%0)\n\tsync\n\tcache 0x00,0(%0)" :: "r"(a) : "memory");
     __asm__ volatile("sync" ::: "memory");
     return (uint32_t)(uintptr_t)t;
 }
@@ -344,14 +513,16 @@ NT4_BOOT_TEXT int pmon_native_choose_hal_refill(void)
         {is_up ? 0x8000002cu : 0x8000003cu,
          is_up ? r14_refill_clear_fast : nt4_mp_refill_clear_fast, 0, 0x4080e000u},
         {0x800001d0u, pmon_native_refill_clear_nested, 0, 0x4080e000u},
-        {0x80000180u, pmon_native_general_vector, 0x401a6800u, 0x409b8800u},
+        {0x80000180u, nt4_general_vector, 0x401a6800u, 0x409b8800u},
         {0x80000204u, pmon_native_general_restore_k1, 0x101a0002u, 0},
         {0x80000210u, pmon_native_refill_clear_general, 0x401a7000u, 0x4080e000u},
         {0x80000234u, pmon_native_general_cause, 0x400f6800u, 0x40986000u},
     };
     for (unsigned i = 0; i < 10u; ++i) {
         const volatile uint32_t *site = (const volatile uint32_t *)(uintptr_t)refills[i].address;
-        if (site[0] != refills[i].first || site[1] != refills[i].second)
+        if (site[0] != refills[i].first ||
+            (site[1] != refills[i].second &&
+             !(refills[i].second == 0u && site[1] == PMON_SAFE_NOP)))
             return m0_fail("HREF", refills[i].address, site[0]);
     }
     for (unsigned i = 0; i < 10u; ++i) {
@@ -359,15 +530,138 @@ NT4_BOOT_TEXT int pmon_native_choose_hal_refill(void)
                           0x08000000u | (((uintptr_t)refills[i].target >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     }
+    /* Sanitize any remaining raw 0x00000000 branch/jump delay slots inside live 0x80000000..0x800002d8. */
+    for (uint32_t va = 0x80000000u; va < 0x800002d8u; va += 4u) {
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
+        const uint32_t w0 = p[0];
+        const uint32_t op = w0 >> 26;
+        const uint32_t rs = (w0 >> 21) & 31u;
+        const uint32_t rt = (w0 >> 16) & 31u;
+        const uint32_t fn = w0 & 63u;
+        const bool has_delay =
+            (op >= 2u && op <= 7u) || (op >= 20u && op <= 23u) ||
+            (op == 1u && (rt <= 3u || (rt >= 16u && rt <= 19u))) ||
+            (op == 0u && rs != 0u && ((fn == 8u && (w0 & 0x001fffffu) == 8u) ||
+                                      (fn == 9u && (w0 & 0x001f07ffu) == 9u)));
+        if (has_delay && p[1] == 0u) {
+            p[1] = PMON_SAFE_NOP;
+            sync_native_code(&p[1], false);
+        }
+    }
     return 1;
+}
+
+NT4_BOOT_TEXT static bool is_mips_delay_carrier(uint32_t w0)
+{
+    const uint32_t op = w0 >> 26;
+    const uint32_t rs = (w0 >> 21) & 31u;
+    const uint32_t rt = (w0 >> 16) & 31u;
+    const uint32_t fn = w0 & 63u;
+    if ((op >= 2u && op <= 7u) || (op >= 20u && op <= 23u))
+        return true;
+    if (op == 1u && (rt <= 3u || (rt >= 16u && rt <= 19u)))
+        return true;
+    if (op == 0u && rs != 0u) {
+        if (fn == 8u && (w0 & 0x001fffffu) == 8u)
+            return true;
+        if (fn == 9u && (w0 & 0x001f07ffu) == 9u)
+            return true;
+    }
+    if (op == 17u && rs == 8u && (rt & 0x1cu) == 0u)
+        return true;
+    return false;
+}
+
+NT4_BOOT_TEXT static bool is_in_skip_range(uint32_t rva, uint32_t s1, uint32_t s2, uint32_t s3)
+{
+    return (s1 && rva + 0x40u >= s1 && rva < s1 + 0x200u) ||
+           (s2 && rva + 0x40u >= s2 && rva < s2 + 0x200u) ||
+           (s3 && rva + 0x40u >= s3 && rva < s3 + 0x200u);
+}
+
+/* Minimal-intrusion Loongson-2F .pdata sanitizer (verified clean on real 8089B in 687feb16):
+ *   - Operates ONLY on .pdata function code ranges where ins[1] == 0x00000000 (never touches
+ *     merged .rdata tables, never wraps jr $ra / jr $rs, and never disturbs RtlVirtualUnwind
+ *     or RtlRestoreContext).
+ *   - Wraps `jalr $ra, $rs; 0` (rs in 2..25 or 30) to `jal nt4_btb_jalr_r<rs>; PMON_SAFE_NOP`
+ *     so KSEG0 -> WIN32K/KSEG2 indirect calls clear the 16-entry BTB before dispatch.
+ *   - Replaces raw `0x00000000` branch delay slots and `mtc0 $rt, $12` hazard NOPs with PMON_SAFE_NOP. */
+NT4_BOOT_TEXT static void sanitize_pe_pdata(uint32_t base, uint32_t skip_rva1,
+                                            uint32_t skip_rva2, uint32_t skip_rva3, bool wrap_jalr)
+{
+    const uint32_t pe_off = peek_word(base + 0x3cu);
+    if (pe_off < 0x40u || pe_off > 0x200u || (pe_off & 3u))
+        return;
+    const uint32_t img_base = peek_word(base + pe_off + 24u + 28u);
+    const uint32_t exc_rva  = peek_word(base + pe_off + 24u + 120u);
+    const uint32_t exc_sz   = peek_word(base + pe_off + 24u + 124u);
+    if (!exc_rva || !exc_sz || exc_sz > 0x40000u)
+        return;
+
+    const uint32_t jalr_base = (uint32_t)(uintptr_t)nt4_btb_jalr_table;
+
+    for (uint32_t pos = 0; pos + 20u <= exc_sz; pos += 20u) {
+        uint32_t bva = peek_word(base + exc_rva + pos);
+        uint32_t eva = peek_word(base + exc_rva + pos + 4u);
+        if (!bva || eva <= bva || (bva & 3u) || (eva & 3u))
+            continue;
+        if (bva >= base && eva <= base + 0x00200000u) {
+            /* Relocated to runtime KSEG0 base. */
+        } else if (bva >= img_base && eva <= img_base + 0x00200000u) {
+            bva = base + (bva - img_base);
+            eva = base + (eva - img_base);
+        } else {
+            continue;
+        }
+
+        for (uint32_t va = bva; va + 4u < eva; va += 4u) {
+            if (is_in_skip_range(va - base, skip_rva1, skip_rva2, skip_rva3))
+                continue;
+            volatile uint32_t *ins = (volatile uint32_t *)(uintptr_t)va;
+            const uint32_t w0 = ins[0];
+            if (ins[1] != 0u)
+                continue;
+            if (wrap_jalr && (w0 & 0xfc1fffffu) == 0x0000f809u) {
+                const uint32_t rs = (w0 >> 21) & 31u;
+                if ((rs >= 2u && rs <= 25u) || rs == 30u) {
+                    const uint32_t stub = jalr_base + (rs - 2u) * 32u;
+                    set_native_vector(va, 0x0c000000u | ((stub >> 2) & 0x03ffffffu), PMON_SAFE_NOP);
+                    continue;
+                }
+            }
+            if (is_mips_delay_carrier(w0)) {
+                ins[1] = PMON_SAFE_NOP;
+                sync_native_code(&ins[1], false);
+            } else if ((w0 & 0xffe0ffffu) == 0x40806000u) {
+                for (uint32_t k = va + 4u; k < eva; k += 4u) {
+                    volatile uint32_t *np = (volatile uint32_t *)(uintptr_t)k;
+                    if (*np != 0u)
+                        break;
+                    *np = PMON_SAFE_NOP;
+                    sync_native_code(np, false);
+                }
+            }
+        }
+    }
 }
 
 NT4_BOOT_TEXT static void hook_common_hal(uint32_t hal_base)
 {
     const uint32_t sync_jump = 0x08000000u | (((uintptr_t)r14_sync_only >> 2) & 0x03ffffffu);
+    const uint32_t stub_void = 0x08000000u | (((uintptr_t)nt4_hal_stub_void >> 2) & 0x03ffffffu);
+    const uint32_t stub_zero = 0x08000000u | (((uintptr_t)nt4_hal_stub_zero >> 2) & 0x03ffffffu);
+    const uint32_t stub_one  = 0x08000000u | (((uintptr_t)nt4_hal_stub_one >> 2) & 0x03ffffffu);
+    const uint32_t stub_arg0 = 0x08000000u | (((uintptr_t)nt4_hal_stub_arg0 >> 2) & 0x03ffffffu);
+    const uint32_t stub_nsup = 0x08000000u | (((uintptr_t)nt4_hal_stub_not_supported >> 2) & 0x03ffffffu);
+
     set_native_vector(hal_base + 0x2d4u,
                       0x0c000000u | (((uintptr_t)pmon_clean_refill_install >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
+    /* Hook HalProcessorIdle (+0x03f8) in both modes to eliminate raw 0x00000000 spin & BTB hazard. */
+    set_native_vector(hal_base + 0x3f8u,
+                      0x08000000u | (((uintptr_t)nt4_hal_processor_idle >> 2) & 0x03ffffffu),
+                      PMON_SAFE_NOP);
+
     if (m3_cache_mode) {
         set_native_vector(hal_base + 0x514u,
                           0x08000000u | (((uintptr_t)m3_hal_sweep_dcache >> 2) & 0x03ffffffu),
@@ -397,10 +691,41 @@ NT4_BOOT_TEXT static void hook_common_hal(uint32_t hal_base)
                           0x08000000u | (((uintptr_t)m3_hal_sweep_icache >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     } else {
+        const uint32_t cca2_icache = 0x08000000u | (((uintptr_t)nt4_cca2_sweep_icache >> 2) & 0x03ffffffu);
+        const uint32_t cca2_iobuf  = 0x08000000u | (((uintptr_t)nt4_cca2_flush_io_buffers >> 2) & 0x03ffffffu);
         set_native_vector(hal_base + 0x514u, sync_jump, PMON_SAFE_NOP);
-        set_native_vector(hal_base + 0x56cu, sync_jump, PMON_SAFE_NOP);
-        set_native_vector(hal_base + 0x590u, sync_jump, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x538u, cca2_icache, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x55cu, sync_jump, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x564u, cca2_icache, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x56cu, cca2_icache, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x590u, cca2_iobuf, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x1d60u, sync_jump, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x1d78u, sync_jump, PMON_SAFE_NOP);
+        set_native_vector(hal_base + 0x1d80u, cca2_icache, PMON_SAFE_NOP);
     }
+
+    /* Replace ALL remaining HAL8089B.DLL 0x1d30..0x1df0 trap stubs (eliminating `0x1df0: b . ; 0`). */
+    set_native_vector(hal_base + 0x1d30u, stub_nsup, PMON_SAFE_NOP); /* HalAllocateAdapterChannel */
+    set_native_vector(hal_base + 0x1d38u, stub_zero, PMON_SAFE_NOP); /* HalAllocateCommonBuffer */
+    set_native_vector(hal_base + 0x1d40u, stub_zero, PMON_SAFE_NOP); /* HalAllocateCrashDumpRegisters */
+    set_native_vector(hal_base + 0x1d48u, stub_nsup, PMON_SAFE_NOP); /* HalAssignSlotResources */
+    set_native_vector(hal_base + 0x1d50u, stub_zero, PMON_SAFE_NOP); /* HalCallBios -> FALSE */
+    set_native_vector(hal_base + 0x1d58u, stub_one,  PMON_SAFE_NOP); /* HalFlushCommonBuffer -> TRUE */
+    set_native_vector(hal_base + 0x1d68u, stub_void, PMON_SAFE_NOP); /* HalFreeCommonBuffer */
+    set_native_vector(hal_base + 0x1d70u, stub_zero, PMON_SAFE_NOP); /* HalGetAdapter -> NULL */
+    set_native_vector(hal_base + 0x1d88u, stub_zero, PMON_SAFE_NOP); /* HalReadDmaCounter -> 0 */
+    set_native_vector(hal_base + 0x1d90u, stub_void, PMON_SAFE_NOP); /* HalRequestIpi */
+    set_native_vector(hal_base + 0x1da0u, stub_arg0, PMON_SAFE_NOP); /* HalSetProfileInterval */
+    set_native_vector(hal_base + 0x1da8u, stub_void, PMON_SAFE_NOP); /* HalStartProfileInterrupt */
+    set_native_vector(hal_base + 0x1db0u, stub_void, PMON_SAFE_NOP); /* HalStopProfileInterrupt */
+    set_native_vector(hal_base + 0x1db8u, stub_one,  PMON_SAFE_NOP); /* IoFlushAdapterBuffers -> TRUE */
+    set_native_vector(hal_base + 0x1dc0u, stub_void, PMON_SAFE_NOP); /* IoFreeAdapterChannel */
+    set_native_vector(hal_base + 0x1dc8u, stub_void, PMON_SAFE_NOP); /* IoFreeMapRegisters */
+    set_native_vector(hal_base + 0x1dd0u, stub_zero, PMON_SAFE_NOP); /* IoMapTransfer -> 0 */
+    set_native_vector(hal_base + 0x1dd8u, stub_one,  PMON_SAFE_NOP); /* KdPortGetByte -> CP_GET_NODATA */
+    set_native_vector(hal_base + 0x1de0u, stub_one,  PMON_SAFE_NOP); /* KdPortPollByte -> CP_GET_NODATA */
+    set_native_vector(hal_base + 0x1de8u, stub_void, PMON_SAFE_NOP); /* KdPortPutByte */
+    set_native_vector(hal_base + 0x1df0u, stub_zero, PMON_SAFE_NOP); /* Disarm 0x1df0 spin trap itself */
     set_native_vector(hal_base + 0x5a0u,
                       0x08000000u | (((uintptr_t)m0_zero_page >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
@@ -513,7 +838,12 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
         peek_word(nt_base + NT4_UP_INIT_EPILOG_RVA) != 0x03e00008u ||
         peek_word(nt_base + NT4_UP_INIT_EPILOG_RVA + 4u) != (0x27bd0000u | NT4_UP_INIT_SP_ADJ) ||
         peek_word(nt_base + NT4_UP_LARGE_PAGE_RVA) != 0x8faf00a4u ||
-        peek_word(nt_base + NT4_UP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u)
+        peek_word(nt_base + NT4_UP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u ||
+        (peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA) != 0x14200073u &&
+         peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA) != 0x10000073u) ||
+        peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA + 4u) != 0xafad0058u ||
+        (peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA) != NT4_UP_SYSLOAD_VIEW_BR_ORIG &&
+         peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA) != NT4_UP_SYSLOAD_VIEW_BR_REPL))
         return m0_fail("NTSIG", nt_base, peek_word(nt_base + NT4_UP_INIT_EPILOG_RVA));
 
     if (!verify_hal8089b(hal_base))
@@ -544,16 +874,27 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
         set_native_vector(site, 0x08000000u | ((tramp >> 2) & 0x03ffffffu), PMON_SAFE_NOP);
     }
     set_native_vector(nt_base + NT4_UP_FLUSH_RAND_RVA,
-                      0x08000000u | (((uintptr_t)pmon_native_flush_random_tlb >> 2) & 0x03ffffffu),
+                      0x08000000u | (((uintptr_t)nt4_flush_random_tlb >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
     set_native_vector(nt_base + NT4_UP_FLUSH_RANGE_RVA,
-                      0x08000000u | (((uintptr_t)pmon_native_flush_range_tlb >> 2) & 0x03ffffffu),
+                      0x08000000u | (((uintptr_t)nt4_flush_range_tlb >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
 
     r14_nt_base = nt_base;
     r14_large_page_resume = nt_base + NT4_UP_LARGE_PAGE_RVA + 8u;
     set_native_vector(nt_base + NT4_UP_LARGE_PAGE_RVA,
                       0x08000000u | (((uintptr_t)nt4_clear_large_pages >> 2) & 0x03ffffffu),
+                      PMON_SAFE_NOP);
+    /* Force MmMapVideoDisplay (>64 KiB) onto standard 4 KiB MmMapIoSpace PTEs (Loongson-2F has no 1 MiB JTLB PageMask). */
+    {
+        volatile uint32_t *v_lp = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA);
+        *v_lp = 0x10000073u;
+        sync_native_code(v_lp, false);
+    }
+    /* Route WIN32K.SYS away from 0xDE000000 (PA_alias = 0x1E000000 Bonito dead zone) into
+     * standard MiLoadImageSection + LdrRelocateImage in SystemPteSpace (< 0xFBF00000). */
+    set_native_vector(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA,
+                      NT4_UP_SYSLOAD_VIEW_BR_REPL,
                       PMON_SAFE_NOP);
     set_native_vector(nt_base + NT4_UP_INIT_EPILOG_RVA,
                       0x08000000u | (((uintptr_t)r14_clean_ip3 >> 2) & 0x03ffffffu),
@@ -565,6 +906,16 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
             *site = PMON_SAFE_NOP;
             sync_native_code(site, false);
         }
+    }
+
+    const uint32_t ioinit_target = nt_base + NT4_UP_IO_INIT_SYSTEM_RVA;
+    const uint32_t expected_ioinit_jal = 0x0c000000u | ((ioinit_target >> 2) & 0x03ffffffu);
+    if (peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA) == expected_ioinit_jal &&
+        peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA + 4u) == 0x8fa40248u) {
+        r14_io_init_system = ioinit_target;
+        volatile uint32_t *io_call = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_PRE_IOINIT_RVA);
+        *io_call = 0x0c000000u | (((uintptr_t)nt4_pre_ioinit_tramp >> 2) & 0x03ffffffu);
+        sync_native_code(io_call, false);
     }
 
     const uint32_t append_target = nt_base + NT4_UP_RTL_APPEND_USTR_RVA;
@@ -586,6 +937,8 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
                           0x08000000u | (((uintptr_t)nt4_up_bugcheck_tramp >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     }
+    sanitize_pe_pdata(nt_base, NT4_UP_UTLB1_TMPL_RVA, NT4_UP_UTLB2_TMPL_RVA, NT4_UP_GEN_TMPL_RVA, true);
+    sanitize_pe_pdata(hal_base, 0u, 0u, 0u, true);
     return 1;
 }
 
@@ -623,7 +976,10 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
         peek_word(nt_base + NT4_MP_INIT_EPILOG_RVA) != 0x03e00008u ||
         peek_word(nt_base + NT4_MP_INIT_EPILOG_RVA + 4u) != (0x27bd0000u | NT4_MP_INIT_SP_ADJ) ||
         peek_word(nt_base + NT4_MP_LARGE_PAGE_RVA) != 0x8faf00a4u ||
-        peek_word(nt_base + NT4_MP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u)
+        peek_word(nt_base + NT4_MP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u ||
+        (peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA) != 0x14200073u &&
+         peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA) != 0x10000073u) ||
+        peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA + 4u) != 0xafad0058u)
         return m0_fail("SNTS", nt_base, peek_word(nt_base + NT4_MP_INIT_EPILOG_RVA));
 
     if (!verify_hal8089b(hal_base))
@@ -654,10 +1010,10 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
         set_native_vector(site, 0x08000000u | ((tramp >> 2) & 0x03ffffffu), PMON_SAFE_NOP);
     }
     set_native_vector(nt_base + NT4_MP_FLUSH_RAND_RVA,
-                      0x08000000u | (((uintptr_t)pmon_native_flush_random_tlb >> 2) & 0x03ffffffu),
+                      0x08000000u | (((uintptr_t)nt4_flush_random_tlb >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
     set_native_vector(nt_base + NT4_MP_FLUSH_RANGE_RVA,
-                      0x08000000u | (((uintptr_t)pmon_native_flush_range_tlb >> 2) & 0x03ffffffu),
+                      0x08000000u | (((uintptr_t)nt4_flush_range_tlb >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
     set_native_vector(nt_base + NT4_MP_INIT_EPILOG_RVA,
                       0x08000000u | (((uintptr_t)pmon_clean_ip3 >> 2) & 0x03ffffffu),
@@ -668,6 +1024,12 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
     set_native_vector(nt_base + NT4_MP_LARGE_PAGE_RVA,
                       0x08000000u | (((uintptr_t)nt4_clear_large_pages >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
+    /* Force MP MmMapVideoDisplay (>64 KiB) onto standard 4 KiB MmMapIoSpace PTEs. */
+    {
+        volatile uint32_t *v_lp = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA);
+        *v_lp = 0x10000073u;
+        sync_native_code(v_lp, false);
+    }
 
     for (unsigned i = 0; i < sizeof(nt4_mp_safe_nop_rvas) / sizeof(nt4_mp_safe_nop_rvas[0]); ++i) {
         volatile uint32_t *site = (volatile uint32_t *)(uintptr_t)(nt_base + nt4_mp_safe_nop_rvas[i]);
@@ -686,6 +1048,8 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
                           0x08000000u | (((uintptr_t)nt4_mp_bugcheck_tramp >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     }
+    sanitize_pe_pdata(nt_base, NT4_MP_UTLB1_TMPL_RVA, NT4_MP_UTLB2_TMPL_RVA, NT4_MP_GEN_TMPL_RVA, true);
+    sanitize_pe_pdata(hal_base, 0u, 0u, 0u, true);
     return 1;
 }
 
@@ -742,6 +1106,10 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     uint32_t viewport;
     if (pmon_console_open(firmware, &viewport))
         return;
+    nt4_boot_puts("[NT4-8089B] R2 Bootloader (Loongson-2F)\r\n  [1/5] CS5536 USB cache...");
     m2_init_cs5536_usb_cache();
-    (void)nt4_arc_main();
+    nt4_boot_puts(" OK\r\n");
+    const int rc = nt4_arc_main();
+    nt4_boot_hex("\r\n[NT4-8089B] BOOT ABORT rc=0x", (uint32_t)rc);
+    nt4_boot_puts("\r\n");
 }

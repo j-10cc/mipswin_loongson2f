@@ -1,0 +1,14 @@
+[
+  [
+    "KERNEL32.DLL",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    [
+      "GetStdHandle",
+      "CreateFileA",
+      "DeviceIoControl",
+      "WriteFile",
+      "CloseHandle",
+      "ExitProcess"
+    ]
+  ]
+]

@@ -37,15 +37,30 @@
 #define NT4_UP_EX_TARGET_RVA         0x0c49ecu
 #define NT4_UP_EX_REL_DELTA          0x0002e0dcu
 #define NT4_UP_LARGE_PAGE_RVA        0x03472cu
+#define NT4_UP_VIDEO_LP_BRANCH_RVA   0x05f91cu
 #define NT4_UP_IDLE_START_RVA        0x0aaf88u
 #define NT4_UP_IDLE_END_RVA          0x0ab044u
 #define NT4_UP_BUGCHECK_RVA          0x0d4c7cu
 #define NT4_UP_BUGCHECK_W0           0x27bdfd10u
 #define NT4_UP_BUGCHECK_W1           0xafbf0024u
 #define NT4_UP_BUGCHECK_SP_SUB       752u
+#define NT4_UP_UTLB1_TMPL_RVA        0x0a1914u
+#define NT4_UP_UTLB2_TMPL_RVA        0x0ac934u
+#define NT4_UP_GEN_TMPL_RVA          0x0db358u
+#define NT4_UP_PRE_IOINIT_RVA        0x10f810u
+#define NT4_UP_IO_INIT_SYSTEM_RVA    0x112bb0u
 #define NT4_UP_PHASE1_SM712_RVA      0x10f99cu
+#define NT4_UP_SYSLOAD_VIEW_BR_RVA   0x03214cu
+#define NT4_UP_SYSLOAD_VIEW_BR_ORIG  0x158f0026u
+#define NT4_UP_SYSLOAD_VIEW_BR_REPL  0x10000026u
+#define NT4_UP_MI_RESERVE_PTES_RVA   0x0a3500u
+#define NT4_UP_MI_RELEASE_PTES_RVA   0x08fe1cu
+#define NT4_UP_MM_MAP_IOSPACE_RVA    0x0e1b14u
+#define NT4_UP_MM_UNMAP_IOSPACE_RVA  0x0019a8u
 #define NT4_UP_ZW_CREATE_KEY_RVA     0x090694u
 #define NT4_UP_ZW_SET_VALUE_KEY_RVA  0x08c880u
+#define NT4_UP_ZW_CREATE_FILE_RVA    0x09069cu
+#define NT4_UP_ZW_WRITE_FILE_RVA     0x08c840u
 #define NT4_UP_ZW_CLOSE_RVA          0x0906d4u
 #define NT4_UP_ZW_LOAD_DRIVER_RVA    0x0905e4u
 #define NT4_UP_RTL_APPEND_USTR_RVA   0x0b55c8u
@@ -64,12 +79,16 @@
 #define NT4_MP_EX_TARGET_RVA         0x0ce694u
 #define NT4_MP_EX_REL_DELTA          0x00023ca0u
 #define NT4_MP_LARGE_PAGE_RVA        0x03d720u
+#define NT4_MP_VIDEO_LP_BRANCH_RVA   0x068c98u
 #define NT4_MP_IDLE_START_RVA        0x0b47b4u
 #define NT4_MP_IDLE_END_RVA          0x0b48acu
 #define NT4_MP_BUGCHECK_RVA          0x0dc4ccu
 #define NT4_MP_BUGCHECK_W0           0x27bdfd08u
 #define NT4_MP_BUGCHECK_W1           0xafbf0024u
 #define NT4_MP_BUGCHECK_SP_SUB       760u
+#define NT4_MP_UTLB1_TMPL_RVA        0x0a7854u
+#define NT4_MP_UTLB2_TMPL_RVA        0x0b0118u
+#define NT4_MP_GEN_TMPL_RVA          0x0e36a4u
 
 #ifndef __ASSEMBLER__
 #define NT4_UP_TLB_SITES \

@@ -19,7 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ISO_PATH = ROOT / "media" / "nt4" / "nt4-workstation-en-69401.iso"
 HAL_PATH = ROOT / "nt-toolchain" / "ref" / "hal.dll"
-SM712_PATH = ROOT / "release" / "Yeeloong8089B-NT4" / "N1_Display" / "SM712.SYS"
+SM712_PATH = ROOT / "release" / "Yeeloong8089B-NT4" / "DISPLAY" / "SM712.SYS"
+SM712FB_PATH = ROOT / "release" / "Yeeloong8089B-NT4" / "DISPLAY" / "SM712FB.DLL"
 ELF_SRC = ROOT / "release" / "Yeeloong8089B-NT4" / "NT4-8089B.ELF"
 
 
@@ -33,13 +34,16 @@ def patch_nt4_txtsetup(raw_sif: bytes) -> bytes:
         raise RuntimeError("Could not find SetupSourceDevice comment in TXTSETUP.SIF")
     txt = txt.replace(old_src, new_src, 1)
 
-    # 2. Add hal8089b.dll and sm712.sys to [SourceDisksFiles.mips]
+    # 2. Add hal8089b.dll, sm712.sys, and sm712fb.dll to [SourceDisksFiles.mips]
     marker_sdf = "[SourceDisksFiles.mips]\r\n"
     if marker_sdf not in txt:
         raise RuntimeError("Missing [SourceDisksFiles.mips]")
     txt = txt.replace(
         marker_sdf,
-        marker_sdf + "hal8089b.dll = 1,,,,,,_x,1,3\r\nsm712.sys    = 1,,,,,,_x,4,0,0\r\n",
+        marker_sdf
+        + "hal8089b.dll = 1,,,,,,_x,1,3\r\n"
+        + "sm712.sys    = 1,,,,,,_x,4,0,0\r\n"
+        + "sm712fb.dll  = 1,,,,,,_x,2,0,0\r\n",
         1,
     )
 
@@ -75,7 +79,7 @@ def patch_nt4_txtsetup(raw_sif: bytes) -> bytes:
     )
     txt = txt.replace(
         "[files.video]\r\n",
-        "[files.sm712]\r\nsm712.sys,4\r\n[files.video]\r\n",
+        "[files.sm712]\r\nsm712.sys,4\r\nsm712fb.dll,2\r\n[files.video]\r\n",
         1,
     )
 
@@ -321,6 +325,7 @@ def build_setup_disk(out_img: Path) -> None:
     extract_iso_mips_and_tag(ISO_PATH, stage)
     shutil.copyfile(HAL_PATH, stage / "MIPS" / "HAL8089B.DLL")
     shutil.copyfile(SM712_PATH, stage / "MIPS" / "SM712.SYS")
+    shutil.copyfile(SM712FB_PATH, stage / "MIPS" / "SM712FB.DLL")
     shutil.copyfile(ELF_SRC, stage / "NT48089B.ELF")
     shutil.copyfile(ROOT / "release" / "Yeeloong8089B-NT4" / "boot.cfg", stage / "BOOT.CFG")
 

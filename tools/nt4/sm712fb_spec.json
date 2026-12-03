@@ -1,0 +1,18 @@
+[["WIN32K.SYS", "../tools/nt4/win32k_ref.dll", [
+  "EngLoadImage",
+  "EngUnloadImage",
+  "EngAllocMem",
+  "EngFreeMem",
+  "EngCreateBitmap",
+  "EngCreateDeviceSurface",
+  "EngAssociateSurface",
+  "EngLockSurface",
+  "EngUnlockSurface",
+  "EngDeleteSurface",
+  "EngBitBlt",
+  "EngCopyBits",
+  "EngTextOut",
+  "EngPaint",
+  "EngStrokePath",
+  "PATHOBJ_vGetBounds"
+]]]

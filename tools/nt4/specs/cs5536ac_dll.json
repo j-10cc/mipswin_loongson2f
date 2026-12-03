@@ -1,0 +1,27 @@
+[
+  [
+    "KERNEL32.DLL",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    [
+      "CreateFileA",
+      "CloseHandle",
+      "DeviceIoControl",
+      "WriteFile",
+      "Sleep",
+      "GetTickCount",
+      "CreateThread",
+      "WaitForSingleObject",
+      "InitializeCriticalSection",
+      "EnterCriticalSection",
+      "LeaveCriticalSection",
+      "DeleteCriticalSection"
+    ]
+  ],
+  [
+    "WINMM.DLL",
+    "../tools/nt4/refs/winmm_ref.dll",
+    [
+      "DriverCallback"
+    ]
+  ]
+]

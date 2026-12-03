@@ -123,13 +123,14 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         if ws[i] == 0x401A6800 and ws[i + 1] == 0x409B8800:
             gen_templates.append(i * 4)
 
-    if len(utlb_templates) < 1 or len(gen_templates) != 1:
-        raise RuntimeError(f"{path}: unexpected template counts utlb={utlb_templates} gen={gen_templates}")
+    if len(utlb_templates) != 2 or len(gen_templates) != 1:
+        raise RuntimeError(f"{path}: unexpected template counts utlb={utlbs if 'utlbs' in locals() else utlb_templates} gen={gen_templates}")
 
     # Verify R4000 UTLB1 and GEN template exact byte offsets copied to 0x80000000 / 0x80000180:
     #   UP: save_pte=+0x0c, tlbwr=+0x24, clear_fast=+0x2c
     #   MP: save_pte=+0x1c, tlbwr=+0x34, clear_fast=+0x3c
     utlb1 = utlb_templates[0]
+    utlb2 = utlb_templates[1]
     gen1 = gen_templates[0]
     assert u32(mem, utlb1 + (0x1C if is_mp else 0x0C)) == 0x409AE000
     assert u32(mem, utlb1 + (0x34 if is_mp else 0x24)) == 0x42000006
@@ -247,16 +248,37 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         "ZwClose",
         "ZwLoadDriver",
         "RtlAppendUnicodeToString",
+        "MmMapVideoDisplay",
+        "MmMapIoSpace",
+        "MmUnmapIoSpace",
+        "MmMapViewInSystemSpace",
     ]:
         exp_rvas[sym] = pe.export_rva(exps[sym])
+
+    # MmMapVideoDisplay >64 KiB large-page branch (`bne $at, $zero, +0x73; sw $t5, 0x58($sp)`)
+    vdisp_rva = exp_rvas["MmMapVideoDisplay"]
+    vdisp_lp_hits = [
+        r for r in range(vdisp_rva, vdisp_rva + 0x100, 4)
+        if u32(mem, r) == 0x14200073 and u32(mem, r + 4) == 0xAFAD0058
+    ]
+    if len(vdisp_lp_hits) != 1:
+        raise RuntimeError(f"{path}: expected 1 MmMapVideoDisplay large-page branch, got {vdisp_lp_hits}")
+    vdisp_lp_rva = vdisp_lp_hits[0]
 
     bug_rva = exp_rvas["KeBugCheckEx"]
     bug_w0 = u32(mem, bug_rva)
     bug_w1 = u32(mem, bug_rva + 4)
     assert (bug_w0 >> 16) == 0x27BD and bug_w1 == 0xAFBF0024
 
-    # Phase1Initialization RtlAppendUnicodeToString hook (only needed on UP OS boot)
+    # Phase1Initialization hooks (only needed on UP OS boot):
+    #   1) pre_ioinit_hook_rva: `jal IoInitSystem; lw $a0, 0x248($sp)` (followed by KeBugCheck(0x69))
+    #   2) phase1_hook_rva: `jal RtlAppendUnicodeToString; addiu $a0, $a0, 0x30`
     phase1_hook_rva = 0
+    pre_ioinit_rva = 0
+    io_init_system_rva = 0
+    mm_sysload_view_branch_rva = 0
+    mi_reserve_sys_ptes_rva = 0
+    mi_release_sys_ptes_rva = 0
     if not is_mp:
         append_jal = 0x0C000000 | (((pe.image_base + exp_rvas["RtlAppendUnicodeToString"]) >> 2) & 0x03FFFFFF)
         p1_hits = [
@@ -266,6 +288,50 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         if len(p1_hits) != 1:
             raise RuntimeError(f"{path}: expected 1 Phase1 RtlAppendUnicodeToString call, got {p1_hits}")
         phase1_hook_rva = p1_hits[0]
+
+        ke_bugcheck_rva = pe.export_rva(exps["KeBugCheck"])
+        bug69_jal = 0x0C000000 | (((pe.image_base + ke_bugcheck_rva) >> 2) & 0x03FFFFFF)
+        ioinit_hits = [
+            (i * 4, ((ws[i] & 0x03FFFFFF) << 2) - pe.image_base)
+            for i in range(len(ws) - 6)
+            if (ws[i] >> 26) == 3
+            and ws[i + 1] == 0x8FA40248
+            and ws[i + 4] == bug69_jal
+            and ws[i + 5] == 0x24040069
+        ]
+        if len(ioinit_hits) != 1:
+            raise RuntimeError(f"{path}: expected 1 Phase1 IoInitSystem call, got {ioinit_hits}")
+        pre_ioinit_rva, io_init_system_rva = ioinit_hits[0]
+
+        map_view_jal = 0x0C000000 | (((pe.image_base + exp_rvas["MmMapViewInSystemSpace"]) >> 2) & 0x03FFFFFF)
+        mv_hits = [i * 4 for i in range(len(ws) - 2) if ws[i] == map_view_jal]
+        if len(mv_hits) != 1:
+            raise RuntimeError(f"{path}: expected 1 MmMapViewInSystemSpace call, got {mv_hits}")
+        mv_call_rva = mv_hits[0]
+        br_hits = [
+            r for r in range(mv_call_rva - 0x40, mv_call_rva, 4)
+            if u32(mem, r - 8) == 0x8F8C0A14 and (u32(mem, r) >> 16) == 0x158F and u32(mem, r + 4) == 0
+        ]
+        if len(br_hits) != 1:
+            raise RuntimeError(f"{path}: expected 1 MiSystemViewStart branch before MmMapViewInSystemSpace, got {br_hits}")
+        mm_sysload_view_branch_rva = br_hits[0]
+
+        mm_map_rva = exp_rvas["MmMapIoSpace"]
+        res_hits = [
+            ((u32(mem, r) & 0x03FFFFFF) << 2) - pe.image_base
+            for r in range(mm_map_rva, mm_map_rva + 0x80, 4)
+            if (u32(mem, r) >> 26) == 3
+        ]
+        mm_unmap_rva = exp_rvas["MmUnmapIoSpace"]
+        rel_hits = [
+            ((u32(mem, r) & 0x03FFFFFF) << 2) - pe.image_base
+            for r in range(mm_unmap_rva, mm_unmap_rva + 0x50, 4)
+            if (u32(mem, r) >> 26) == 3
+        ]
+        if len(res_hits) != 1 or len(rel_hits) != 1:
+            raise RuntimeError(f"{path}: unexpected jal count in MmMapIoSpace/MmUnmapIoSpace: {res_hits}, {rel_hits}")
+        mi_reserve_sys_ptes_rva = res_hits[0]
+        mi_release_sys_ptes_rva = rel_hits[0]
 
     # 8. CP0 Status (mtc0 reg, $12) trailing 0x00000000 hazard NOPs verified inside .pdata functions
     fn_intervals = sorted(funcs)
@@ -300,6 +366,7 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         "entry_rva": f"0x{pe.entry:06x}",
         "checksum": f"0x{pe.checksum:08x}",
         "utlb1_template_rva": f"0x{utlb1:06x}",
+        "utlb2_template_rva": f"0x{utlb2:06x}",
         "gen_template_rva": f"0x{gen1:06x}",
         "tlb_sites": tlb_sites,
         "flush_random_tlb_rva": f"0x{flush_rand_rva:06x}",
@@ -311,13 +378,21 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         "ex_target_rva": f"0x{ex_target_rva:06x}",
         "ex_rel_delta": f"0x{ex_rel_delta:08x}",
         "large_page_clr_rva": f"0x{lp_rva:06x}",
+        "video_large_page_branch_rva": f"0x{vdisp_lp_rva:06x}",
         "idle_loop_start_rva": f"0x{idle_fb:06x}",
         "idle_loop_end_rva": f"0x{idle_fe:06x}",
         "bugcheck_ex_rva": f"0x{bug_rva:06x}",
         "bugcheck_w0": f"0x{bug_w0:08x}",
         "bugcheck_w1": f"0x{bug_w1:08x}",
         "bugcheck_sp_sub": 0x10000 - (bug_w0 & 0xFFFF),
+        "pre_ioinit_hook_rva": f"0x{pre_ioinit_rva:06x}",
+        "io_init_system_rva": f"0x{io_init_system_rva:06x}",
         "phase1_sm712_hook_rva": f"0x{phase1_hook_rva:06x}",
+        "mm_sysload_view_branch_rva": f"0x{mm_sysload_view_branch_rva:06x}",
+        "mm_sysload_view_branch_orig": f"0x{u32(mem, mm_sysload_view_branch_rva):08x}" if mm_sysload_view_branch_rva else "0x0",
+        "mm_sysload_view_branch_repl": f"0x{0x10000000 | (u32(mem, mm_sysload_view_branch_rva) & 0xFFFF):08x}" if mm_sysload_view_branch_rva else "0x0",
+        "mi_reserve_sys_ptes_rva": f"0x{mi_reserve_sys_ptes_rva:06x}",
+        "mi_release_sys_ptes_rva": f"0x{mi_release_sys_ptes_rva:06x}",
         "exports": {k: f"0x{v:06x}" for k, v in exp_rvas.items()},
         "ktrap_frame": {
             "xint_base": "0x0e0",
@@ -379,15 +454,30 @@ def emit_header(data: dict, out_path: Path) -> None:
         f"#define NT4_UP_EX_TARGET_RVA         {up['ex_target_rva']}u",
         f"#define NT4_UP_EX_REL_DELTA          {up['ex_rel_delta']}u",
         f"#define NT4_UP_LARGE_PAGE_RVA        {up['large_page_clr_rva']}u",
+        f"#define NT4_UP_VIDEO_LP_BRANCH_RVA   {up['video_large_page_branch_rva']}u",
         f"#define NT4_UP_IDLE_START_RVA        {up['idle_loop_start_rva']}u",
         f"#define NT4_UP_IDLE_END_RVA          {up['idle_loop_end_rva']}u",
         f"#define NT4_UP_BUGCHECK_RVA          {up['bugcheck_ex_rva']}u",
         f"#define NT4_UP_BUGCHECK_W0           {up['bugcheck_w0']}u",
         f"#define NT4_UP_BUGCHECK_W1           {up['bugcheck_w1']}u",
         f"#define NT4_UP_BUGCHECK_SP_SUB       {up['bugcheck_sp_sub']}u",
+        f"#define NT4_UP_UTLB1_TMPL_RVA        {up['utlb1_template_rva']}u",
+        f"#define NT4_UP_UTLB2_TMPL_RVA        {up['utlb2_template_rva']}u",
+        f"#define NT4_UP_GEN_TMPL_RVA          {up['gen_template_rva']}u",
+        f"#define NT4_UP_PRE_IOINIT_RVA        {up['pre_ioinit_hook_rva']}u",
+        f"#define NT4_UP_IO_INIT_SYSTEM_RVA    {up['io_init_system_rva']}u",
         f"#define NT4_UP_PHASE1_SM712_RVA      {up['phase1_sm712_hook_rva']}u",
+        f"#define NT4_UP_SYSLOAD_VIEW_BR_RVA   {up['mm_sysload_view_branch_rva']}u",
+        f"#define NT4_UP_SYSLOAD_VIEW_BR_ORIG  {up['mm_sysload_view_branch_orig']}u",
+        f"#define NT4_UP_SYSLOAD_VIEW_BR_REPL  {up['mm_sysload_view_branch_repl']}u",
+        f"#define NT4_UP_MI_RESERVE_PTES_RVA   {up['mi_reserve_sys_ptes_rva']}u",
+        f"#define NT4_UP_MI_RELEASE_PTES_RVA   {up['mi_release_sys_ptes_rva']}u",
+        f"#define NT4_UP_MM_MAP_IOSPACE_RVA    {up['exports']['MmMapIoSpace']}u",
+        f"#define NT4_UP_MM_UNMAP_IOSPACE_RVA  {up['exports']['MmUnmapIoSpace']}u",
         f"#define NT4_UP_ZW_CREATE_KEY_RVA     {up['exports']['ZwCreateKey']}u",
         f"#define NT4_UP_ZW_SET_VALUE_KEY_RVA  {up['exports']['ZwSetValueKey']}u",
+        f"#define NT4_UP_ZW_CREATE_FILE_RVA    {up['exports']['ZwCreateFile']}u",
+        f"#define NT4_UP_ZW_WRITE_FILE_RVA     {up['exports']['ZwWriteFile']}u",
         f"#define NT4_UP_ZW_CLOSE_RVA          {up['exports']['ZwClose']}u",
         f"#define NT4_UP_ZW_LOAD_DRIVER_RVA    {up['exports']['ZwLoadDriver']}u",
         f"#define NT4_UP_RTL_APPEND_USTR_RVA   {up['exports']['RtlAppendUnicodeToString']}u",
@@ -406,12 +496,16 @@ def emit_header(data: dict, out_path: Path) -> None:
         f"#define NT4_MP_EX_TARGET_RVA         {mp['ex_target_rva']}u",
         f"#define NT4_MP_EX_REL_DELTA          {mp['ex_rel_delta']}u",
         f"#define NT4_MP_LARGE_PAGE_RVA        {mp['large_page_clr_rva']}u",
+        f"#define NT4_MP_VIDEO_LP_BRANCH_RVA   {mp['video_large_page_branch_rva']}u",
         f"#define NT4_MP_IDLE_START_RVA        {mp['idle_loop_start_rva']}u",
         f"#define NT4_MP_IDLE_END_RVA          {mp['idle_loop_end_rva']}u",
         f"#define NT4_MP_BUGCHECK_RVA          {mp['bugcheck_ex_rva']}u",
         f"#define NT4_MP_BUGCHECK_W0           {mp['bugcheck_w0']}u",
         f"#define NT4_MP_BUGCHECK_W1           {mp['bugcheck_w1']}u",
         f"#define NT4_MP_BUGCHECK_SP_SUB       {mp['bugcheck_sp_sub']}u",
+        f"#define NT4_MP_UTLB1_TMPL_RVA        {mp['utlb1_template_rva']}u",
+        f"#define NT4_MP_UTLB2_TMPL_RVA        {mp['utlb2_template_rva']}u",
+        f"#define NT4_MP_GEN_TMPL_RVA          {mp['gen_template_rva']}u",
         "",
         "#ifndef __ASSEMBLER__",
         "#define NT4_UP_TLB_SITES \\",
@@ -451,6 +545,8 @@ def emit_header(data: dict, out_path: Path) -> None:
 
 def main() -> None:
     n0_dir = ROOT / "tools" / "nt4" / "build" / "n0"
+    if not n0_dir.exists():
+        n0_dir = ROOT / "media" / "nt4" / "_tools_nt4_build_cache" / "n0"
     report = {
         "osloader": scan_ecoff_loader(n0_dir / "OSLOADER.EXE", is_osloader=True),
         "setupldr": scan_ecoff_loader(n0_dir / "SETUPLDR", is_osloader=False),

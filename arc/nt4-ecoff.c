@@ -1,8 +1,9 @@
 /* Standalone ECOFF Boot Manager for Lemote Yeeloong 8089B Windows NT 4.0 MIPS (NT4-8089B.ELF).
  * Supports:
  *   Mode 1 (default when installed): Phase 2 GUI Setup / Desktop (\OS\WINNT40\OSLOADER.EXE)
+ *                                    with Loongson-2F M3.2 Color-Aware L1+L2 Cache enabled by default.
  *   Mode 2 (fallback or press '2'):  Text Setup (\SETNT4\SETUPLDR or \MIPS\SETUPLDR)
- *   Press 'u'/'U' at menu to boot Mode 1 in Safe Uncached (CCA=2) mode, or 'c'/'C' for M3.2 Cache.
+ *   Press 'u'/'U'/'3' at menu to boot Mode 1 in Safe Uncached (CCA=2) diagnostic mode.
  */
 #include <stdbool.h>
 #include "qemu-ecoff.h"
@@ -172,17 +173,17 @@ static uint32_t choose_boot_mode(bool has_os, bool has_setup)
         return 1u;
     }
 
-    /* N0 safe baseline: Global CCA=2 Uncached by default; press 'C' to test M3.2 Color-Aware Cache. */
-    m3_cache_mode = 0u;
+    /* Default: M3.2 Color-Aware L1+L2 Cache enabled; press 'U'/'3' for Safe Uncached CCA=2 fallback. */
+    m3_cache_mode = 2u;
     (void)pmon_keyboard_start();
     menu_print("\r\n\r\n"
                "  Lemote Yeeloong 8089B - Windows NT 4.0 Boot Manager\r\n"
                "  ===================================================\r\n"
-               "    [1] Windows NT Workstation 4.0 (Default - Safe CCA=2)\r\n");
+               "    [1] Windows NT Workstation 4.0 (Default - M3.2 L1/L2 Cache)\r\n");
     if (has_setup)
         menu_print("    [2] Windows NT Workstation 4.0 Setup\r\n");
-    menu_print("    [C] Windows NT Workstation 4.0 (M3.2 L1/L2 Cache)\r\n"
-               "\r\n  Press 1/2/C or Enter (auto-boot [1] in 3s)...\r\n");
+    menu_print("    [U] Windows NT Workstation 4.0 (Safe Uncached CCA=2)\r\n"
+               "\r\n  Press 1/2/U or Enter (auto-boot [1] in 3s)...\r\n");
 
     const uint32_t start = read_cp0_count();
     const uint32_t wait_ticks = 1200000000u; /* ~3.0s at 398.5 MHz CP0 Count */
@@ -196,20 +197,20 @@ static uint32_t choose_boot_mode(bool has_os, bool has_setup)
                     menu_print("  -> Starting Windows NT 4.0 Setup...\r\n");
                     return 2u;
                 }
-                if (ch == 'c' || ch == 'C') {
-                    m3_cache_mode = 2u;
-                    menu_print("  -> Starting Windows NT 4.0 (M3.2 Cache)...\r\n");
+                if (ch == 'u' || ch == 'U' || ch == '3') {
+                    m3_cache_mode = 0u;
+                    menu_print("  -> Starting Windows NT 4.0 (Safe CCA=2)...\r\n");
                     return 1u;
                 }
-                if (ch == '1' || ch == 'u' || ch == 'U' || ch == '\r' || ch == '\n' || ch == ' ') {
-                    m3_cache_mode = 0u;
-                    menu_print("  -> Starting Windows NT 4.0...\r\n");
+                if (ch == '1' || ch == 'c' || ch == 'C' || ch == '\r' || ch == '\n' || ch == ' ') {
+                    m3_cache_mode = 2u;
+                    menu_print("  -> Starting Windows NT 4.0 (M3.2 Cache)...\r\n");
                     return 1u;
                 }
             }
         }
     }
-    menu_print("  -> Starting Windows NT 4.0...\r\n");
+    menu_print("  -> Starting Windows NT 4.0 (M3.2 Cache)...\r\n");
     return 1u;
 }
 
@@ -245,10 +246,16 @@ int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_me
     for (uint32_t i = 0; i < span + 2u * TEST_GUARD; ++i)
         test_memory[i] = 0;
 
+    menu_print("  [4/5] Loading ");
+    menu_print(loader_path);
+    menu_print("...");
     struct arc_ecoff_image image;
     int32_t status = load_image(vector, loader_path, expected_size, span, &image);
-    if (status != ARC_SUCCESS)
+    if (status != ARC_SUCCESS) {
+        menu_print(" LOAD FAIL\r\n");
         return 10 + status;
+    }
+    menu_print(" OK\r\n");
     if (image.entry != expected_entry || image.virtual_start != IMAGE_BASE ||
         image.virtual_end != IMAGE_BASE + span)
         return 40;
@@ -264,6 +271,7 @@ int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_me
     if (status)
         return status;
     arc_ecoff_loaded_checkpoint();
+    menu_print("  [5/5] Invoking ECOFF loader...\r\n");
 
     uint32_t cp0_status;
     __asm__ volatile("mfc0 %0,$12" : "=r"(cp0_status));

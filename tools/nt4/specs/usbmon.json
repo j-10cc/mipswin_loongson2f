@@ -1,0 +1,32 @@
+[
+  [
+    "KERNEL32.DLL",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    [
+      "SetProcessShutdownParameters",
+      "CreateMutexA",
+      "GetLastError",
+      "CreateFileA",
+      "DeviceIoControl",
+      "CloseHandle",
+      "Sleep",
+      "ExitProcess"
+    ]
+  ],
+  [
+    "USER32.DLL",
+    "../tools/nt4/refs/user32_ref.dll",
+    [
+      "PeekMessageA",
+      "DispatchMessageA",
+      "SendMessageTimeoutA"
+    ]
+  ],
+  [
+    "SHELL32.DLL",
+    "../tools/nt4/refs/shell32_ref.dll",
+    [
+      "SHChangeNotify"
+    ]
+  ]
+]

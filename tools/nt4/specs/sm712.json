@@ -1,0 +1,19 @@
+[
+  [
+    "VIDEOPRT.SYS",
+    "../tools/nt4/refs/videoprt_ref.sys",
+    [
+      "VideoPortInitialize",
+      "VideoPortGetDeviceData",
+      "VideoPortVerifyAccessRanges",
+      "VideoPortGetDeviceBase",
+      "VideoPortFreeDeviceBase",
+      "VideoPortMapMemory",
+      "VideoPortUnmapMemory",
+      "VideoPortReadRegisterUchar",
+      "VideoPortWriteRegisterUchar",
+      "VideoPortReadRegisterUlong",
+      "VideoPortWriteRegisterUlong"
+    ]
+  ]
+]

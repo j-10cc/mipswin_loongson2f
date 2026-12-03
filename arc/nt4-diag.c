@@ -139,6 +139,9 @@ DIAG_TEXT static void pen_addr_mod(DIAG_PEN *p, uint32_t va)
     } else if (d->usb_base && d->usb_size && va >= d->usb_base && va < d->usb_base + d->usb_size) {
         pen_puts(p, "USB+");
         pen_hex(p, va - d->usb_base, 4u);
+    } else if (va >= 0xde000000u && va < 0xde200000u) {
+        pen_puts(p, "W32K+");
+        pen_hex(p, va - 0xde000000u, 5u);
     } else if (va >= 0x80200000u && va < 0x80300000u) {
         pen_puts(p, "ELF+");
         pen_hex(p, va - 0x80200000u, 5u);
@@ -148,6 +151,35 @@ DIAG_TEXT static void pen_addr_mod(DIAG_PEN *p, uint32_t va)
         pen_puts(p, "KDRV");
     }
     pen_putc(p, ')');
+}
+
+/* Lightweight 1-row live telemetry HUD in top-right corner (x=620..1016, y=2..9).
+ * Updated at ~6.25 Hz in Mode 1 GUI so low-IRQL hangs vs hard bus lockups vs i8042 OBF/IBF
+ * wedges are immediately distinguishable on real hardware without touching port 0x60! */
+DIAG_TEXT static void m0_diag_draw_hud(uint32_t ticks, uint32_t epc, uint32_t ra, uint8_t irql)
+{
+    M0_DIAG_BLOCK *d = M0_DIAG;
+    volatile uint16_t *vram = (volatile uint16_t *)(uintptr_t)d->sm712_vram_kseg1;
+    if (!vram)
+        return;
+
+    const uint8_t st64 = diag_inb(0x64u);
+    DIAG_PEN p;
+    p.vram = vram;
+    p.x = 620u;
+    p.y = 2u;
+    p.fg = 0x07ffu;
+    p.bg = 0x0008u;
+
+    pen_puts(&p, "HB:");  pen_hex(&p, ticks & 0xffffu, 4u);
+    pen_puts(&p, " I2:"); pen_hex(&p, d->ip2_irqs & 0xffffu, 4u);
+    pen_puts(&p, " V:");  pen_hex(&p, d->last_irq_vec & 0xffu, 2u);
+    pen_puts(&p, " QL:"); pen_hex(&p, irql & 0xfu, 1u);
+    pen_puts(&p, " 64:"); pen_hex(&p, st64, 2u);
+    pen_puts(&p, " H:");  pen_hex(&p, d->hal_breadcrumb, 8u);
+    pen_puts(&p, " RA:"); pen_hex(&p, ra, 8u);
+    pen_puts(&p, " PC:"); pen_hex(&p, epc, 8u);
+    __asm__ volatile("sync" ::: "memory");
 }
 
 DIAG_TEXT static void m0_diag_clear_banner(void)
@@ -282,12 +314,18 @@ DIAG_TEXT void m0_diag_on_ip7(const uint32_t *trap)
     d->last_sr   = sr;
     d->last_irql = irql;
 
+    static uint32_t hud_enabled;
     uint32_t trig = d->manual_trigger;
     if (trig != 0u) {
         d->manual_trigger = 0u;
         if (trig == 2u) {
             d->freeze_latched = 0u;
+            hud_enabled = 0u;
             m0_diag_clear_banner();
+        } else if (trig == 3u) {
+            hud_enabled ^= 1u;
+            if (!hud_enabled)
+                m0_diag_clear_banner();
         } else {
             uint32_t cause, badv;
             __asm__ volatile("mfc0 %0,$13\n\tmfc0 %1,$8" : "=r"(cause), "=r"(badv));
@@ -308,12 +346,6 @@ DIAG_TEXT void m0_diag_on_ip7(const uint32_t *trap)
         if (st > d->max_irql_streak)
             d->max_irql_streak = st;
 
-        if (irql >= 3u && st >= 50u && (diag_inb(0x64u) & 1u)) {
-            uint8_t sc = diag_inb(0x60u);
-            if (sc == 0x58u || sc == 0x46u)
-                st = 350u;
-        }
-
         if (st == 350u || (st > 350u && ((st - 350u) % 100u) == 0u)) {
             uint32_t cause, badv;
             __asm__ volatile("mfc0 %0,$13\n\tmfc0 %1,$8" : "=r"(cause), "=r"(badv));
@@ -332,26 +364,33 @@ DIAG_TEXT void m0_diag_on_ip7(const uint32_t *trap)
     } else {
         d->high_irql_streak = 0u;
     }
+
+    if (hud_enabled && m0_boot_mode == 1u && !d->freeze_latched && ticks >= 0x380u && (ticks & 15u) == 0u)
+        m0_diag_draw_hud(ticks, epc, ra, irql);
 }
 
 DIAG_TEXT void m0_diag_on_bugcheck(uint32_t code, uint32_t p1, uint32_t p2, uint32_t p3,
                                    uint32_t ra, uint32_t sp)
 {
+    static uint32_t bugcheck_latched;
     M0_DIAG_BLOCK *d = M0_DIAG;
-    uint32_t sr, cause, badv;
-    __asm__ volatile("mfc0 %0,$12\n\tmfc0 %1,$13\n\tmfc0 %2,$8" : "=r"(sr), "=r"(cause), "=r"(badv));
-    d->bugcheck_code   = code;
-    d->bugcheck_p1     = p1;
-    d->bugcheck_p2     = p2;
-    d->bugcheck_p3     = p3;
-    d->freeze_latched  = M0_REASON_BUGCHECK;
-    d->freeze_epc      = ra;
-    d->freeze_ra       = ra;
-    d->freeze_sp       = sp;
-    d->freeze_sr       = sr;
-    d->freeze_cause    = cause;
-    d->freeze_badvaddr = badv;
-    d->freeze_irql     = *(const volatile uint8_t *)(uintptr_t)0xfffff509u;
+    if (!bugcheck_latched) {
+        bugcheck_latched = 1u;
+        uint32_t sr, cause, badv;
+        __asm__ volatile("mfc0 %0,$12\n\tmfc0 %1,$13\n\tmfc0 %2,$8" : "=r"(sr), "=r"(cause), "=r"(badv));
+        d->bugcheck_code   = code;
+        d->bugcheck_p1     = p1;
+        d->bugcheck_p2     = p2;
+        d->bugcheck_p3     = p3;
+        d->freeze_latched  = M0_REASON_BUGCHECK;
+        d->freeze_epc      = ra;
+        d->freeze_ra       = ra;
+        d->freeze_sp       = sp;
+        d->freeze_sr       = sr;
+        d->freeze_cause    = cause;
+        d->freeze_badvaddr = badv;
+        d->freeze_irql     = *(const volatile uint8_t *)(uintptr_t)0xfffff509u;
+    }
     m0_diag_draw_banner(M0_REASON_BUGCHECK);
 }
 

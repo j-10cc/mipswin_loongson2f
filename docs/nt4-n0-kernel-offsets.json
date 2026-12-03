@@ -35,6 +35,7 @@
     "entry_rva": "0x090764",
     "checksum": "0x0013afaa",
     "utlb1_template_rva": "0x0a1914",
+    "utlb2_template_rva": "0x0ac934",
     "gen_template_rva": "0x0db358",
     "tlb_sites": [
       {
@@ -79,13 +80,21 @@
     "ex_target_rva": "0x0c49ec",
     "ex_rel_delta": "0x0002e0dc",
     "large_page_clr_rva": "0x03472c",
+    "video_large_page_branch_rva": "0x05f91c",
     "idle_loop_start_rva": "0x0aaf88",
     "idle_loop_end_rva": "0x0ab044",
     "bugcheck_ex_rva": "0x0d4c7c",
     "bugcheck_w0": "0x27bdfd10",
     "bugcheck_w1": "0xafbf0024",
     "bugcheck_sp_sub": 752,
+    "pre_ioinit_hook_rva": "0x10f810",
+    "io_init_system_rva": "0x112bb0",
     "phase1_sm712_hook_rva": "0x10f99c",
+    "mm_sysload_view_branch_rva": "0x03214c",
+    "mm_sysload_view_branch_orig": "0x158f0026",
+    "mm_sysload_view_branch_repl": "0x10000026",
+    "mi_reserve_sys_ptes_rva": "0x0a3500",
+    "mi_release_sys_ptes_rva": "0x08fe1c",
     "exports": {
       "KeBugCheckEx": "0x0d4c7c",
       "ZwCreateKey": "0x090694",
@@ -94,7 +103,11 @@
       "ZwWriteFile": "0x08c840",
       "ZwClose": "0x0906d4",
       "ZwLoadDriver": "0x0905e4",
-      "RtlAppendUnicodeToString": "0x0b55c8"
+      "RtlAppendUnicodeToString": "0x0b55c8",
+      "MmMapVideoDisplay": "0x05f890",
+      "MmMapIoSpace": "0x0e1b14",
+      "MmUnmapIoSpace": "0x0019a8",
+      "MmMapViewInSystemSpace": "0x05d9e0"
     },
     "ktrap_frame": {
       "xint_base": "0x0e0",
@@ -478,7 +491,8 @@
     "timestamp": "0x32559b0a",
     "entry_rva": "0x0906ec",
     "checksum": "0x001449cd",
-    "utlb1_template_rva": "0x0a7860",
+    "utlb1_template_rva": "0x0a7854",
+    "utlb2_template_rva": "0x0b0118",
     "gen_template_rva": "0x0e36a4",
     "tlb_sites": [
       {
@@ -523,13 +537,21 @@
     "ex_target_rva": "0x0ce694",
     "ex_rel_delta": "0x00023ca0",
     "large_page_clr_rva": "0x03d720",
+    "video_large_page_branch_rva": "0x068c98",
     "idle_loop_start_rva": "0x0b47b4",
     "idle_loop_end_rva": "0x0b48ac",
     "bugcheck_ex_rva": "0x0dc4cc",
     "bugcheck_w0": "0x27bdfd08",
     "bugcheck_w1": "0xafbf0024",
     "bugcheck_sp_sub": 760,
+    "pre_ioinit_hook_rva": "0x000000",
+    "io_init_system_rva": "0x000000",
     "phase1_sm712_hook_rva": "0x000000",
+    "mm_sysload_view_branch_rva": "0x000000",
+    "mm_sysload_view_branch_orig": "0x0",
+    "mm_sysload_view_branch_repl": "0x0",
+    "mi_reserve_sys_ptes_rva": "0x000000",
+    "mi_release_sys_ptes_rva": "0x000000",
     "exports": {
       "KeBugCheckEx": "0x0dc4cc",
       "ZwCreateKey": "0x090614",
@@ -538,7 +560,11 @@
       "ZwWriteFile": "0x08c82c",
       "ZwClose": "0x090654",
       "ZwLoadDriver": "0x09056c",
-      "RtlAppendUnicodeToString": "0x0ad460"
+      "RtlAppendUnicodeToString": "0x0ad460",
+      "MmMapVideoDisplay": "0x068c0c",
+      "MmMapIoSpace": "0x0e8cc8",
+      "MmUnmapIoSpace": "0x001a1c",
+      "MmMapViewInSystemSpace": "0x0653d8"
     },
     "ktrap_frame": {
       "xint_base": "0x0e0",
