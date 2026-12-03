@@ -31,7 +31,7 @@ build_inner() {
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/nt4_wavtest.c"   --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$sp/wavtest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
-    $py --source "$tc/ylpower.c"                   --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$sp/ylpower.json"
+    $py --source "$work/tools/nt4/nt4_ylpower.c"   --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$sp/ylpower.json"
     $py --source "$tc/ecctl.c"                     --output-dir "$out/ecctl"   --output-name ECCTL.EXE    --spec "$sp/ecctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/usb8089/usb8089.c" --output-dir "$out/usb8089" --output-name USB8089.SYS --spec "$sp/usb8089.json" \
@@ -137,20 +137,34 @@ for subdir, fname, strict_ops in targets:
     os_sz, = struct.unpack_from("<H", b, po + 20)
     t_vsz, t_rva, t_rsz, t_roff = struct.unpack_from("<4I", b, po + 24 + os_sz + 8)
     assert t_rva == 0x1000
-    zeros, bad_ops = [], []
+    zeros, bad_ops, bad_diag = [], [], []
     for fn_name, meta in fmap.items():
+        prev_imm = {}
         for rva in range(meta["rva"], meta["rva"] + meta["size"], 4):
             w, = struct.unpack_from("<I", b, t_roff + (rva - t_rva))
             if w == 0:
                 zeros.append((fn_name, hex(rva)))
             op = w >> 26
+            rs = (w >> 21) & 31
+            rt = (w >> 16) & 31
+            imm = w & 0xffff
+            if op in (9, 13) and rs == 0:  # addiu/ori $rt, $zero, imm
+                prev_imm[rt] = imm
+            elif (w & 0xffe0ffff) == 0x4080b000:  # mtc0 $rt, $22
+                val = prev_imm.get(rt)
+                if val is None or (val & 0x3) != 0x3:
+                    bad_diag.append((fn_name, hex(rva), rt, val))
+            elif op not in (0,) and rt != 0:
+                prev_imm.pop(rt, None)
             if strict_ops and op in FORBIDDEN_OPS:
                 bad_ops.append((fn_name, hex(rva), FORBIDDEN_OPS[op], hex(w)))
     if zeros:
         raise SystemExit(f"ERROR: 0x00000000 words in {fname}: {zeros[:8]}")
     if bad_ops:
         raise SystemExit(f"ERROR: 64-bit/unaligned opcodes in {fname}: {bad_ops[:8]}")
-    print(f"  [Gate] {fname:14s} ({len(b):5d} B, {len(fmap):2d} funcs): 0 zero-words, 0 64-bit/unaligned ops.")
+    if bad_diag:
+        raise SystemExit(f"ERROR: CP0 $22 write missing RAS_DISABLE|BTB_CLEAR in {fname}: {bad_diag}")
+    print(f"  [Gate] {fname:14s} ({len(b):5d} B, {len(fmap):2d} funcs): 0 zero-words, 0 64-bit/unaligned ops, CP0 $22 OK.")
 PY
 
     echo "[2/3] Building NT4-8089B.ELF..."
@@ -165,18 +179,33 @@ e_shoff, = struct.unpack_from("<I", elf, 32)
 e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf, 46)
 shstr_off, = struct.unpack_from("<I", elf, e_shoff + e_shstrndx * e_shentsize + 16)
 bad = []
+bad_diag = []
 for i in range(e_shnum):
     off = e_shoff + i * e_shentsize
     sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIIIII", elf, off)
     name = elf[shstr_off + sh_name:elf.index(b"\0", shstr_off + sh_name)].decode()
     if (sh_flags & 4) and sh_type == 1:
-        zeros = [sh_addr + j for j in range(0, sh_size, 4)
-                 if struct.unpack_from("<I", elf, sh_offset + j)[0] == 0]
+        words = [struct.unpack_from("<I", elf, sh_offset + j)[0] for j in range(0, sh_size, 4)]
+        zeros = [sh_addr + idx * 4 for idx, w in enumerate(words) if w == 0]
         if zeros:
             bad.append((name, len(zeros), hex(zeros[0])))
+        prev_imm = {}
+        for idx, w in enumerate(words):
+            op = w >> 26
+            rs = (w >> 21) & 31
+            rt = (w >> 16) & 31
+            imm = w & 0xffff
+            if op in (9, 13) and rs == 0:
+                prev_imm[rt] = imm
+            elif (w & 0xffe0ffff) == 0x4080b000:
+                val = prev_imm.get(rt)
+                if val is None or (val & 0x3) != 0x3:
+                    bad_diag.append((name, hex(sh_addr + idx * 4), rt, val))
 if bad:
     raise SystemExit(f"ERROR: 0x00000000 NOP/word found in executable ELF sections: {bad}")
-print("  [Gate] Zero 0x00000000 words across all executable ELF sections.")
+if bad_diag:
+    raise SystemExit(f"ERROR: CP0 $22 write missing RAS_DISABLE|BTB_CLEAR in ELF: {bad_diag}")
+print("  [Gate] Zero 0x00000000 words & all CP0 $22 writes preserve RAS_DISABLE|BTB_CLEAR across ELF.")
 PY
 
     echo "[3/3] Staging dist artifacts..."
@@ -219,6 +248,7 @@ else
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$ROOT" \
         build-nt4.sh arc probe tools/qemu-malta-ata.h tools/qemu-malta-uart.h \
         tools/nt4/nt4_sm712fb.c tools/nt4/sm712fb_spec.json tools/nt4/win32k_ref.dll \
+        tools/nt4/nt4_ec_lock.h tools/nt4/nt4_ylpower.c \
         tools/nt4/nt4_cs5536ac.c tools/nt4/nt4_cs5536ac_dll.c tools/nt4/usb8089 tools/nt4/wifi \
         tools/nt4/gui tools/nt4/pack_nt4_ylsetup.py \
         tools/nt4/nt4_wavtest.c tools/nt4/refs tools/nt4/specs nt-toolchain | \

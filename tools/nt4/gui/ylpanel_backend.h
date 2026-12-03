@@ -87,6 +87,9 @@ typedef struct {
 #define IOCTL_USB8089_GET_HID_INFO    0x80002420u
 #define IOCTL_USB8089_DIAG_CTRL       0x80002424u
 #define IOCTL_USB8089_WAIT_VOL_CHANGE 0x80002428u
+#define IOCTL_USB8089_FLUSH_SLOT      0x8000242Cu
+#define IOCTL_USB8089_VOL_LOCK        0x80002430u
+#define IOCTL_USB8089_VOL_UNLOCK      0x80002434u
 
 #define USB8089_MAX_HCS      6u
 #define USB8089_MAX_DEVS     16u
@@ -114,6 +117,7 @@ typedef struct {
 typedef struct {
     ULONG slot_index, dev_present, media_present, write_protected, removable;
     ULONG total_sectors, part_start_lba, part_sectors, part_type, vid_pid;
+    ULONG media_id;
     char  vendor_prod[28];
 } USB8089_SLOT_INFO;
 
@@ -146,7 +150,18 @@ typedef struct {
     ULONG use_raw_disk;
     ULONG start_lba;
     ULONG sector_count;
+    ULONG media_id;
 } USB8089_RAW_IO_HDR;
+
+typedef struct {
+    ULONG slot_index;
+    ULONG timeout_ms;
+} USB8089_VOL_LOCK_REQ;
+
+typedef struct {
+    ULONG slot_index;
+    ULONG media_id;
+} USB8089_FLUSH_REQ;
 
 /* COMDLG32 & WINMM imports */
 extern BOOL GetOpenFileNameW(OPENFILENAMEW *ofn);
@@ -399,7 +414,7 @@ static void yl_pbkdf2_wpa2_pmk(const char *pass, DWORD pass_len,
 #define YL_FLUSH_ERR     (-1)
 
 typedef struct {
-    DWORD slot, is_fat32, sec_per_clus, rsvd_secs, num_fats;
+    DWORD slot, media_id, is_fat32, sec_per_clus, rsvd_secs, num_fats;
     DWORD fat_secs, root_ent_cnt, root_dir_secs, first_data_sec, root_clus, total_clus;
 } YL_FAT_VOL;
 
@@ -419,7 +434,8 @@ typedef struct {
 static BYTE  g_fat_io_buf[sizeof(USB8089_RAW_IO_HDR) + 32768u];
 static BYTE  g_fat_clus_buf[32768u];
 static BYTE  g_fat_sec_buf[512u];
-static DWORD g_fat_cached_lba = 0xffffffffu;
+static DWORD g_fat_cached_lba  = 0xffffffffu;
+static DWORD g_fat_active_mid  = 0u;
 
 static WORD  yl_rd16(const BYTE *p) { return (WORD)(p[0] | ((WORD)p[1] << 8)); }
 static DWORD yl_rd32(const BYTE *p) { return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24); }
@@ -433,6 +449,7 @@ static BOOL yl_raw_read_secs(HANDLE h_usb, DWORD slot, DWORD lba, DWORD count, v
     hdr.use_raw_disk = 0u;
     hdr.start_lba    = lba;
     hdr.sector_count = count;
+    hdr.media_id     = g_fat_active_mid;
     DWORD ret = 0u;
     return DeviceIoControl(h_usb, IOCTL_USB8089_RAW_READ, &hdr, sizeof(hdr),
                            out, count * 512u, &ret, 0) && ret == count * 512u;
@@ -440,12 +457,15 @@ static BOOL yl_raw_read_secs(HANDLE h_usb, DWORD slot, DWORD lba, DWORD count, v
 
 static BOOL yl_raw_write_secs(HANDLE h_usb, DWORD slot, DWORD lba, DWORD count, const void *in_data)
 {
+    if (g_fat_active_mid == 0u)
+        return 0u;
     g_fat_cached_lba = 0xffffffffu;
     USB8089_RAW_IO_HDR *hdr = (USB8089_RAW_IO_HDR *)g_fat_io_buf;
     hdr->slot_index   = slot;
     hdr->use_raw_disk = 0u;
     hdr->start_lba    = lba;
     hdr->sector_count = count;
+    hdr->media_id     = g_fat_active_mid;
     yl_copy(g_fat_io_buf + sizeof(USB8089_RAW_IO_HDR), in_data, count * 512u);
     DWORD ret = 0u;
     BOOL ok = DeviceIoControl(h_usb, IOCTL_USB8089_RAW_WRITE,
@@ -455,15 +475,17 @@ static BOOL yl_raw_write_secs(HANDLE h_usb, DWORD slot, DWORD lba, DWORD count, 
     return ok;
 }
 
-static BOOL yl_fat_mount_vol(HANDLE h_usb, DWORD slot, YL_FAT_VOL *v)
+static BOOL yl_fat_mount_vol_bound(HANDLE h_usb, DWORD slot, DWORD bound_mid, YL_FAT_VOL *v)
 {
     BYTE bpb[512];
     g_fat_cached_lba = 0xffffffffu;
+    g_fat_active_mid = bound_mid;
     if (!yl_raw_read_secs(h_usb, slot, 0u, 1u, bpb)) return 0u;
     if (bpb[510] != 0x55u || bpb[511] != 0xAAu || yl_rd16(&bpb[11]) != 512u) return 0u;
 
     yl_zero(v, sizeof(*v));
     v->slot         = slot;
+    v->media_id     = bound_mid;
     v->sec_per_clus = bpb[13];
     v->rsvd_secs    = yl_rd16(&bpb[14]);
     v->num_fats     = bpb[16];
@@ -488,12 +510,23 @@ static BOOL yl_fat_mount_vol(HANDLE h_usb, DWORD slot, YL_FAT_VOL *v)
     return 1u;
 }
 
+static BOOL yl_fat_mount_vol(HANDLE h_usb, DWORD slot, YL_FAT_VOL *v)
+{
+    USB8089_SLOT_INFO slots[USB8089_MAX_SLOTS];
+    DWORD ret = 0u, mid = 0u;
+    yl_zero(slots, sizeof(slots));
+    if (slot < USB8089_MAX_SLOTS &&
+        DeviceIoControl(h_usb, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0) &&
+        ret >= sizeof(slots)) {
+        mid = slots[slot].media_id;
+    }
+    return yl_fat_mount_vol_bound(h_usb, slot, mid, v);
+}
+
 static BOOL yl_slot_is_fat32(HANDLE h_usb, const USB8089_SLOT_INFO *sl)
 {
     (void)h_usb;
     if (!sl || !sl->dev_present || !sl->media_present) return 0u;
-    /* USB8089.SYS inspects sector 0 at enumeration time and sets part_type=0x0B/0x0C
-     * for both MBR and superfloppy FAT32 volumes, avoiding redundant USB sector I/O. */
     return (sl->part_type == 0x0Bu || sl->part_type == 0x0Cu) ? 1u : 0u;
 }
 
@@ -507,17 +540,24 @@ static int yl_flush_slot_volume(HANDLE h_usb, DWORD sl)
     if (!DeviceIoControl(h_usb, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0) ||
         ret < sizeof(slots))
         return YL_FLUSH_ERR;
-    if (!slots[sl].dev_present || !slots[sl].media_present ||
-        slots[sl].write_protected || yl_slot_is_fat32(h_usb, &slots[sl]))
+    if (!slots[sl].dev_present || !slots[sl].media_present || slots[sl].write_protected)
         return YL_FLUSH_SKIPPED;
 
-    HANDLE hv = CreateFileA(vols[sl], GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0u, 0);
-    if (hv == INVALID_HANDLE_VALUE)
+    if (!yl_slot_is_fat32(h_usb, &slots[sl])) {
+        HANDLE hv = CreateFileA(vols[sl], GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0u, 0);
+        if (hv == INVALID_HANDLE_VALUE)
+            return YL_FLUSH_ERR;
+        BOOL fok = FlushFileBuffers(hv);
+        CloseHandle(hv);
+        if (!fok)
+            return YL_FLUSH_ERR;
+    }
+
+    USB8089_FLUSH_REQ freq = { sl, slots[sl].media_id };
+    if (!DeviceIoControl(h_usb, IOCTL_USB8089_FLUSH_SLOT, &freq, sizeof(freq), 0, 0u, &ret, 0))
         return YL_FLUSH_ERR;
-    BOOL fok = FlushFileBuffers(hv);
-    CloseHandle(hv);
-    return fok ? YL_FLUSH_OK : YL_FLUSH_ERR;
+    return YL_FLUSH_OK;
 }
 
 static DWORD yl_fat_clus_lba(const YL_FAT_VOL *v, DWORD clus)
@@ -847,6 +887,13 @@ static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent,
     return 0;
 }
 
+static void yl_vol_unlock_slot(HANDLE h_usb, DWORD slot)
+{
+    DWORD ret = 0u;
+    g_fat_active_mid = 0u;
+    (void)DeviceIoControl(h_usb, IOCTL_USB8089_VOL_UNLOCK, &slot, 4u, 0, 0u, &ret, 0);
+}
+
 static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
                               const WCHAR *loc_path, const char *leaf_ascii)
 {
@@ -859,9 +906,19 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         return -1;
     }
 
-    YL_FAT_VOL v;
-    if (!yl_fat_mount_vol(h_usb, slot, &v) || !v.is_fat32) {
+    DWORD locked_mid = 0u, lret = 0u;
+    USB8089_VOL_LOCK_REQ lreq = { slot, 15000u };
+    if (!DeviceIoControl(h_usb, IOCTL_USB8089_VOL_LOCK, &lreq, sizeof(lreq),
+                         &locked_mid, sizeof(locked_mid), &lret, 0) ||
+        lret < 4u || locked_mid == 0u) {
         CloseHandle(hf);
+        return -2;
+    }
+
+    YL_FAT_VOL v;
+    if (!yl_fat_mount_vol_bound(h_usb, slot, locked_mid, &v) || !v.is_fat32) {
+        CloseHandle(hf);
+        yl_vol_unlock_slot(h_usb, slot);
         return -2;
     }
     DWORD dir_clus = (target_dir_clus >= 2u) ? target_dir_clus : v.root_clus;
@@ -873,11 +930,13 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
     int sr = yl_fat_scan_dir(h_usb, &v, dir_clus, 0, n83, 0, 0u, 0, &existing);
     if (sr < 0) {
         CloseHandle(hf);
+        yl_vol_unlock_slot(h_usb, slot);
         return -3;
     }
     BOOL exists = (sr == 1) ? 1u : 0u;
     if (exists && (existing.attr & (0x10u | 0x01u | 0x04u | 0x08u))) {
         CloseHandle(hf);
+        yl_vol_unlock_slot(h_usb, slot);
         return -4;
     }
 
@@ -889,6 +948,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         if (!nc) {
             CloseHandle(hf);
             (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+            yl_vol_unlock_slot(h_usb, slot);
             return -5;
         }
         if (!new_first_clus) new_first_clus = nc;
@@ -899,6 +959,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
                 (void)yl_fat_set_clus(h_usb, &v, nc, 0u, &f_unrec);
                 CloseHandle(hf);
                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+                yl_vol_unlock_slot(h_usb, slot);
                 return -5;
             }
         }
@@ -911,6 +972,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
             !yl_raw_write_secs(h_usb, slot, yl_fat_clus_lba(&v, nc), v.sec_per_clus, g_fat_clus_buf)) {
             CloseHandle(hf);
             (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+            yl_vol_unlock_slot(h_usb, slot);
             return -6;
         }
         rem -= to_rd;
@@ -921,6 +983,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
     if (exists) {
         if (!yl_raw_read_secs(h_usb, slot, existing.dir_lba, 1u, sec)) {
             (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+            yl_vol_unlock_slot(h_usb, slot);
             return -7;
         }
         BYTE *de = &sec[existing.dir_off];
@@ -932,6 +995,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
             if (!yl_raw_read_secs(h_usb, slot, existing.dir_lba, 1u, chk) ||
                 !yl_dirent_matches(&v, &chk[existing.dir_off], existing.raw_83, new_first_clus, fsize)) {
                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+                yl_vol_unlock_slot(h_usb, slot);
                 return -7;
             }
         }
@@ -944,6 +1008,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
             for (DWORD s = 0u; s < v.sec_per_clus && !placed; ++s) {
                 if (!yl_raw_read_secs(h_usb, slot, lba + s, 1u, sec)) {
                     (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+                    yl_vol_unlock_slot(h_usb, slot);
                     return -7;
                 }
                 for (DWORD off = 0u; off < 512u; off += 32u) {
@@ -961,6 +1026,7 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
                             if (!yl_raw_read_secs(h_usb, slot, lba + s, 1u, chk) ||
                                 !yl_dirent_matches(&v, &chk[off], n83, new_first_clus, fsize)) {
                                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+                                yl_vol_unlock_slot(h_usb, slot);
                                 return -7;
                             }
                         }
@@ -989,10 +1055,15 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         }
         if (!placed) {
             (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+            yl_vol_unlock_slot(h_usb, slot);
             return -8;
         }
     }
-    return 0;
+
+    USB8089_FLUSH_REQ freq = { slot, locked_mid };
+    BOOL sync_ok = DeviceIoControl(h_usb, IOCTL_USB8089_FLUSH_SLOT, &freq, sizeof(freq), 0, 0u, &lret, 0);
+    yl_vol_unlock_slot(h_usb, slot);
+    return sync_ok ? 0 : -9;
 }
 
 #endif /* YLPANEL_BACKEND_H */

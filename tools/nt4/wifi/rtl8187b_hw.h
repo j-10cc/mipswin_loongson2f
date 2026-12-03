@@ -9,6 +9,7 @@
 #define RTL8187B_HW_H
 
 #include "rtl8187b_crypto.h"
+#include "../nt4_ec_lock.h"
 
 typedef uint8_t  UCHAR, BOOLEAN;
 typedef uint16_t USHORT, WCHAR;
@@ -61,23 +62,12 @@ static void hw_msleep(ULONG ms)
 
 static u8 ec_raw_read(volatile UCHAR *ec_io, u16 addr)
 {
-    if (!ec_io) return 0xffu;
-    ec_io[1] = (UCHAR)(addr >> 8);
-    ec_io[2] = (UCHAR)(addr & 0xffu);
-    __asm__ volatile("sync" ::: "memory");
-    KeStallExecutionProcessor(3u);
-    return ec_io[3];
+    return nt4_ec_tx_read8(ec_io, addr, NT4_EC_CALLER_WIFI);
 }
 
 static void ec_raw_write(volatile UCHAR *ec_io, u16 addr, u8 val)
 {
-    if (!ec_io) return;
-    ec_io[1] = (UCHAR)(addr >> 8);
-    ec_io[2] = (UCHAR)(addr & 0xffu);
-    __asm__ volatile("sync" ::: "memory");
-    ec_io[3] = val;
-    __asm__ volatile("sync" ::: "memory");
-    KeStallExecutionProcessor(3u);
+    nt4_ec_tx_write8(ec_io, addr, val, NT4_EC_CALLER_WIFI);
 }
 
 /* ============================================================================

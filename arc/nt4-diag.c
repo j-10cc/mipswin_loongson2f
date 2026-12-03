@@ -271,8 +271,10 @@ DIAG_TEXT static void m0_diag_draw_banner(uint32_t reason)
 DIAG_TEXT void m0_diag_early_init(void)
 {
     uint8_t *raw = (uint8_t *)(uintptr_t)M0_DIAG_KSEG1_ADDR;
-    for (uint32_t i = 0u; i < sizeof(M0_DIAG_BLOCK); ++i)
+    for (uint32_t i = 0u; i < 0x800u; ++i)
         raw[i] = 0u;
+    *(volatile uint32_t *)(uintptr_t)0x802ff400u = 0u; /* Shared NT4 EC KSPIN_LOCK */
+    *(volatile uint32_t *)(uintptr_t)0xa02ff200u = 0x45434C4Bu; /* 'ECLK' */
     M0_DIAG->magic            = M0_DIAG_MAGIC;
     M0_DIAG->version          = M0_DIAG_VERSION;
     M0_DIAG->sm712_vram_kseg1 = 0xb4000000u;

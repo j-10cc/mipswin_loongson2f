@@ -8,6 +8,8 @@
       "IoCreateSymbolicLink",
       "IoDeleteSymbolicLink",
       "IofCompleteRequest",
+      "KeAcquireSpinLock",
+      "KeReleaseSpinLock",
       "MmMapIoSpace",
       "MmUnmapIoSpace"
     ]

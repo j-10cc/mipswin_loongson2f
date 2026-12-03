@@ -28,12 +28,15 @@ typedef struct {
 #define STATUS_UNSUCCESSFUL             0xC0000001u
 #define STATUS_INVALID_PARAMETER        0xC000000Du
 #define STATUS_INVALID_DEVICE_REQUEST   0xC0000010u
+#define STATUS_ACCESS_DENIED            0xC0000022u
 #define STATUS_BUFFER_TOO_SMALL         0xC0000023u
 #define STATUS_INSUFFICIENT_RESOURCES   0xC000009Au
 
 #define FILE_DEVICE_SOUND               0x0000001Du
 #define DO_BUFFERED_IO                  0x00000004u
 #define IO_NO_INCREMENT                 0
+#define IRP_MJ_CLOSE                    2u
+#define IRP_MJ_CLEANUP                  18u
 
 /* CS5536 ACC registers (PMON assigns 0xB200 on Yeeloong 8089B; Linux reassigns 0x4880) */
 #define CS5536_AC97_IO_PMON     0xB200u
@@ -54,6 +57,10 @@ typedef struct {
 #define ACC_BM1_PRD             0x2Cu
 #define ACC_BM0_PNTR            0x60u
 #define ACC_BM1_PNTR            0x64u
+
+#define BM_CTL_DIS              0x00u
+#define BM_CTL_EN               0x01u
+#define BM_CTL_PAUSE            0x03u
 
 #define ACC_STATUS_CODEC_READY  0x00800000u
 #define ACC_CODEC_STATUS_NEW    0x00020000u
@@ -100,6 +107,10 @@ typedef struct {
 #define IOCTL_CS5536_PLAY_OPEN      0x80002034u
 #define IOCTL_CS5536_PLAY_CLOSE     0x80002038u
 #define IOCTL_CS5536_WRITE_STREAM   0x8000203Cu
+#define IOCTL_CS5536_REC_OPEN       0x80002040u
+#define IOCTL_CS5536_REC_CLOSE      0x80002044u
+#define IOCTL_CS5536_PLAY_CTRL      0x80002048u /* 1=PAUSE, 2=RESUME, 3=RESET */
+#define IOCTL_CS5536_GET_OWNERS     0x8000204Cu
 
 /* Mixer flag bits in CS5536_MIXER_STATE.flags */
 #define MIX_FLAG_MIC_MON_MUTE   0x00000001u
@@ -149,6 +160,9 @@ extern NTSTATUS IoConnectInterrupt(PVOID *InterruptObject, PVOID ServiceRoutine,
                                    BOOLEAN ShareVector, ULONG ProcessorEnableMask,
                                    BOOLEAN FloatingSave);
 extern void     IoDisconnectInterrupt(PVOID InterruptObject);
+extern void     KeInitializeSpinLock(ULONG *SpinLock);
+extern void     KeAcquireSpinLock(ULONG *SpinLock, UCHAR *OldIrql);
+extern void     KeReleaseSpinLock(ULONG *SpinLock, UCHAR NewIrql);
 
 extern BOOLEAN  HalTranslateBusAddress(ULONG Iface, ULONG Bus, PHYSICAL_ADDRESS BusAddr,
                                        ULONG *AddrSpace, PHYSICAL_ADDRESS *Translated);
@@ -169,6 +183,10 @@ typedef struct {
     PVOID               dma_va;
     UCHAR              *dma_kseg1;
     ULONG               dma_bus;
+    ULONG               state_lock;
+    PVOID               play_owner_fo[2]; /* [0]=WaveOut owner, [1]=MIDI Out owner */
+    PVOID               rec_owner_fo;     /* WaveIn owner */
+    ULONG               wave_paused;
     ULONG               hw_present;
     ULONG               codec_id;
     ULONG               irq_count;
@@ -480,9 +498,88 @@ static NTSTATUS complete_irp(PVOID irp, NTSTATUS status, ULONG info)
     return status;
 }
 
+static void ac_open_stream_locked(CS5536_AC_DEV *d, ULONG sid, PVOID file_obj)
+{
+    ULONG bit = (sid == 1u) ? 2u : 1u;
+    if (d->play_mask == 0u) {
+        mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
+        __asm__ volatile("sync" ::: "memory");
+        d->write_pos = 0u;
+        d->mix_frontier = 0u;
+        d->stream_pos[0] = 0u; d->stream_pos[1] = 0u;
+        d->stream_seq[0] = 0u; d->stream_seq[1] = 0u;
+    } else {
+        ULONG hw_cur = 0u;
+        if (d->hw_present && d->play_running && d->io) {
+            ULONG pntr = acc_in32(d, ACC_BM0_PNTR);
+            ULONG play_bus = d->dma_bus + PLAY_RING_OFF;
+            if (pntr >= play_bus && pntr < play_bus + PCM_RING_BYTES)
+                hw_cur = (pntr - play_bus) & ~3u;
+        }
+        /* Start newly joined stream ~20 ms ahead of hardware read pointer */
+        ULONG start_off = (hw_cur + 3840u) & (PCM_RING_BYTES - 1u);
+        ULONG delta = (start_off - (d->mix_frontier & (PCM_RING_BYTES - 1u))) & (PCM_RING_BYTES - 1u);
+        if (delta < 32768u)
+            d->stream_seq[sid] = d->mix_frontier;
+        else
+            d->stream_seq[sid] = d->mix_frontier - (PCM_RING_BYTES - delta);
+        d->stream_pos[sid] = d->stream_seq[sid] & (PCM_RING_BYTES - 1u);
+    }
+    if (sid == 0u)
+        d->wave_paused = 0u;
+    else if (d->wave_paused && d->hw_present && d->play_running)
+        acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
+    d->play_owner_fo[sid] = file_obj;
+    d->play_mask |= bit;
+}
+
+static void ac_close_play_slot_locked(CS5536_AC_DEV *d, ULONG sid)
+{
+    ULONG bit = (sid == 1u) ? 2u : 1u;
+    d->play_owner_fo[sid] = 0;
+    d->play_mask &= ~bit;
+    if (sid == 0u)
+        d->wave_paused = 0u;
+
+    if (d->play_mask == 0u) {
+        ac97_stop_bm0(d);
+        mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
+        __asm__ volatile("sync" ::: "memory");
+        d->write_pos = 0u;
+        d->mix_frontier = 0u;
+        d->stream_pos[0] = 0u; d->stream_pos[1] = 0u;
+        d->stream_seq[0] = 0u; d->stream_seq[1] = 0u;
+    } else if (d->play_mask == 2u && d->hw_present && d->play_running) {
+        acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
+    }
+}
+
+static void ac_release_file_streams(CS5536_AC_DEV *d, PVOID file_obj)
+{
+    if (!file_obj)
+        return;
+    UCHAR irql = 0u;
+    KeAcquireSpinLock(&d->state_lock, &irql);
+    if (d->play_owner_fo[0] == file_obj)
+        ac_close_play_slot_locked(d, 0u);
+    if (d->play_owner_fo[1] == file_obj)
+        ac_close_play_slot_locked(d, 1u);
+    if (d->rec_owner_fo == file_obj) {
+        d->rec_owner_fo = 0;
+        ac97_stop_bm1(d);
+    }
+    KeReleaseSpinLock(&d->state_lock, irql);
+}
+
 static NTSTATUS AcDispatchCreateClose(PVOID dev_obj, PVOID irp)
 {
     (void)dev_obj;
+    UCHAR *irp_bytes = (UCHAR *)irp;
+    UCHAR *stack = *(UCHAR **)(irp_bytes + 0x60u);
+    UCHAR mj = stack[0];
+    PVOID file_obj = *(PVOID *)(stack + 0x18u);
+    if (mj == IRP_MJ_CLEANUP || mj == IRP_MJ_CLOSE)
+        ac_release_file_streams(&g_ac, file_obj);
     return complete_irp(irp, STATUS_SUCCESS, 0u);
 }
 
@@ -500,11 +597,12 @@ static void write_mixed_stream(CS5536_AC_DEV *d, ULONG sid, const int16_t *src_s
         pos = seq & (PCM_RING_BYTES - 4u);
     }
 
+    BOOLEAN other_active = (d->play_mask == 3u) && !(sid == 1u && d->wave_paused);
     for (ULONG i = 0u; i < n_samples; i += 2u) {
         ULONG s_idx = pos >> 1;
         int32_t l = (int32_t)src_s16[i];
         int32_t r = (int32_t)src_s16[i + 1u];
-        if ((LONG)(d->mix_frontier - seq) > 0 && d->play_mask == 3u) {
+        if ((LONG)(d->mix_frontier - seq) > 0 && other_active) {
             l += (int32_t)ring16[s_idx];
             r += (int32_t)ring16[s_idx + 1u];
             if (l > 32767) l = 32767;
@@ -524,7 +622,7 @@ static void write_mixed_stream(CS5536_AC_DEV *d, ULONG sid, const int16_t *src_s
     d->stream_seq[sid] = seq;
     d->write_pos = pos;
     d->bytes_played += (n_samples << 1);
-    if (d->hw_present)
+    if (d->hw_present && !(sid == 0u && d->wave_paused && (d->play_mask & 2u) == 0u))
         ac97_start_bm0(d);
 }
 
@@ -535,11 +633,23 @@ static NTSTATUS AcDispatchWrite(PVOID dev_obj, PVOID irp)
     UCHAR *irp_bytes = (UCHAR *)irp;
     UCHAR *stack = *(UCHAR **)(irp_bytes + 0x60u);
     ULONG len = *(ULONG *)(stack + 0x04u);
+    PVOID file_obj = *(PVOID *)(stack + 0x18u);
     const UCHAR *src = *(const UCHAR **)(irp_bytes + 0x0cu);
+    if (!file_obj)
+        return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
     if (!src || len < 4u)
         return complete_irp(irp, STATUS_SUCCESS, len);
 
+    UCHAR irql = 0u;
+    KeAcquireSpinLock(&d->state_lock, &irql);
+    if (d->play_owner_fo[0] != 0 && d->play_owner_fo[0] != file_obj) {
+        KeReleaseSpinLock(&d->state_lock, irql);
+        return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+    }
+    if (d->play_owner_fo[0] == 0)
+        ac_open_stream_locked(d, 0u, file_obj);
     write_mixed_stream(d, 0u, (const int16_t *)src, len);
+    KeReleaseSpinLock(&d->state_lock, irql);
     return complete_irp(irp, STATUS_SUCCESS, len);
 }
 
@@ -549,15 +659,18 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
     CS5536_AC_DEV *d = &g_ac;
     UCHAR *irp_bytes = (UCHAR *)irp;
     UCHAR *stack = *(UCHAR **)(irp_bytes + 0x60u);
-    ULONG out_len = *(ULONG *)(stack + 0x04u);
-    ULONG in_len  = *(ULONG *)(stack + 0x08u);
-    ULONG code    = *(ULONG *)(stack + 0x0cu);
-    ULONG *buf    = *(ULONG **)(irp_bytes + 0x0cu);
+    ULONG out_len  = *(ULONG *)(stack + 0x04u);
+    ULONG in_len   = *(ULONG *)(stack + 0x08u);
+    ULONG code     = *(ULONG *)(stack + 0x0cu);
+    PVOID file_obj = *(PVOID *)(stack + 0x18u);
+    ULONG *buf     = *(ULONG **)(irp_bytes + 0x0cu);
+    UCHAR irql     = 0u;
 
     switch (code) {
     case IOCTL_CS5536_SET_FORMAT:
         if (!buf || in_len < 12u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         d->sample_rate = 48000u;
         d->channels = 2u;
         d->bits = 16u;
@@ -566,112 +679,201 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             ac97_write(d, AC97_PCM_FRONT_DAC_RATE, 48000u);
             ac97_write(d, AC97_PCM_LR_ADC_RATE, 48000u);
         }
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
     case IOCTL_CS5536_SET_VOLUME:
         if (!buf || in_len < 4u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         d->mix.master_vol = buf[0];
         d->mix.master_mute = (buf[0] == 0u) ? 1u : 0u;
         ac97_apply_mixer(d);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
     case IOCTL_CS5536_GET_MIXER:
         if (!buf || out_len < sizeof(CS5536_MIXER_STATE))
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         for (ULONG i = 0u; i < 9u; ++i)
             buf[i] = ((const ULONG *)&d->mix)[i];
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, sizeof(CS5536_MIXER_STATE));
 
     case IOCTL_CS5536_SET_MIXER:
         if (!buf || in_len < sizeof(CS5536_MIXER_STATE))
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         for (ULONG i = 0u; i < 9u; ++i)
             ((ULONG *)&d->mix)[i] = buf[i];
         ac97_apply_mixer(d);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
-    case IOCTL_CS5536_PLAY_TONE:
-        if (!buf || in_len < 8u)
+    case IOCTL_CS5536_PLAY_TONE: {
+        if (!buf || in_len < 8u || !file_obj)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
-        ac97_play_square_tone(d, buf[0], buf[1]);
+        ULONG f_hz = buf[0];
+        ULONG dur_ms = buf[1];
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_mask != 0u) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        d->play_owner_fo[0] = file_obj;
+        d->play_mask = 1u;
+        KeReleaseSpinLock(&d->state_lock, irql);
+
+        ac97_play_square_tone(d, f_hz, dur_ms);
+
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[0] == file_obj)
+            ac_close_play_slot_locked(d, 0u);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
+    }
 
     case IOCTL_CS5536_GET_STATUS:
         if (!buf || out_len < 20u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         buf[0] = d->hw_present;
         buf[1] = d->codec_id;
         buf[2] = d->irq_count;
         buf[3] = d->bytes_played;
         buf[4] = d->sample_rate;
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 20u);
 
+    case IOCTL_CS5536_GET_OWNERS:
+        if (!buf || out_len < 24u)
+            return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        buf[0] = d->play_mask;
+        buf[1] = d->wave_paused;
+        buf[2] = d->play_owner_fo[0] ? 1u : 0u;
+        buf[3] = d->play_owner_fo[1] ? 1u : 0u;
+        buf[4] = d->rec_owner_fo ? 1u : 0u;
+        buf[5] = d->bytes_played;
+        KeReleaseSpinLock(&d->state_lock, irql);
+        return complete_irp(irp, STATUS_SUCCESS, 24u);
+
     case IOCTL_CS5536_PLAY_OPEN: {
-        ULONG bit = (buf && in_len >= 4u && (buf[0] & 1u)) ? 2u : 1u;
-        ULONG sid = (bit == 2u) ? 1u : 0u;
-        if (d->play_mask == 0u) {
-            mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
-            d->write_pos = 0u;
-            d->mix_frontier = 0u;
-            d->stream_pos[0] = 0u; d->stream_pos[1] = 0u;
-            d->stream_seq[0] = 0u; d->stream_seq[1] = 0u;
-        } else {
-            ULONG hw_cur = 0u;
-            if (d->hw_present && d->play_running && d->io) {
-                ULONG pntr = acc_in32(d, ACC_BM0_PNTR);
-                ULONG play_bus = d->dma_bus + PLAY_RING_OFF;
-                if (pntr >= play_bus && pntr < play_bus + PCM_RING_BYTES)
-                    hw_cur = (pntr - play_bus) & ~3u;
-            }
-            /* Start newly joined stream ~20 ms ahead of hardware read pointer */
-            ULONG start_off = (hw_cur + 3840u) & (PCM_RING_BYTES - 1u);
-            ULONG delta = (start_off - (d->mix_frontier & (PCM_RING_BYTES - 1u))) & (PCM_RING_BYTES - 1u);
-            if (delta < 32768u)
-                d->stream_seq[sid] = d->mix_frontier;
-            else
-                d->stream_seq[sid] = d->mix_frontier - (PCM_RING_BYTES - delta);
-            d->stream_pos[sid] = d->stream_seq[sid] & (PCM_RING_BYTES - 1u);
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        ULONG sid = (buf && in_len >= 4u && (buf[0] & 1u)) ? 1u : 0u;
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[sid] != 0 && d->play_owner_fo[sid] != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
         }
-        d->play_mask |= bit;
+        if (d->play_owner_fo[sid] == 0)
+            ac_open_stream_locked(d, sid, file_obj);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
     }
 
     case IOCTL_CS5536_PLAY_CLOSE: {
-        ULONG bit = (buf && in_len >= 4u && (buf[0] & 1u)) ? 2u : 1u;
-        d->play_mask &= ~bit;
-        if (d->play_mask == 0u) {
-            ac97_stop_bm0(d);
-            mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
-            d->write_pos = 0u;
-            d->mix_frontier = 0u;
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        ULONG sid = (buf && in_len >= 4u && (buf[0] & 1u)) ? 1u : 0u;
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[sid] != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
         }
+        ac_close_play_slot_locked(d, sid);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
     }
 
     case IOCTL_CS5536_WRITE_STREAM: {
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
         if (!buf || in_len <= 4u)
             return complete_irp(irp, STATUS_SUCCESS, 0u);
         ULONG sid = buf[0] & 1u;
         ULONG pcm_bytes = (in_len - 4u) & ~3u;
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[sid] != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
         if (pcm_bytes > 0u)
             write_mixed_stream(d, sid, (const int16_t *)(buf + 1), pcm_bytes);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, pcm_bytes);
     }
 
-    case IOCTL_CS5536_STOP:
-        if (d->play_mask <= 1u) {
-            d->play_mask = 0u;
-            ac97_stop_bm0(d);
-            mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
-            d->write_pos = 0u;
-            d->mix_frontier = 0u;
+    case IOCTL_CS5536_PLAY_CTRL: {
+        if (!buf || in_len < 4u || !file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        ULONG cmd = buf[0];
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[0] != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
         }
+        if (cmd == 1u) { /* PAUSE WaveOut */
+            d->wave_paused = 1u;
+            if ((d->play_mask & 2u) == 0u) {
+                if (d->hw_present && d->play_running)
+                    acc_out8(d, ACC_BM0_CMD, BM_CTL_PAUSE);
+            } else if ((LONG)(d->stream_seq[0] - d->stream_seq[1]) > 0) {
+                d->mix_frontier = d->stream_seq[1];
+            }
+        } else if (cmd == 2u) { /* RESUME WaveOut */
+            if (d->wave_paused) {
+                d->wave_paused = 0u;
+                if ((d->play_mask & 2u) != 0u) {
+                    d->stream_seq[0] = d->mix_frontier;
+                    d->stream_pos[0] = d->mix_frontier & (PCM_RING_BYTES - 4u);
+                } else if (d->hw_present && d->play_running) {
+                    acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
+                }
+            }
+        } else if (cmd == 3u) { /* RESET WaveOut */
+            d->wave_paused = 0u;
+            if ((d->play_mask & 2u) == 0u) {
+                ac97_stop_bm0(d);
+                mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
+                __asm__ volatile("sync" ::: "memory");
+                d->write_pos = 0u;
+                d->mix_frontier = 0u;
+                d->stream_pos[0] = 0u;
+                d->stream_seq[0] = 0u;
+            } else {
+                if ((LONG)(d->stream_seq[0] - d->stream_seq[1]) > 0)
+                    d->mix_frontier = d->stream_seq[1];
+                d->stream_seq[0] = d->mix_frontier;
+                d->stream_pos[0] = d->mix_frontier & (PCM_RING_BYTES - 4u);
+            }
+        } else {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        }
+        KeReleaseSpinLock(&d->state_lock, irql);
+        return complete_irp(irp, STATUS_SUCCESS, 0u);
+    }
+
+    case IOCTL_CS5536_STOP:
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->play_owner_fo[0] != 0 && d->play_owner_fo[0] != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        if (d->play_owner_fo[0] == file_obj)
+            ac_close_play_slot_locked(d, 0u);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
     case IOCTL_CS5536_GET_HWPOS:
         if (!buf || out_len < 16u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
         buf[0] = d->hw_present;
         buf[1] = d->play_running;
         buf[2] = d->write_pos;
@@ -685,29 +887,86 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
         } else {
             buf[3] = 0u;
         }
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 16u);
 
+    case IOCTL_CS5536_REC_OPEN:
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->rec_owner_fo != 0 && d->rec_owner_fo != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        d->rec_owner_fo = file_obj;
+        KeReleaseSpinLock(&d->state_lock, irql);
+        return complete_irp(irp, STATUS_SUCCESS, 0u);
+
+    case IOCTL_CS5536_REC_CLOSE:
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->rec_owner_fo != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        d->rec_owner_fo = 0;
+        ac97_stop_bm1(d);
+        KeReleaseSpinLock(&d->state_lock, irql);
+        return complete_irp(irp, STATUS_SUCCESS, 0u);
+
     case IOCTL_CS5536_REC_START:
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->rec_owner_fo != 0 && d->rec_owner_fo != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        if (d->rec_owner_fo == 0)
+            d->rec_owner_fo = file_obj;
         ac97_start_bm1(d);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
     case IOCTL_CS5536_REC_STOP:
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->rec_owner_fo != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
         ac97_stop_bm1(d);
+        KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 0u);
 
     case IOCTL_CS5536_REC_READ: {
-        if (!buf || out_len < 4u || !d->rec_running)
+        if (!file_obj)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
+        KeAcquireSpinLock(&d->state_lock, &irql);
+        if (d->rec_owner_fo != file_obj) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
+        }
+        if (!buf || out_len < 4u || !d->rec_running) {
+            KeReleaseSpinLock(&d->state_lock, irql);
             return complete_irp(irp, STATUS_SUCCESS, 0u);
+        }
         ULONG want = out_len & ~3u;
         if (d->hw_present && d->io) {
             ULONG pntr = acc_in32(d, ACC_BM1_PNTR);
             ULONG rec_bus = d->dma_bus + REC_RING_OFF;
-            if (pntr < rec_bus || pntr >= rec_bus + PCM_RING_BYTES)
+            if (pntr < rec_bus || pntr >= rec_bus + PCM_RING_BYTES) {
+                KeReleaseSpinLock(&d->state_lock, irql);
                 return complete_irp(irp, STATUS_SUCCESS, 0u);
+            }
             ULONG hw_pos = (pntr - rec_bus) & ~3u;
             ULONG avail = (hw_pos - d->rec_read_pos) & (PCM_RING_BYTES - 1u);
-            if (avail == 0u)
+            if (avail == 0u) {
+                KeReleaseSpinLock(&d->state_lock, irql);
                 return complete_irp(irp, STATUS_SUCCESS, 0u);
+            }
             if (want > avail)
                 want = avail;
             const volatile UCHAR *ring = d->dma_kseg1 + REC_RING_OFF;
@@ -719,6 +978,7 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             }
             d->rec_read_pos = rp;
             d->bytes_captured += want;
+            KeReleaseSpinLock(&d->state_lock, irql);
             return complete_irp(irp, STATUS_SUCCESS, want);
         } else {
             /* QEMU fallback (no physical CS5536 BM1): return 20 ms (3840 B) synthetic capture chunk */
@@ -736,6 +996,7 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
                 dst16[f * 2u + 1u] = (int16_t)((s * (int32_t)gr) >> 16);
             }
             d->bytes_captured += want;
+            KeReleaseSpinLock(&d->state_lock, irql);
             return complete_irp(irp, STATUS_SUCCESS, want);
         }
     }
@@ -776,6 +1037,7 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
     (void)reg_path;
     CS5536_AC_DEV *d = &g_ac;
     mem_zero(d, sizeof(*d));
+    KeInitializeSpinLock(&d->state_lock);
     d->sample_rate = 48000u;
     d->channels = 2u;
     d->bits = 16u;
@@ -865,5 +1127,6 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
     *(PVOID *)(drv + 0x40u) = (PVOID)AcDispatchCreateClose; /* IRP_MJ_CLOSE */
     *(PVOID *)(drv + 0x48u) = (PVOID)AcDispatchWrite;       /* IRP_MJ_WRITE */
     *(PVOID *)(drv + 0x70u) = (PVOID)AcDispatchIoctl;       /* IRP_MJ_DEVICE_CONTROL */
+    *(PVOID *)(drv + 0x38u + IRP_MJ_CLEANUP * 4u) = (PVOID)AcDispatchCreateClose;
     return STATUS_SUCCESS;
 }

@@ -43,6 +43,8 @@
       "KeQueryTickCount",
       "PsCreateSystemThread",
       "PsTerminateSystemThread",
+      "ObReferenceObjectByHandle",
+      "ObfDereferenceObject",
       "ZwOpenKey",
       "ZwQueryValueKey",
       "ZwClose",

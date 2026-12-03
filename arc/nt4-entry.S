@@ -1,14 +1,117 @@
 /* Standalone Bootloader entry/vector assembly for NT 4.0 MIPS on 8089B (NT4-8089B.ELF).
  * Supports BOTH Mode 1 (OSLOADER.EXE -> UP NTOSKRNL.EXE, jalr $t2)
  * and Mode 2 (SETUPLDR -> MP NTKRNLMP.EXE, jalr $t4).
+ * Self-contained for NT 4.0 (leaves NT 3.51's pmon-uncached-r9-entry.S 100% untouched)
+ * so every CP0 $22 Diagnostic write in NT4-8089B.ELF preserves RAS_DISABLE | BTB_CLEAR.
  */
-#define pmon_clean_install m0_os_install
-#include "pmon-uncached-r9-entry.S"
-#undef pmon_clean_install
-
     .section .text,"ax",@progbits
     .set mips3
     .set noreorder
+
+    .globl arc_qemu_ecoff_invoke
+    .ent arc_qemu_ecoff_invoke
+/* a0 = entry, a1 = argc, a2 = argv, a3 = envp */
+arc_qemu_ecoff_invoke:
+    addiu   $sp, $sp, -32
+    sw      $ra, 28($sp)
+    move    $t9, $a0
+    move    $a0, $a1
+    move    $a1, $a2
+    move    $a2, $a3
+    move    $t0, $sp
+    la      $sp, arc_ecoff_stack_top
+    addiu   $sp, $sp, -32
+    sw      $t0, 28($sp)
+    jalr    $t9
+    move    $a3, $zero
+    lw      $sp, 28($sp)
+    lw      $ra, 28($sp)
+    jr      $ra
+    addiu   $sp, $sp, 32
+    .end arc_qemu_ecoff_invoke
+
+    .macro save_general_k1
+    lui     $k0,%hi(clean_native_general_saved_k1)
+    sw      $k1,%lo(clean_native_general_saved_k1)($k0)
+    sync
+    .endm
+
+    .globl pmon_native_general_restore_k1
+pmon_native_general_restore_k1:
+    beqz    $k0,1f
+    lui     $k0,%hi(clean_native_general_saved_k1)
+    lw      $k1,%lo(clean_native_refill_outer_cause)($k0)
+    sw      $k1,%lo(clean_native_general_pending_cause)($k0)
+    lw      $k1,%lo(clean_native_general_saved_k1)($k0)
+1:
+    j       0x80000210
+    nop
+
+    .globl pmon_native_general_cause
+pmon_native_general_cause:
+    lui     $k1,%hi(clean_native_general_pending_cause)
+    lw      $t7,%lo(clean_native_general_pending_cause)($k1)
+    bnez    $t7,1f
+    sw      $zero,%lo(clean_native_general_pending_cause)($k1)
+    mfc0    $t7,$13
+1:
+    j       0x8000023c
+    mtc0    $t8,$12
+
+    .globl pmon_native_refill_load_pte
+pmon_native_refill_load_pte:
+    lui     $k0,%hi(clean_native_refill_pte)
+    lw      $k0,%lo(clean_native_refill_pte)($k0)
+    j       0x800001f8
+    srl     $k1,$k1,22
+
+    .macro clear_refill_pte name, destination
+    .globl \name
+\name:
+    lui     $k0,%hi(clean_native_refill_pte)
+    sw      $zero,%lo(clean_native_refill_pte)($k0)
+    j       \destination
+    sync
+    .endm
+
+    clear_refill_pte pmon_native_refill_clear_nested, 0x800001d8
+
+    .globl pmon_native_refill_clear_general
+pmon_native_refill_clear_general:
+    lui     $k0,%hi(clean_native_refill_pte)
+    sw      $zero,%lo(clean_native_refill_pte)($k0)
+    sync
+    j       0x80000218
+    mfc0    $k0,$14
+
+    .globl pmon_clean_refill_install
+pmon_clean_refill_install:
+    addiu   $sp,$sp,-32
+    sw      $ra,28($sp)
+    jal     pmon_native_choose_hal_refill
+    nop
+    lw      $ra,28($sp)
+    jr      $ra
+    addiu   $sp,$sp,32
+
+    .globl pmon_clean_ip3
+pmon_clean_ip3:
+    addiu   $sp,$sp,-16
+    sw      $t0,0($sp)
+    sw      $t1,4($sp)
+    lw      $t0,-2816($zero)
+    li      $t1,0xf7f7f7f7
+    and     $t0,$t0,$t1
+    sw      $t0,-2816($zero)
+    lw      $t0,-2832($zero)
+    lw      $t1,-2828($zero)
+    sw      $t0,-2824($zero)
+    sw      $t1,-2820($zero)
+    sync
+    lw      $t0,0($sp)
+    lw      $t1,4($sp)
+    jr      $ra
+    addiu   $sp,$sp,104
 
     /* NT 4.0 UP NTOSKRNL.EXE UTLB refill vector (+0x0c, +0x24, +0x2c). */
     .globl r14_refill_save_pte
@@ -294,7 +397,8 @@ nt4_btb_jalr_table:
     b       74f                     /* Previously promoted PFN -> flush KSEG0 + force CCA=2 */
     nop
 71:
-    /* Explicit non-cached RAM PTE: promote on 0->1 and flush KSEG0 once; skip 128-line flush if already promoted */
+    /* Explicit non-cached RAM PTE: promote in m3_pfn_uncached and ALWAYS flush KSEG0 (74f)
+     * so even previously-promoted PFNs that passed through KSEG0 never retain dirty lines. */
     lui     $k0, %hi(m3_save_ra)
     sw      $ra, %lo(m3_save_ra)($k0)
     dmfc0   $k0, $\reg
@@ -304,8 +408,6 @@ nt4_btb_jalr_table:
     srl     $k0, $k0, 6
     lui     $k1, %hi(m3_save_ra)
     lw      $ra, %lo(m3_save_ra)($k1)
-    beqz    $k0, 8f
-    nop
     b       74f
     nop
 7:
@@ -1225,6 +1327,77 @@ nt4_clear_large_pages:
     lw      $t8, %lo(r14_large_page_resume)($t8)
     jr      $t8
     lw      $a1, 0x84($sp)
+
+    /* NT4-V01: MiAllocatePoolPages 1-page KSEG0 NonPagedPool PFN reclaim.
+     * Displaced: lui $a0, 0x8000; sll $t9, $a2/$a3, 12 (followed by sltu $at, $a2/$a3, $t3).
+     * When MiAllocatePoolPages pops an unzeroed page from FreePageList before MmZeroPageThread
+     * runs HalZeroPage, zero live PTEs map this PFN; clear any stale m3_pfn_uncached[pfn] bit
+     * and invalidate its KSEG0 lines so the KSEG0 NonPagedPool page starts 100% clean. */
+    .macro emit_pool_kseg0_reclaim name, pfn_reg
+    .globl \name
+\name:
+    .set push
+    .set noat
+    srl     $a0, \pfn_reg, 16
+    bnez    $a0, 2f
+    nop
+    srl     $a0, \pfn_reg, 5
+    sll     $a0, $a0, 2
+    lui     $t9, %hi(m3_pfn_uncached)
+    addu    $a0, $a0, $t9
+    lw      $t9, %lo(m3_pfn_uncached)($a0)
+    ori     $1, $zero, 1
+    sllv    $1, $1, \pfn_reg
+    and     $1, $t9, $1
+    beqz    $1, 2f
+    nop
+    addiu   $sp, $sp, -16
+    sw      $t0, 0($sp)
+    sw      $t1, 4($sp)
+    mfc0    $t0, $12
+    li      $t1, -2
+    and     $t1, $t0, $t1
+    mtc0    $t1, $12
+    nop
+    nop
+    srl     $a0, \pfn_reg, 5
+    sll     $a0, $a0, 2
+    lui     $t9, %hi(m3_pfn_uncached)
+    addiu   $t9, $t9, %lo(m3_pfn_uncached)
+    addu    $a0, $a0, $t9
+    lw      $t9, 0($a0)
+    ori     $t1, $zero, 1
+    sllv    $t1, $t1, \pfn_reg
+    nor     $t1, $t1, $zero
+    and     $t9, $t9, $t1
+    sw      $t9, 0($a0)
+    sll     $a0, \pfn_reg, 12
+    lui     $t9, 0x8000
+    or      $a0, $a0, $t9
+    addiu   $t9, $a0, 4096
+1:
+    cache   0x15, 0($a0)
+    cache   0x17, 0($a0)
+    addiu   $a0, $a0, 32
+    bne     $a0, $t9, 1b
+    nop
+    sync
+    mtc0    $t0, $12
+    lw      $t0, 0($sp)
+    lw      $t1, 4($sp)
+    addiu   $sp, $sp, 16
+2:
+    lui     $a0, 0x8000
+    sll     $t9, \pfn_reg, 12
+    lui     $1, %hi(r14_pool_kseg0_resume)
+    lw      $1, %lo(r14_pool_kseg0_resume)($1)
+    jr      $1
+    or      $1, $1, $zero
+    .set pop
+    .endm
+
+    emit_pool_kseg0_reclaim nt4_pool_kseg0_reclaim_up, $a2
+    emit_pool_kseg0_reclaim nt4_pool_kseg0_reclaim_mp, $a3
     .popsection
 
     /* Mask Bonito spurious IP3 and install IP2/IP6/IP7 handlers when HAL builds KPCR->IrqlMask. */
@@ -1519,3 +1692,15 @@ m0_ip7_stack_top:
     .balign 32
     .globl m3_pfn_uncached
 m3_pfn_uncached: .space 8192
+    .balign 32
+clean_native_general_saved_k1: .space 4
+clean_native_refill_pte: .space 4
+clean_native_refill_outer_cause: .space 4
+clean_native_general_pending_cause: .space 4
+    .section .bss.stack,"aw",@nobits
+    .balign 16
+    .globl arc_ecoff_stack_bottom
+arc_ecoff_stack_bottom:
+    .space 65536
+    .globl arc_ecoff_stack_top
+arc_ecoff_stack_top:

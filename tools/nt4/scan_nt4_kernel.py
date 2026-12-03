@@ -243,17 +243,62 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         "KeBugCheckEx",
         "ZwCreateKey",
         "ZwSetValueKey",
+        "ZwQueryValueKey",
         "ZwCreateFile",
+        "ZwOpenFile",
+        "ZwReadFile",
         "ZwWriteFile",
+        "ZwDeleteFile",
+        "ZwQueryInformationFile",
+        "ZwSetInformationFile",
         "ZwClose",
         "ZwLoadDriver",
         "RtlAppendUnicodeToString",
         "MmMapVideoDisplay",
+        "MmMapLockedPages",
         "MmMapIoSpace",
         "MmUnmapIoSpace",
         "MmMapViewInSystemSpace",
     ]:
         exp_rvas[sym] = pe.export_rva(exps[sym])
+
+    # NT4-V01: Locate all 3 MIPS KSEG0 (0x80000000 + (PFN << 12)) fast-paths so M3 cached mode
+    # routes dynamic physical page accesses through coherent TLB PTEs and reclaims stale PFN bits:
+    #   (a) MmMapLockedPages 1-page KSEG0 shortcut branch (`bne $t2, $t7, +0x0c` -> `b +0x0c`)
+    mml_rva = exp_rvas["MmMapLockedPages"]
+    mml_k0_hits = [
+        r for r in range(mml_rva, mml_rva + 0x100, 4)
+        if u32(mem, r) == 0x154F000C and u32(mem, r + 4) == 0x0061082B and u32(mem, r + 8) == 0x1020000A
+    ]
+    if len(mml_k0_hits) != 1:
+        raise RuntimeError(f"{path}: expected 1 MmMapLockedPages KSEG0 branch, got {mml_k0_hits}")
+    mml_k0_br_rva = mml_k0_hits[0]
+
+    #   (b) MiMapPageInHyperSpace 1-page KSEG0 shortcut branch (`bne $a2, $t1, +off` -> `b +off`)
+    hs_k0_hits = [
+        i * 4 for i in range(4, len(ws) - 8)
+        if ws[i - 4] == 0x32090007
+        and ws[i - 3] == 0x3C010002
+        and ws[i - 2] == 0x00063640
+        and ws[i - 1] == 0x00063742
+        and (ws[i] >> 16) == 0x14C9
+        and ws[i + 1] == 0x0201082B
+    ]
+    if len(hs_k0_hits) != 1:
+        raise RuntimeError(f"{path}: expected 1 MiMapPageInHyperSpace KSEG0 branch, got {hs_k0_hits}")
+    hs_k0_br_rva = hs_k0_hits[0]
+    hs_k0_br_orig = u32(mem, hs_k0_br_rva)
+    hs_k0_br_repl = 0x10000000 | (hs_k0_br_orig & 0xFFFF)
+
+    #   (c) MiAllocatePoolPages 1-page NonPagedPool KSEG0 PFN (`lui $a0, 0x8000; sll $t9, $a2/$a3, 12`)
+    want_pool_sll = 0x0007CB00 if is_mp else 0x0006CB00
+    pool_k0_hits = [
+        i * 4 for i in range(4, len(ws) - 8)
+        if ws[i] == 0x3C048000 and ws[i + 1] == want_pool_sll and (ws[i + 2] & 0xFFDFFFFF) == 0x00CB082B
+    ]
+    if len(pool_k0_hits) != 1:
+        raise RuntimeError(f"{path}: expected 1 MiAllocatePoolPages KSEG0 PFN site, got {pool_k0_hits}")
+    pool_k0_rva = pool_k0_hits[0]
 
     # MmMapVideoDisplay >64 KiB large-page branch (`bne $at, $zero, +0x73; sw $t5, 0x58($sp)`)
     vdisp_rva = exp_rvas["MmMapVideoDisplay"]
@@ -393,6 +438,14 @@ def scan_kernel(path: Path, is_mp: bool) -> dict:
         "mm_sysload_view_branch_repl": f"0x{0x10000000 | (u32(mem, mm_sysload_view_branch_rva) & 0xFFFF):08x}" if mm_sysload_view_branch_rva else "0x0",
         "mi_reserve_sys_ptes_rva": f"0x{mi_reserve_sys_ptes_rva:06x}",
         "mi_release_sys_ptes_rva": f"0x{mi_release_sys_ptes_rva:06x}",
+        "mm_map_locked_k0_br_rva": f"0x{mml_k0_br_rva:06x}",
+        "mm_map_locked_k0_br_orig": "0x154f000c",
+        "mm_map_locked_k0_br_repl": "0x1000000c",
+        "mi_hyperspace_k0_br_rva": f"0x{hs_k0_br_rva:06x}",
+        "mi_hyperspace_k0_br_orig": f"0x{hs_k0_br_orig:08x}",
+        "mi_hyperspace_k0_br_repl": f"0x{hs_k0_br_repl:08x}",
+        "mi_pool_k0_pfn_rva": f"0x{pool_k0_rva:06x}",
+        "mi_pool_k0_pfn_w1": f"0x{want_pool_sll:08x}",
         "exports": {k: f"0x{v:06x}" for k, v in exp_rvas.items()},
         "ktrap_frame": {
             "xint_base": "0x0e0",
@@ -472,12 +525,26 @@ def emit_header(data: dict, out_path: Path) -> None:
         f"#define NT4_UP_SYSLOAD_VIEW_BR_REPL  {up['mm_sysload_view_branch_repl']}u",
         f"#define NT4_UP_MI_RESERVE_PTES_RVA   {up['mi_reserve_sys_ptes_rva']}u",
         f"#define NT4_UP_MI_RELEASE_PTES_RVA   {up['mi_release_sys_ptes_rva']}u",
+        f"#define NT4_UP_MMLOCKED_K0_BR_RVA    {up['mm_map_locked_k0_br_rva']}u",
+        f"#define NT4_UP_MMLOCKED_K0_BR_ORIG   {up['mm_map_locked_k0_br_orig']}u",
+        f"#define NT4_UP_MMLOCKED_K0_BR_REPL   {up['mm_map_locked_k0_br_repl']}u",
+        f"#define NT4_UP_HYPERSPACE_K0_BR_RVA  {up['mi_hyperspace_k0_br_rva']}u",
+        f"#define NT4_UP_HYPERSPACE_K0_BR_ORIG {up['mi_hyperspace_k0_br_orig']}u",
+        f"#define NT4_UP_HYPERSPACE_K0_BR_REPL {up['mi_hyperspace_k0_br_repl']}u",
+        f"#define NT4_UP_POOL_K0_PFN_RVA       {up['mi_pool_k0_pfn_rva']}u",
+        f"#define NT4_UP_POOL_K0_PFN_W1        {up['mi_pool_k0_pfn_w1']}u",
         f"#define NT4_UP_MM_MAP_IOSPACE_RVA    {up['exports']['MmMapIoSpace']}u",
         f"#define NT4_UP_MM_UNMAP_IOSPACE_RVA  {up['exports']['MmUnmapIoSpace']}u",
         f"#define NT4_UP_ZW_CREATE_KEY_RVA     {up['exports']['ZwCreateKey']}u",
         f"#define NT4_UP_ZW_SET_VALUE_KEY_RVA  {up['exports']['ZwSetValueKey']}u",
+        f"#define NT4_UP_ZW_QUERY_VALUE_KEY_RVA {up['exports']['ZwQueryValueKey']}u",
         f"#define NT4_UP_ZW_CREATE_FILE_RVA    {up['exports']['ZwCreateFile']}u",
+        f"#define NT4_UP_ZW_OPEN_FILE_RVA      {up['exports']['ZwOpenFile']}u",
+        f"#define NT4_UP_ZW_READ_FILE_RVA      {up['exports']['ZwReadFile']}u",
         f"#define NT4_UP_ZW_WRITE_FILE_RVA     {up['exports']['ZwWriteFile']}u",
+        f"#define NT4_UP_ZW_DELETE_FILE_RVA    {up['exports']['ZwDeleteFile']}u",
+        f"#define NT4_UP_ZW_QUERY_INFO_FILE_RVA {up['exports']['ZwQueryInformationFile']}u",
+        f"#define NT4_UP_ZW_SET_INFO_FILE_RVA  {up['exports']['ZwSetInformationFile']}u",
         f"#define NT4_UP_ZW_CLOSE_RVA          {up['exports']['ZwClose']}u",
         f"#define NT4_UP_ZW_LOAD_DRIVER_RVA    {up['exports']['ZwLoadDriver']}u",
         f"#define NT4_UP_RTL_APPEND_USTR_RVA   {up['exports']['RtlAppendUnicodeToString']}u",
@@ -497,6 +564,14 @@ def emit_header(data: dict, out_path: Path) -> None:
         f"#define NT4_MP_EX_REL_DELTA          {mp['ex_rel_delta']}u",
         f"#define NT4_MP_LARGE_PAGE_RVA        {mp['large_page_clr_rva']}u",
         f"#define NT4_MP_VIDEO_LP_BRANCH_RVA   {mp['video_large_page_branch_rva']}u",
+        f"#define NT4_MP_MMLOCKED_K0_BR_RVA    {mp['mm_map_locked_k0_br_rva']}u",
+        f"#define NT4_MP_MMLOCKED_K0_BR_ORIG   {mp['mm_map_locked_k0_br_orig']}u",
+        f"#define NT4_MP_MMLOCKED_K0_BR_REPL   {mp['mm_map_locked_k0_br_repl']}u",
+        f"#define NT4_MP_HYPERSPACE_K0_BR_RVA  {mp['mi_hyperspace_k0_br_rva']}u",
+        f"#define NT4_MP_HYPERSPACE_K0_BR_ORIG {mp['mi_hyperspace_k0_br_orig']}u",
+        f"#define NT4_MP_HYPERSPACE_K0_BR_REPL {mp['mi_hyperspace_k0_br_repl']}u",
+        f"#define NT4_MP_POOL_K0_PFN_RVA       {mp['mi_pool_k0_pfn_rva']}u",
+        f"#define NT4_MP_POOL_K0_PFN_W1        {mp['mi_pool_k0_pfn_w1']}u",
         f"#define NT4_MP_IDLE_START_RVA        {mp['idle_loop_start_rva']}u",
         f"#define NT4_MP_IDLE_END_RVA          {mp['idle_loop_end_rva']}u",
         f"#define NT4_MP_BUGCHECK_RVA          {mp['bugcheck_ex_rva']}u",

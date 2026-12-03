@@ -181,6 +181,9 @@ typedef void    *HANDLE, *PVOID, *HDRVR;
 #define IOCTL_CS5536_PLAY_OPEN      0x80002034u
 #define IOCTL_CS5536_PLAY_CLOSE     0x80002038u
 #define IOCTL_CS5536_WRITE_STREAM   0x8000203Cu
+#define IOCTL_CS5536_REC_OPEN       0x80002040u
+#define IOCTL_CS5536_REC_CLOSE      0x80002044u
+#define IOCTL_CS5536_PLAY_CTRL      0x80002048u /* 1=PAUSE, 2=RESUME, 3=RESET */
 
 #define MIX_FLAG_MIC_MON_MUTE       0x00000001u
 #define MIX_FLAG_REC_MUTE           0x00000002u
@@ -350,6 +353,7 @@ extern BOOL   DeviceIoControl(HANDLE h, DWORD code, PVOID inb, DWORD inl,
 extern BOOL   WriteFile(HANDLE h, const void *buf, DWORD len, DWORD *written, PVOID ovl);
 extern void   Sleep(DWORD ms);
 extern DWORD  GetTickCount(void);
+extern DWORD  GetCurrentThreadId(void);
 extern HANDLE CreateThread(PVOID sa, DWORD stack_sz, PVOID start_fn, PVOID param,
                            DWORD flags, DWORD *tid);
 extern DWORD  WaitForSingleObject(HANDLE h, DWORD ms);
@@ -841,47 +845,54 @@ DWORD auxMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
 }
 
 /* =========================================================================
- * 2. WAVEOUT SUBSYSTEM (wodMessage)
+ * 2. WAVEOUT SUBSYSTEM (wodMessage — Async Queue, Pause/Restart/Reset & Ownership)
  * ========================================================================= */
+#define WOD_CHUNK_FRAMES    960u /* 20 ms at 48,000 Hz = 3840 B */
+#define WOD_BUF_QUEUED      1u
+#define WOD_BUF_PLAYING     2u
+#define WOD_BUF_RETURNED    3u
+
 typedef struct {
-    HANDLE hDev;
-    HANDLE hWave;
-    DWORD  dwCallback;
-    DWORD  dwInstance;
-    DWORD  dwFlags;
-    DWORD  rate;
-    WORD   channels;
-    WORD   bits;
-    DWORD  bytes_written;
-    DWORD  out_bytes_total;
-    DWORD  start_tick;
-    DWORD  hw_present;
-    BOOL   in_use;
+    HANDLE          hDev;
+    HANDLE          hWave;
+    HANDLE          hThread;
+    DWORD           worker_tid;
+    DWORD           dwCallback;
+    DWORD           dwInstance;
+    DWORD           dwFlags;
+    DWORD           rate;
+    WORD            channels;
+    WORD            bits;
+    DWORD           hw_present;
+    WAVEHDR        *q_head;
+    WAVEHDR        *q_tail;
+    WAVEHDR        *active_hdr;
+    DWORD           active_frame_pos_q12;
+    DWORD           active_byte_credited;
+    BOOL            active_hdr_done_conv;
+    DWORD           played_client_bytes;
+    DWORD           dma_bytes_sent;
+    DWORD           dma_played_base_tick;
+    DWORD           dma_played_acc_bytes;
+    volatile DWORD  reset_gen;
+    volatile BOOL   in_use;
+    volatile BOOL   paused;
+    volatile BOOL   stop_thread;
+    DWORD           cs[8];
+    DWORD           io_cs[8];
 } WOD_INST;
 
 static WOD_INST g_wod;
+static int16_t  g_wod_unscaled[WOD_CHUNK_FRAMES * 2u];
 static struct {
     ULONG   sid;
-    int16_t pcm[2048]; /* 1024 stereo frames = 4096 B */
+    int16_t pcm[WOD_CHUNK_FRAMES * 2u];
 } g_wod_pkt;
 
 static void wod_notify(WOD_INST *st, DWORD msg, DWORD p1, DWORD p2)
 {
     if (st->dwCallback)
         DriverCallback(st->dwCallback, st->dwFlags >> 16, st->hWave, msg, st->dwInstance, p1, p2);
-}
-
-static void wod_wait_ring_space(WOD_INST *st, DWORD max_buffered)
-{
-    if (!st->hw_present || st->out_bytes_total == 0u)
-        return;
-    for (DWORD tries = 0u; tries < 2000u; ++tries) {
-        DWORD elapsed_ms = GetTickCount() - st->start_tick;
-        DWORD played_est = elapsed_ms * 192u;
-        if (st->out_bytes_total <= played_est + max_buffered)
-            return;
-        Sleep(10u);
-    }
 }
 
 static void wod_decode_frame(const BYTE *src, DWORD idx, WORD ch, WORD bits, int16_t *l, int16_t *r)
@@ -897,67 +908,170 @@ static void wod_decode_frame(const BYTE *src, DWORD idx, WORD ch, WORD bits, int
     }
 }
 
-static DWORD wod_write_converted(WOD_INST *st, const BYTE *src, DWORD len)
+static void wod_update_dma_progress_locked(WOD_INST *st)
 {
-    DWORD bps = (st->bits == 8u) ? 1u : 2u;
-    DWORD in_frame_bytes = bps * (DWORD)st->channels;
-    if (in_frame_bytes == 0u || st->rate < 8000u)
-        return 0u;
-    DWORD in_frames = len / in_frame_bytes;
-    if (in_frames == 0u)
-        return 0u;
-
-    CS5536_MIXER_STATE ms;
-    mem_zero(&ms, sizeof(ms));
-    DWORD ret_m = 0u;
-    if (!DeviceIoControl(st->hDev, IOCTL_CS5536_GET_MIXER, 0, 0, &ms, sizeof(ms), &ret_m, 0)) {
-        ms.wave_vol = 0xFFFFFFFFu;
-        ms.master_vol = 0xD800D800u;
+    DWORD now = GetTickCount();
+    if (st->paused)
+        return;
+    if (st->dma_bytes_sent > st->dma_played_acc_bytes) {
+        DWORD dt = now - st->dma_played_base_tick;
+        DWORD adv = dt * 192u; /* 48,000 Hz * 4 B = 192 B/ms */
+        DWORD cur = st->dma_played_acc_bytes + adv;
+        if (cur >= st->dma_bytes_sent) {
+            st->dma_played_acc_bytes = st->dma_bytes_sent;
+            st->dma_played_base_tick = now;
+        } else if (dt >= 4u) {
+            st->dma_played_acc_bytes = cur;
+            st->dma_played_base_tick = now;
+        }
+    } else {
+        st->dma_played_base_tick = now;
     }
-    int32_t gl = (ms.wave_mute || ms.master_mute) ? 0 : (int32_t)(ms.wave_vol & 0xffffu);
-    int32_t gr = (ms.wave_mute || ms.master_mute) ? 0 : (int32_t)((ms.wave_vol >> 16) & 0xffffu);
+}
 
-    DWORD step = (st->rate << 12) / 48000u;
-    if (step == 0u) step = 1u;
-    DWORD pos = 0u;
-    DWORD limit = in_frames << 12;
-    DWORD out_idx = 0u;
-    g_wod_pkt.sid = 0u;
+static DWORD wod_worker_thread(PVOID param)
+{
+    WOD_INST *st = (WOD_INST *)param;
 
-    while (pos < limit) {
-        DWORD i0 = pos >> 12;
-        DWORD i1 = (i0 + 1u < in_frames) ? (i0 + 1u) : i0;
-        DWORD frac = pos & 0xfffu;
-        int16_t l0, r0, l1, r1;
-        wod_decode_frame(src, i0, st->channels, st->bits, &l0, &r0);
-        wod_decode_frame(src, i1, st->channels, st->bits, &l1, &r1);
-        int32_t l = (int32_t)l0 + ((((int32_t)l1 - (int32_t)l0) * (int32_t)frac) >> 12);
-        int32_t r = (int32_t)r0 + ((((int32_t)r1 - (int32_t)r0) * (int32_t)frac) >> 12);
-        g_wod_pkt.pcm[out_idx * 2u]     = (int16_t)((l * gl) >> 16);
-        g_wod_pkt.pcm[out_idx * 2u + 1u] = (int16_t)((r * gr) >> 16);
-        out_idx++;
-        pos += step;
+    while (!st->stop_thread) {
+        EnterCriticalSection(st->cs);
+        if (st->stop_thread) {
+            LeaveCriticalSection(st->cs);
+            break;
+        }
 
-        if (out_idx == 1024u) {
-            wod_wait_ring_space(st, 32768u);
-            if (st->out_bytes_total == 0u)
-                st->start_tick = GetTickCount();
-            DWORD ret = 0u;
-            DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM, &g_wod_pkt, 4u + 4096u, 0, 0, &ret, 0);
-            st->out_bytes_total += 4096u;
-            out_idx = 0u;
+        wod_update_dma_progress_locked(st);
+        if (st->paused) {
+            LeaveCriticalSection(st->cs);
+            Sleep(8u);
+            continue;
+        }
+
+        DWORD cur_played_dma = st->dma_played_acc_bytes;
+
+        /* Complete active buffer once all frames are converted and (if final buffer) drained */
+        if (st->active_hdr && st->active_hdr_done_conv) {
+            if (st->q_head != 0 || cur_played_dma >= st->dma_bytes_sent) {
+                WAVEHDR *done_hdr = st->active_hdr;
+                st->active_hdr = 0;
+                st->active_hdr_done_conv = FALSE;
+                st->active_frame_pos_q12 = 0u;
+                st->active_byte_credited = 0u;
+                done_hdr->lpNext = 0;
+                done_hdr->reserved = WOD_BUF_RETURNED;
+                done_hdr->dwFlags &= ~WHDR_INQUEUE;
+                done_hdr->dwFlags |= WHDR_DONE;
+                LeaveCriticalSection(st->cs);
+                wod_notify(st, WOM_DONE, (DWORD)(uintptr_t)done_hdr, 0u);
+                continue;
+            }
+            LeaveCriticalSection(st->cs);
+            Sleep(5u);
+            continue;
+        }
+
+        if (!st->active_hdr) {
+            WAVEHDR *hdr = st->q_head;
+            if (!hdr) {
+                LeaveCriticalSection(st->cs);
+                Sleep(8u);
+                continue;
+            }
+            st->q_head = (WAVEHDR *)hdr->lpNext;
+            if (!st->q_head)
+                st->q_tail = 0;
+            hdr->lpNext = 0;
+            hdr->reserved = WOD_BUF_PLAYING;
+            st->active_hdr = hdr;
+            st->active_frame_pos_q12 = 0u;
+            st->active_byte_credited = 0u;
+            st->active_hdr_done_conv = FALSE;
+        }
+
+        /* Keep at most 20 ms (3840 B) queued ahead of real-time playback cursor */
+        if (st->dma_bytes_sent > cur_played_dma + 3840u) {
+            LeaveCriticalSection(st->cs);
+            Sleep(5u);
+            continue;
+        }
+
+        WAVEHDR *hdr = st->active_hdr;
+        DWORD bps = (st->bits == 8u) ? 1u : 2u;
+        DWORD in_frame_bytes = bps * (DWORD)st->channels;
+        DWORD in_frames = (in_frame_bytes > 0u) ? (hdr->dwBufferLength / in_frame_bytes) : 0u;
+        if (in_frames == 0u || st->rate < 8000u) {
+            if (hdr->dwBufferLength > st->active_byte_credited)
+                st->played_client_bytes += (hdr->dwBufferLength - st->active_byte_credited);
+            st->active_byte_credited = hdr->dwBufferLength;
+            st->active_hdr_done_conv = TRUE;
+            LeaveCriticalSection(st->cs);
+            continue;
+        }
+
+        DWORD step = (st->rate << 12) / 48000u;
+        if (step == 0u) step = 1u;
+        DWORD pos = st->active_frame_pos_q12;
+        DWORD limit = in_frames << 12;
+        DWORD out_idx = 0u;
+        const BYTE *src = hdr->lpData;
+
+        while (pos < limit && out_idx < WOD_CHUNK_FRAMES) {
+            DWORD i0 = pos >> 12;
+            DWORD i1 = (i0 + 1u < in_frames) ? (i0 + 1u) : i0;
+            DWORD frac = pos & 0xfffu;
+            int16_t l0, r0, l1, r1;
+            wod_decode_frame(src, i0, st->channels, st->bits, &l0, &r0);
+            wod_decode_frame(src, i1, st->channels, st->bits, &l1, &r1);
+            int32_t l = (int32_t)l0 + ((((int32_t)l1 - (int32_t)l0) * (int32_t)frac) >> 12);
+            int32_t r = (int32_t)r0 + ((((int32_t)r1 - (int32_t)r0) * (int32_t)frac) >> 12);
+            g_wod_unscaled[out_idx * 2u]     = (int16_t)l;
+            g_wod_unscaled[out_idx * 2u + 1u] = (int16_t)r;
+            out_idx++;
+            pos += step;
+        }
+
+        st->active_frame_pos_q12 = pos;
+        DWORD new_credited = (pos >> 12) * in_frame_bytes;
+        if (pos >= limit) {
+            new_credited = hdr->dwBufferLength;
+            st->active_hdr_done_conv = TRUE;
+        }
+        if (new_credited > st->active_byte_credited) {
+            st->played_client_bytes += (new_credited - st->active_byte_credited);
+            st->active_byte_credited = new_credited;
+        }
+
+        DWORD out_bytes = out_idx * 4u;
+        if (st->dma_bytes_sent <= st->dma_played_acc_bytes)
+            st->dma_played_base_tick = GetTickCount();
+        st->dma_bytes_sent += out_bytes;
+        DWORD gen = st->reset_gen;
+        LeaveCriticalSection(st->cs);
+
+        if (out_bytes > 0u) {
+            EnterCriticalSection(st->io_cs);
+            if (gen == st->reset_gen && !st->stop_thread) {
+                CS5536_MIXER_STATE ms;
+                mem_zero(&ms, sizeof(ms));
+                DWORD ret_m = 0u;
+                if (!DeviceIoControl(st->hDev, IOCTL_CS5536_GET_MIXER, 0, 0, &ms, sizeof(ms), &ret_m, 0)) {
+                    ms.wave_vol = 0xFFFFFFFFu;
+                    ms.master_vol = 0xD800D800u;
+                }
+                int32_t gl = (ms.wave_mute || ms.master_mute) ? 0 : (int32_t)(ms.wave_vol & 0xffffu);
+                int32_t gr = (ms.wave_mute || ms.master_mute) ? 0 : (int32_t)((ms.wave_vol >> 16) & 0xffffu);
+                g_wod_pkt.sid = 0u;
+                for (DWORD i = 0u; i < out_idx; ++i) {
+                    g_wod_pkt.pcm[i * 2u]     = (int16_t)(((int32_t)g_wod_unscaled[i * 2u] * gl) >> 16);
+                    g_wod_pkt.pcm[i * 2u + 1u] = (int16_t)(((int32_t)g_wod_unscaled[i * 2u + 1u] * gr) >> 16);
+                }
+                DWORD ret = 0u;
+                DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM, &g_wod_pkt, 4u + out_bytes, 0, 0, &ret, 0);
+            }
+            LeaveCriticalSection(st->io_cs);
         }
     }
-    if (out_idx > 0u) {
-        wod_wait_ring_space(st, 32768u);
-        if (st->out_bytes_total == 0u)
-            st->start_tick = GetTickCount();
-        DWORD out_bytes = out_idx * 4u;
-        DWORD ret = 0u;
-        DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM, &g_wod_pkt, 4u + out_bytes, 0, 0, &ret, 0);
-        st->out_bytes_total += out_bytes;
-    }
-    return in_frames * in_frame_bytes;
+    return 0u;
 }
 
 DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD dwParam2)
@@ -995,6 +1109,8 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
             return WAVERR_BADFORMAT;
         if (dwParam2 & WAVE_FORMAT_QUERY)
             return MMSYSERR_NOERROR;
+        if (!dwUser)
+            return MMSYSERR_INVALPARAM;
         if (g_wod.in_use)
             return MMSYSERR_ALLOCATED;
 
@@ -1002,14 +1118,20 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         if (h == INVALID_HANDLE_VALUE)
             return MMSYSERR_ERROR;
 
-        DWORD fmt_in[3] = { 48000u, 2u, 16u };
         ULONG sid = 0u;
         DWORD ret = 0u;
+        if (!DeviceIoControl(h, IOCTL_CS5536_PLAY_OPEN, &sid, 4u, 0, 0, &ret, 0)) {
+            CloseHandle(h);
+            return MMSYSERR_ALLOCATED;
+        }
+        DWORD fmt_in[3] = { 48000u, 2u, 16u };
         DeviceIoControl(h, IOCTL_CS5536_SET_FORMAT, fmt_in, sizeof(fmt_in), 0, 0, &ret, 0);
-        DeviceIoControl(h, IOCTL_CS5536_PLAY_OPEN, &sid, 4u, 0, 0, &ret, 0);
         DWORD hwinfo[4] = { 0u, 0u, 0u, 0u };
         DeviceIoControl(h, IOCTL_CS5536_GET_HWPOS, 0, 0, hwinfo, sizeof(hwinfo), &ret, 0);
 
+        mem_zero(&g_wod, sizeof(g_wod));
+        InitializeCriticalSection(g_wod.cs);
+        InitializeCriticalSection(g_wod.io_cs);
         g_wod.hDev = h;
         g_wod.hWave = (HANDLE)(uintptr_t)rd_u32(desc + 0u);
         g_wod.dwCallback = rd_u32(desc + 8u);
@@ -1018,11 +1140,13 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         g_wod.rate = sr;
         g_wod.channels = ch;
         g_wod.bits = bps;
-        g_wod.bytes_written = 0u;
-        g_wod.out_bytes_total = 0u;
-        g_wod.start_tick = 0u;
         g_wod.hw_present = hwinfo[0];
+        g_wod.dma_played_base_tick = GetTickCount();
         g_wod.in_use = TRUE;
+
+        DWORD tid = 0u;
+        g_wod.hThread = CreateThread(0, 32768u, (PVOID)wod_worker_thread, &g_wod, 0u, &tid);
+        g_wod.worker_tid = tid;
 
         *(DWORD *)(uintptr_t)dwUser = (DWORD)(uintptr_t)&g_wod;
         wod_notify(&g_wod, WOM_OPEN, 0u, 0u);
@@ -1033,29 +1157,28 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use)
             return MMSYSERR_INVALHANDLE;
-        if (st->out_bytes_total > 0u) {
-            g_wod_pkt.sid = 0u;
-            mem_zero(g_wod_pkt.pcm, 4096u);
-            DWORD ret = 0u;
-            for (DWORD k = 0u; k < 3u; ++k) {
-                wod_wait_ring_space(st, 40960u);
-                DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM, &g_wod_pkt, 4u + 4096u, 0, 0, &ret, 0);
-            }
-            if (st->hw_present) {
-                DWORD target_bytes = st->out_bytes_total + 8192u;
-                for (DWORD tries = 0u; tries < 2000u; ++tries) {
-                    DWORD elapsed_ms = GetTickCount() - st->start_tick;
-                    if (elapsed_ms * 192u >= target_bytes)
-                        break;
-                    Sleep(15u);
-                }
-            }
+        EnterCriticalSection(st->cs);
+        if (st->active_hdr || st->q_head) {
+            LeaveCriticalSection(st->cs);
+            return WAVERR_STILLPLAYING;
         }
+        st->stop_thread = TRUE;
+        LeaveCriticalSection(st->cs);
+
+        if (st->hThread) {
+            if (GetCurrentThreadId() != st->worker_tid)
+                WaitForSingleObject(st->hThread, 0xFFFFFFFFu);
+            CloseHandle(st->hThread);
+            st->hThread = 0;
+        }
+
         ULONG sid = 0u;
         DWORD ret = 0u;
         DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CLOSE, &sid, 4u, 0, 0, &ret, 0);
         CloseHandle(st->hDev);
         st->hDev = INVALID_HANDLE_VALUE;
+        DeleteCriticalSection(st->io_cs);
+        DeleteCriticalSection(st->cs);
         st->in_use = FALSE;
         wod_notify(st, WOM_CLOSE, 0u, 0u);
         return MMSYSERR_NOERROR;
@@ -1070,34 +1193,128 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WAVEHDR *hdr = (WAVEHDR *)(uintptr_t)dwParam1;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
         if (!hdr || !hdr->lpData) return MMSYSERR_INVALPARAM;
+        if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
+
+        EnterCriticalSection(st->cs);
+        wod_update_dma_progress_locked(st);
+        hdr->lpNext = 0;
         hdr->dwFlags &= ~WHDR_DONE;
         hdr->dwFlags |= WHDR_INQUEUE;
-        if (hdr->dwBufferLength > 0u)
-            st->bytes_written += wod_write_converted(st, hdr->lpData, hdr->dwBufferLength);
-        hdr->dwFlags &= ~WHDR_INQUEUE;
-        hdr->dwFlags |= WHDR_DONE;
-        wod_notify(st, WOM_DONE, (DWORD)(uintptr_t)hdr, 0u);
+        hdr->reserved = WOD_BUF_QUEUED;
+        if (st->q_tail)
+            st->q_tail->lpNext = hdr;
+        else
+            st->q_head = hdr;
+        st->q_tail = hdr;
+        LeaveCriticalSection(st->cs);
         return MMSYSERR_NOERROR;
     }
 
-    case WODM_RESET:
     case WODM_PAUSE: {
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
-        if (uMsg == WODM_RESET) st->bytes_written = 0u;
+        EnterCriticalSection(st->cs);
+        if (!st->paused) {
+            wod_update_dma_progress_locked(st);
+            st->paused = TRUE;
+        }
+        LeaveCriticalSection(st->cs);
+
+        EnterCriticalSection(st->io_cs);
+        ULONG cmd = 1u;
+        DWORD ret = 0u;
+        DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
+        LeaveCriticalSection(st->io_cs);
         return MMSYSERR_NOERROR;
     }
 
-    case WODM_RESTART:
-    case WODM_BREAKLOOP:
+    case WODM_RESTART: {
+        WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
+        if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+        EnterCriticalSection(st->cs);
+        if (st->paused) {
+            st->dma_played_base_tick = GetTickCount();
+            st->paused = FALSE;
+        }
+        LeaveCriticalSection(st->cs);
+
+        EnterCriticalSection(st->io_cs);
+        ULONG cmd = 2u;
+        DWORD ret = 0u;
+        DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
+        LeaveCriticalSection(st->io_cs);
         return MMSYSERR_NOERROR;
+    }
+
+    case WODM_RESET: {
+        WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
+        if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+
+        WAVEHDR *done_head = 0;
+        EnterCriticalSection(st->cs);
+        st->reset_gen++;
+        st->paused = FALSE;
+        if (st->active_hdr) {
+            done_head = st->active_hdr;
+            done_head->lpNext = st->q_head;
+        } else {
+            done_head = st->q_head;
+        }
+        st->active_hdr = 0;
+        st->q_head = 0;
+        st->q_tail = 0;
+        st->active_frame_pos_q12 = 0u;
+        st->active_byte_credited = 0u;
+        st->active_hdr_done_conv = FALSE;
+        st->played_client_bytes = 0u;
+        st->dma_bytes_sent = 0u;
+        st->dma_played_acc_bytes = 0u;
+        st->dma_played_base_tick = GetTickCount();
+        LeaveCriticalSection(st->cs);
+
+        EnterCriticalSection(st->io_cs);
+        ULONG cmd = 3u;
+        DWORD ret = 0u;
+        DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
+        LeaveCriticalSection(st->io_cs);
+
+        while (done_head) {
+            WAVEHDR *hdr = done_head;
+            done_head = (WAVEHDR *)hdr->lpNext;
+            hdr->lpNext = 0;
+            hdr->reserved = WOD_BUF_RETURNED;
+            hdr->dwFlags &= ~WHDR_INQUEUE;
+            hdr->dwFlags |= WHDR_DONE;
+            wod_notify(st, WOM_DONE, (DWORD)(uintptr_t)hdr, 0u);
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_BREAKLOOP: {
+        WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
+        if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+        return MMSYSERR_NOERROR;
+    }
 
     case WODM_GETPOS: {
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         MMTIME *mmt = (MMTIME *)(uintptr_t)dwParam1;
-        if (!st || !st->in_use || !mmt) return MMSYSERR_INVALPARAM;
-        mmt->wType = 0x0004u;
-        mmt->u = st->bytes_written;
+        if (!st || !st->in_use || !mmt || dwParam2 < 8u) return MMSYSERR_INVALPARAM;
+        EnterCriticalSection(st->cs);
+        DWORD cb = st->played_client_bytes;
+        DWORD fsz = ((st->bits == 8u) ? 1u : 2u) * (DWORD)st->channels;
+        DWORD sr = st->rate;
+        LeaveCriticalSection(st->cs);
+
+        if (mmt->wType == 0x0002u && fsz > 0u) { /* TIME_SAMPLES */
+            mmt->u = cb / fsz;
+        } else if (mmt->wType == 0x0001u && fsz > 0u && sr > 0u) { /* TIME_MS */
+            DWORD samples = cb / fsz;
+            mmt->u = (samples / sr) * 1000u + ((samples % sr) * 1000u) / sr;
+        } else {
+            mmt->wType = 0x0004u; /* TIME_BYTES */
+            mmt->u = cb;
+        }
         return MMSYSERR_NOERROR;
     }
 
@@ -1125,12 +1342,17 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
 }
 
 /* =========================================================================
- * 3. WAVEIN SUBSYSTEM (widMessage — Microphone & Stereo Mix Recording)
+ * 3. WAVEIN SUBSYSTEM (widMessage — 3-State Ownership: QUEUED/FILLING/RETURNED)
  * ========================================================================= */
+#define WID_BUF_QUEUED      1u
+#define WID_BUF_FILLING     2u
+#define WID_BUF_RETURNED    3u
+
 typedef struct {
     HANDLE          hDev;
     HANDLE          hWaveIn;
     HANDLE          hThread;
+    DWORD           worker_tid;
     DWORD           dwCallback;
     DWORD           dwInstance;
     DWORD           dwFlags;
@@ -1140,6 +1362,7 @@ typedef struct {
     DWORD           bytes_recorded;
     WAVEHDR        *q_head;
     WAVEHDR        *q_tail;
+    WAVEHDR        *active_hdr;
     volatile BOOL   in_use;
     volatile BOOL   capturing;
     volatile BOOL   stop_thread;
@@ -1164,23 +1387,43 @@ static DWORD wid_worker_thread(PVOID param)
 
     while (!st->stop_thread) {
         if (!st->capturing) {
-            Sleep(15u);
+            phase = 0u;
+            Sleep(10u);
             continue;
         }
         DWORD got_bytes = 0u;
         DeviceIoControl(st->hDev, IOCTL_CS5536_REC_READ, 0, 0, g_rec_raw, sizeof(g_rec_raw), &got_bytes, 0);
         if (got_bytes < 4u) {
-            Sleep(15u);
+            Sleep(10u);
             continue;
         }
         DWORD in_frames = got_bytes >> 2;
         DWORD in_limit = in_frames << 12;
 
-        while (phase < in_limit && st->capturing && !st->stop_thread) {
+        while (phase < in_limit) {
+            WAVEHDR *done_hdr = 0;
+
             EnterCriticalSection(st->cs);
-            WAVEHDR *hdr = st->q_head;
-            LeaveCriticalSection(st->cs);
+            if (!st->capturing || st->stop_thread) {
+                LeaveCriticalSection(st->cs);
+                phase = 0u;
+                break;
+            }
+
+            WAVEHDR *hdr = st->active_hdr;
             if (!hdr) {
+                hdr = st->q_head;
+                if (hdr) {
+                    st->q_head = (WAVEHDR *)hdr->lpNext;
+                    if (!st->q_head)
+                        st->q_tail = 0;
+                    hdr->lpNext = 0;
+                    hdr->reserved = WID_BUF_FILLING;
+                    st->active_hdr = hdr;
+                }
+            }
+            if (!hdr) {
+                LeaveCriticalSection(st->cs);
                 phase = in_limit;
                 break;
             }
@@ -1218,42 +1461,23 @@ static DWORD wid_worker_thread(PVOID param)
             }
 
             if ((hdr->dwBytesRecorded + frame_sz) > hdr->dwBufferLength) {
-                EnterCriticalSection(st->cs);
-                if (st->q_head == hdr) {
-                    st->q_head = (WAVEHDR *)hdr->lpNext;
-                    if (!st->q_head) st->q_tail = 0;
-                }
+                st->active_hdr = 0;
                 hdr->lpNext = 0;
+                hdr->reserved = WID_BUF_RETURNED;
                 hdr->dwFlags &= ~WHDR_INQUEUE;
                 hdr->dwFlags |= WHDR_DONE;
-                LeaveCriticalSection(st->cs);
-                wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)hdr, 0u);
+                done_hdr = hdr;
             }
+            LeaveCriticalSection(st->cs);
+
+            if (done_hdr)
+                wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)done_hdr, 0u);
         }
         if (phase >= in_limit)
             phase -= in_limit;
-        Sleep(18u);
+        Sleep(15u);
     }
     return 0u;
-}
-
-static void wid_flush_queue(WID_INST *st)
-{
-    for (;;) {
-        EnterCriticalSection(st->cs);
-        WAVEHDR *hdr = st->q_head;
-        if (hdr) {
-            st->q_head = (WAVEHDR *)hdr->lpNext;
-            if (!st->q_head) st->q_tail = 0;
-            hdr->lpNext = 0;
-            hdr->dwFlags &= ~WHDR_INQUEUE;
-            hdr->dwFlags |= WHDR_DONE;
-        }
-        LeaveCriticalSection(st->cs);
-        if (!hdr)
-            break;
-        wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)hdr, 0u);
-    }
 }
 
 DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD dwParam2)
@@ -1290,12 +1514,20 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
             return WAVERR_BADFORMAT;
         if (dwParam2 & WAVE_FORMAT_QUERY)
             return MMSYSERR_NOERROR;
+        if (!dwUser)
+            return MMSYSERR_INVALPARAM;
         if (g_wid.in_use)
             return MMSYSERR_ALLOCATED;
 
         HANDLE h = open_ac_dev();
         if (h == INVALID_HANDLE_VALUE)
             return MMSYSERR_ERROR;
+
+        DWORD ret = 0u;
+        if (!DeviceIoControl(h, IOCTL_CS5536_REC_OPEN, 0, 0, 0, 0, &ret, 0)) {
+            CloseHandle(h);
+            return MMSYSERR_ALLOCATED;
+        }
 
         mem_zero(&g_wid, sizeof(g_wid));
         InitializeCriticalSection(g_wid.cs);
@@ -1309,7 +1541,8 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         g_wid.bits = bps;
         g_wid.in_use = TRUE;
         DWORD tid = 0u;
-        g_wid.hThread = CreateThread(0, 16384u, (PVOID)wid_worker_thread, &g_wid, 0u, &tid);
+        g_wid.hThread = CreateThread(0, 32768u, (PVOID)wid_worker_thread, &g_wid, 0u, &tid);
+        g_wid.worker_tid = tid;
 
         *(DWORD *)(uintptr_t)dwUser = (DWORD)(uintptr_t)&g_wid;
         wid_notify(&g_wid, WIM_OPEN, 0u, 0u);
@@ -1319,17 +1552,26 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
     case WIDM_CLOSE: {
         WID_INST *st = (WID_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
-        if (st->q_head) return WAVERR_STILLPLAYING;
+        EnterCriticalSection(st->cs);
+        if (st->active_hdr || st->q_head) {
+            LeaveCriticalSection(st->cs);
+            return WAVERR_STILLPLAYING;
+        }
         st->capturing = FALSE;
         st->stop_thread = TRUE;
+        LeaveCriticalSection(st->cs);
+
         DWORD ret = 0u;
         DeviceIoControl(st->hDev, IOCTL_CS5536_REC_STOP, 0, 0, 0, 0, &ret, 0);
         if (st->hThread) {
-            WaitForSingleObject(st->hThread, 1000u);
+            if (GetCurrentThreadId() != st->worker_tid)
+                WaitForSingleObject(st->hThread, 0xFFFFFFFFu);
             CloseHandle(st->hThread);
             st->hThread = 0;
         }
+        DeviceIoControl(st->hDev, IOCTL_CS5536_REC_CLOSE, 0, 0, 0, 0, &ret, 0);
         CloseHandle(st->hDev);
+        st->hDev = INVALID_HANDLE_VALUE;
         DeleteCriticalSection(st->cs);
         st->in_use = FALSE;
         wid_notify(st, WIM_CLOSE, 0u, 0u);
@@ -1345,11 +1587,14 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WAVEHDR *hdr = (WAVEHDR *)(uintptr_t)dwParam1;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
         if (!hdr || !hdr->lpData) return MMSYSERR_INVALPARAM;
+        if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
+
+        EnterCriticalSection(st->cs);
         hdr->dwBytesRecorded = 0u;
         hdr->lpNext = 0;
         hdr->dwFlags &= ~WHDR_DONE;
         hdr->dwFlags |= WHDR_INQUEUE;
-        EnterCriticalSection(st->cs);
+        hdr->reserved = WID_BUF_QUEUED;
         if (st->q_tail) st->q_tail->lpNext = hdr;
         else st->q_head = hdr;
         st->q_tail = hdr;
@@ -1360,53 +1605,102 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
     case WIDM_START: {
         WID_INST *st = (WID_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
-        DWORD ret = 0u;
-        DeviceIoControl(st->hDev, IOCTL_CS5536_REC_START, 0, 0, 0, 0, &ret, 0);
+        EnterCriticalSection(st->cs);
+        BOOL already = st->capturing;
         st->capturing = TRUE;
+        LeaveCriticalSection(st->cs);
+        if (!already) {
+            DWORD ret = 0u;
+            DeviceIoControl(st->hDev, IOCTL_CS5536_REC_START, 0, 0, 0, 0, &ret, 0);
+        }
         return MMSYSERR_NOERROR;
     }
 
     case WIDM_STOP: {
         WID_INST *st = (WID_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
-        st->capturing = FALSE;
-        DWORD ret = 0u;
-        DeviceIoControl(st->hDev, IOCTL_CS5536_REC_STOP, 0, 0, 0, 0, &ret, 0);
-        /* Return current head buffer if partially filled */
+
+        WAVEHDR *done_hdr = 0;
         EnterCriticalSection(st->cs);
-        WAVEHDR *hdr = st->q_head;
-        if (hdr && hdr->dwBytesRecorded > 0u) {
-            st->q_head = (WAVEHDR *)hdr->lpNext;
-            if (!st->q_head) st->q_tail = 0;
-            hdr->lpNext = 0;
-            hdr->dwFlags &= ~WHDR_INQUEUE;
-            hdr->dwFlags |= WHDR_DONE;
-        } else {
-            hdr = 0;
+        st->capturing = FALSE;
+        if (st->active_hdr) {
+            WAVEHDR *hdr = st->active_hdr;
+            st->active_hdr = 0;
+            if (hdr->dwBytesRecorded > 0u) {
+                hdr->lpNext = 0;
+                hdr->reserved = WID_BUF_RETURNED;
+                hdr->dwFlags &= ~WHDR_INQUEUE;
+                hdr->dwFlags |= WHDR_DONE;
+                done_hdr = hdr;
+            } else {
+                hdr->reserved = WID_BUF_QUEUED;
+                hdr->lpNext = st->q_head;
+                st->q_head = hdr;
+                if (!st->q_tail)
+                    st->q_tail = hdr;
+            }
         }
         LeaveCriticalSection(st->cs);
-        if (hdr)
-            wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)hdr, 0u);
+
+        DWORD ret = 0u;
+        DeviceIoControl(st->hDev, IOCTL_CS5536_REC_STOP, 0, 0, 0, 0, &ret, 0);
+        if (done_hdr)
+            wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)done_hdr, 0u);
         return MMSYSERR_NOERROR;
     }
 
     case WIDM_RESET: {
         WID_INST *st = (WID_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+
+        WAVEHDR *done_head = 0;
+        EnterCriticalSection(st->cs);
         st->capturing = FALSE;
+        st->bytes_recorded = 0u;
+        if (st->active_hdr) {
+            done_head = st->active_hdr;
+            done_head->lpNext = st->q_head;
+        } else {
+            done_head = st->q_head;
+        }
+        st->active_hdr = 0;
+        st->q_head = 0;
+        st->q_tail = 0;
+        LeaveCriticalSection(st->cs);
+
         DWORD ret = 0u;
         DeviceIoControl(st->hDev, IOCTL_CS5536_REC_STOP, 0, 0, 0, 0, &ret, 0);
-        wid_flush_queue(st);
-        st->bytes_recorded = 0u;
+
+        while (done_head) {
+            WAVEHDR *hdr = done_head;
+            done_head = (WAVEHDR *)hdr->lpNext;
+            hdr->lpNext = 0;
+            hdr->reserved = WID_BUF_RETURNED;
+            hdr->dwFlags &= ~WHDR_INQUEUE;
+            hdr->dwFlags |= WHDR_DONE;
+            wid_notify(st, WIM_DATA, (DWORD)(uintptr_t)hdr, 0u);
+        }
         return MMSYSERR_NOERROR;
     }
 
     case WIDM_GETPOS: {
         WID_INST *st = (WID_INST *)(uintptr_t)dwUser;
         MMTIME *mmt = (MMTIME *)(uintptr_t)dwParam1;
-        if (!st || !st->in_use || !mmt) return MMSYSERR_INVALPARAM;
-        mmt->wType = 0x0004u;
-        mmt->u = st->bytes_recorded;
+        if (!st || !st->in_use || !mmt || dwParam2 < 8u) return MMSYSERR_INVALPARAM;
+        EnterCriticalSection(st->cs);
+        DWORD cb = st->bytes_recorded;
+        DWORD fsz = ((st->bits == 8u) ? 1u : 2u) * (DWORD)st->channels;
+        DWORD sr = st->rate;
+        LeaveCriticalSection(st->cs);
+        if (mmt->wType == 0x0002u && fsz > 0u) {
+            mmt->u = cb / fsz;
+        } else if (mmt->wType == 0x0001u && fsz > 0u && sr > 0u) {
+            DWORD samples = cb / fsz;
+            mmt->u = (samples / sr) * 1000u + ((samples % sr) * 1000u) / sr;
+        } else {
+            mmt->wType = 0x0004u;
+            mmt->u = cb;
+        }
         return MMSYSERR_NOERROR;
     }
 
@@ -1854,11 +2148,14 @@ DWORD modMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         if (h == INVALID_HANDLE_VALUE)
             return MMSYSERR_ERROR;
 
-        DWORD fmt_in[3] = { 48000u, 2u, 16u };
         ULONG sid = 1u;
         DWORD ret = 0u;
+        if (!DeviceIoControl(h, IOCTL_CS5536_PLAY_OPEN, &sid, 4u, 0, 0, &ret, 0)) {
+            CloseHandle(h);
+            return MMSYSERR_ALLOCATED;
+        }
+        DWORD fmt_in[3] = { 48000u, 2u, 16u };
         DeviceIoControl(h, IOCTL_CS5536_SET_FORMAT, fmt_in, sizeof(fmt_in), 0, 0, &ret, 0);
-        DeviceIoControl(h, IOCTL_CS5536_PLAY_OPEN, &sid, 4u, 0, 0, &ret, 0);
 
         const BYTE *desc = (const BYTE *)(uintptr_t)dwParam1;
         mem_zero(&g_midi, sizeof(g_midi));
@@ -1873,7 +2170,7 @@ DWORD modMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         g_midi.in_use = TRUE;
 
         DWORD tid = 0u;
-        g_midi.hThread = CreateThread(0, 16384u, (PVOID)midi_worker_thread, &g_midi, 0u, &tid);
+        g_midi.hThread = CreateThread(0, 32768u, (PVOID)midi_worker_thread, &g_midi, 0u, &tid);
         *(DWORD *)(uintptr_t)dwUser = (DWORD)(uintptr_t)&g_midi;
         mod_notify(&g_midi, MOM_OPEN, 0u, 0u);
         return MMSYSERR_NOERROR;
@@ -1884,7 +2181,7 @@ DWORD modMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         if (!m || !m->in_use) return MMSYSERR_INVALHANDLE;
         m->stop_thread = TRUE;
         if (m->hThread) {
-            WaitForSingleObject(m->hThread, 1000u);
+            WaitForSingleObject(m->hThread, 0xFFFFFFFFu);
             CloseHandle(m->hThread);
             m->hThread = 0;
         }
@@ -1892,6 +2189,7 @@ DWORD modMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         DWORD ret = 0u;
         DeviceIoControl(m->hDev, IOCTL_CS5536_PLAY_CLOSE, &sid, 4u, 0, 0, &ret, 0);
         CloseHandle(m->hDev);
+        m->hDev = INVALID_HANDLE_VALUE;
         DeleteCriticalSection(m->cs);
         m->in_use = FALSE;
         mod_notify(m, MOM_CLOSE, 0u, 0u);

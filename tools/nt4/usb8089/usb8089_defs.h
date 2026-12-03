@@ -44,12 +44,15 @@ typedef struct __attribute__((aligned(8))) { ULONG opaque[16]; } KTIMER_BUF;
 #define STATUS_INVALID_PARAMETER         0xC000000Du
 #define STATUS_NO_SUCH_DEVICE            0xC000000Eu
 #define STATUS_INVALID_DEVICE_REQUEST    0xC0000010u
+#define STATUS_WRONG_VOLUME              0xC0000012u
 #define STATUS_NO_MEDIA_IN_DEVICE        0xC0000013u
 #define STATUS_UNRECOGNIZED_MEDIA        0xC0000014u
 #define STATUS_NONEXISTENT_SECTOR        0xC0000015u
+#define STATUS_ACCESS_DENIED             0xC0000022u
 #define STATUS_BUFFER_TOO_SMALL          0xC0000023u
 #define STATUS_OBJECT_NAME_COLLISION     0xC0000035u
 #define STATUS_SHARING_VIOLATION         0xC0000043u
+#define STATUS_DELETE_PENDING            0xC0000056u
 #define STATUS_INSUFFICIENT_RESOURCES    0xC000009Au
 #define STATUS_MEDIA_WRITE_PROTECTED     0xC00000A2u
 #define STATUS_IO_TIMEOUT                0xC00000B5u
@@ -82,6 +85,7 @@ typedef struct __attribute__((aligned(8))) { ULONG opaque[16]; } KTIMER_BUF;
 #define IRP_MJ_DEVICE_CONTROL            0x0Eu
 #define IRP_MJ_INTERNAL_DEVICE_CONTROL   0x0Fu
 #define IRP_MJ_SHUTDOWN                  0x10u
+#define IRP_MJ_CLEANUP                   0x12u
 
 /* Registry constants */
 #define RTL_REGISTRY_ABSOLUTE            0u
@@ -143,6 +147,10 @@ typedef struct {
 #define IOCTL_USB8089_GET_HID_INFO       0x80002420u
 #define IOCTL_USB8089_DIAG_CTRL          0x80002424u
 #define IOCTL_USB8089_WAIT_VOL_CHANGE    0x80002428u
+#define IOCTL_USB8089_FLUSH_SLOT         0x8000242Cu
+#define IOCTL_USB8089_VOL_LOCK           0x80002430u
+#define IOCTL_USB8089_VOL_UNLOCK         0x80002434u
+#define IOCTL_USB8089_MSC_INJECT         0x80002438u
 
 /* Shared Resident ELF Watchdog & CS5536 Handoff Page at KSEG1 0xa02ff000 */
 #define M0_DIAG_MAGIC_VAL                0x44494147u
@@ -366,6 +374,7 @@ typedef struct {
     ULONG part_sectors;    /* Exposed volume sectors */
     ULONG part_type;       /* MBR partition type (e.g. 0x06 FAT16, 0x0B/0x0C FAT32) */
     ULONG vid_pid;
+    ULONG media_id;        /* Monotonic non-zero media attachment generation */
     char  vendor_prod[28];
 } USB8089_SLOT_INFO;
 
@@ -396,7 +405,30 @@ typedef struct {
     ULONG use_raw_disk;    /* 0 = relative to part_start_lba, 1 = physical LBA 0 */
     ULONG start_lba;
     ULONG sector_count;    /* 1..64 (up to 32 KiB) */
+    ULONG media_id;        /* Bound media generation (required on RAW_WRITE; checked if non-zero on RAW_READ) */
 } USB8089_RAW_IO_HDR;
+
+typedef struct {
+    ULONG slot_index;      /* 0=S:, 1=U:, 2=V: */
+    ULONG timeout_ms;      /* Max wait for exclusive transaction lock (0 = default 15000 ms) */
+} USB8089_VOL_LOCK_REQ;
+
+typedef struct {
+    ULONG slot_index;
+    ULONG media_id;        /* Optional: if non-zero, fail with STATUS_WRONG_VOLUME if media changed */
+} USB8089_FLUSH_REQ;
+
+/* Controlled test & telemetry structure for IOCTL_USB8089_MSC_INJECT */
+typedef struct {
+    ULONG cmd;             /* 0=query only, 1=set fault rule, 2=clear fault rule, 3=simulate media swap on slot */
+    ULONG mode;            /* Fault mode: 1..3=R02 doorbell, 10..16=R04 BOT/CSW, 20..21=R05 sync cache */
+    ULONG param;           /* Mode-specific parameter / slot index */
+    ULONG count;           /* Number of times fault triggers before auto-clearing */
+    ULONG msc_sync_count;
+    ULONG iaa_reclaim_count;
+    ULONG iaa_fallback_count;
+    ULONG periodic_reclaim_count;
+} USB8089_INJECT_IO;
 
 typedef struct {
     ULONG seq;             /* Monotonic sequence incremented on U:/V: mount/unmount */
@@ -418,6 +450,8 @@ extern NTSTATUS IoConnectInterrupt(PVOID *InterruptObject, PVOID ServiceRoutine,
                                    BOOLEAN ShareVector, ULONG ProcessorEnableMask,
                                    BOOLEAN FloatingSave);
 extern void     IoDisconnectInterrupt(PVOID InterruptObject);
+extern NTSTATUS IoRegisterShutdownNotification(PVOID DeviceObject);
+extern void     IoUnregisterShutdownNotification(PVOID DeviceObject);
 extern void     IoSetHardErrorOrVerifyDevice(PVOID Irp, PVOID DeviceObject);
 
 extern void     KeInitializeSpinLock(KSPIN_LOCK *SpinLock);
@@ -439,6 +473,9 @@ extern NTSTATUS PsCreateSystemThread(HANDLE *ThreadHandle, ULONG DesiredAccess,
                                      PVOID ObjectAttributes, HANDLE ProcessHandle,
                                      PVOID ClientId, PVOID StartRoutine, PVOID StartContext);
 extern NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
+extern NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, PVOID ObjectType,
+                                          CHAR AccessMode, PVOID *Object, PVOID HandleInformation);
+extern void     ObfDereferenceObject(PVOID Object);
 extern NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES_USB *ObjectAttributes);
 extern NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
                                 ULONG KeyValueInformationClass, PVOID KeyValueInformation,

@@ -75,6 +75,14 @@ static DWORD         g_pk_count = 0u;
 static DWORD         g_crc_tbl[256];
 static BOOL          g_crc_inited = 0u;
 
+#define FAIL_NONE           0u
+#define FAIL_STAGE_CREATE   1u
+#define FAIL_STAGE_WRITE    2u
+#define FAIL_STAGE_FLUSH    3u
+#define FAIL_STAGE_REPLACE  4u
+#define FAIL_STAGE_SVC      5u
+static DWORD         g_inject_fail = FAIL_NONE;
+
 static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"SM712 Display Driver (1024x600 High Color, 60Hz)",
     u"CS5536 AC'97 Full-Duplex Audio, Mixer && GM MIDI",
@@ -483,31 +491,199 @@ static INT find_pkg_entry(const char *key)
     return -1;
 }
 
-static void move_existing_aside(const WCHAR *abs_dst)
+static BOOL compute_file_crc(const WCHAR *path, DWORD *out_sz, DWORD *out_crc)
 {
-    if (file_exists_w(abs_dst)) {
-        clear_readonly_w(abs_dst);
-        WCHAR bak[260];
-        yl_wcpy(bak, abs_dst, 252u);
-        yl_wcat_ascii(bak, ".old", 260u);
-        clear_readonly_w(bak);
-        DeleteFileW(bak);
-        if (MoveFileW(abs_dst, bak))
-            MoveFileExW(bak, 0, 0x00000004u /* MOVEFILE_DELAY_UNTIL_REBOOT */);
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            0, OPEN_EXISTING, 0u, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0u;
+    DWORD sz = GetFileSize(hf, 0);
+    if (sz == 0xffffffffu) { CloseHandle(hf); return 0u; }
+    init_crc_table();
+    BYTE *tmp = (BYTE *)VirtualAlloc(0, 65536u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!tmp) { CloseHandle(hf); return 0u; }
+    DWORD crc = 0xffffffffu, rem = sz;
+    BOOL ok = 1u;
+    while (rem > 0u) {
+        DWORD ask = (rem > 65536u) ? 65536u : rem;
+        DWORD rd = 0u;
+        if (!ReadFile(hf, tmp, ask, &rd, 0) || rd != ask) { ok = 0u; break; }
+        for (DWORD i = 0u; i < rd; ++i)
+            crc = g_crc_tbl[(crc ^ tmp[i]) & 0xffu] ^ (crc >> 8);
+        rem -= rd;
     }
+    VirtualFree(tmp, 0u, MEM_RELEASE);
+    CloseHandle(hf);
+    if (!ok) return 0u;
+    *out_sz = sz;
+    *out_crc = ~crc;
+    return 1u;
 }
 
-static BOOL write_verified_buf(const WCHAR *abs_dst, const BYTE *buf, DWORD len)
+static BOOL select_free_backup_path(const WCHAR *abs_dst, WCHAR *bak_out)
 {
-    move_existing_aside(abs_dst);
-    HANDLE out = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ,
+    for (DWORD slot = 0u; slot < 10u; ++slot) {
+        yl_wcpy(bak_out, abs_dst, 252u);
+        if (slot == 0u) {
+            yl_wcat_ascii(bak_out, ".old", 260u);
+        } else {
+            char sfx[8] = { '.', 'o', 'l', (char)('0' + slot), 0 };
+            yl_wcat_ascii(bak_out, sfx, 260u);
+        }
+        if (file_exists_w(bak_out)) {
+            clear_readonly_w(bak_out);
+            DeleteFileW(bak_out);
+        }
+        if (!file_exists_w(bak_out))
+            return 1u;
+    }
+    return 0u;
+}
+
+/* Atomically swaps verified `tmp_new` into `abs_dst` with full rollback on failure.
+ * Never schedules MOVEFILE_DELAY_UNTIL_REBOOT until AFTER `abs_dst` is verified in place. */
+static BOOL commit_staged_file(const WCHAR *tmp_new, const WCHAR *abs_dst,
+                               DWORD exp_size, DWORD exp_crc)
+{
+    BOOL had_existing = file_exists_w(abs_dst);
+    WCHAR bak_path[260];
+    bak_path[0] = 0u;
+
+    if (had_existing) {
+        if (!select_free_backup_path(abs_dst, bak_path)) {
+            clear_readonly_w(tmp_new);
+            DeleteFileW(tmp_new);
+            return 0u;
+        }
+        clear_readonly_w(abs_dst);
+        if (!MoveFileW(abs_dst, bak_path)) {
+            clear_readonly_w(tmp_new);
+            DeleteFileW(tmp_new);
+            return 0u;
+        }
+    }
+
+    BOOL rep_ok = (g_inject_fail == FAIL_STAGE_REPLACE) ? 0u : MoveFileW(tmp_new, abs_dst);
+    if (!rep_ok || !file_matches_crc(abs_dst, exp_size, exp_crc)) {
+        if (rep_ok) {
+            clear_readonly_w(abs_dst);
+            DeleteFileW(abs_dst);
+        } else {
+            clear_readonly_w(tmp_new);
+            DeleteFileW(tmp_new);
+        }
+        if (had_existing)
+            MoveFileW(bak_path, abs_dst);
+        return 0u;
+    }
+
+    if (had_existing) {
+        clear_readonly_w(bak_path);
+        if (!DeleteFileW(bak_path))
+            MoveFileExW(bak_path, 0, 0x00000004u /* MOVEFILE_DELAY_UNTIL_REBOOT */);
+    }
+    return 1u;
+}
+
+static BOOL write_verified_buf(const WCHAR *abs_dst, const BYTE *buf, DWORD len, DWORD exp_crc)
+{
+    WCHAR tmp_new[260];
+    yl_wcpy(tmp_new, abs_dst, 252u);
+    yl_wcat_ascii(tmp_new, ".new", 260u);
+    clear_readonly_w(tmp_new);
+    DeleteFileW(tmp_new);
+
+    if (g_inject_fail == FAIL_STAGE_CREATE)
+        return 0u;
+
+    HANDLE out = CreateFileW(tmp_new, GENERIC_WRITE, FILE_SHARE_READ,
                              0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-    if (out == INVALID_HANDLE_VALUE) return 0u;
+    if (out == INVALID_HANDLE_VALUE)
+        return 0u;
+
     DWORD wr = 0u;
-    BOOL wok = WriteFile(out, buf, len, &wr, 0) && (wr == len);
-    if (wok) FlushFileBuffers(out);
+    BOOL wok = 0u;
+    if (g_inject_fail == FAIL_STAGE_WRITE) {
+        DWORD half = len >> 1;
+        if (half > 0u)
+            WriteFile(out, buf, half, &wr, 0);
+        wok = 0u;
+    } else {
+        wok = WriteFile(out, buf, len, &wr, 0) && (wr == len);
+    }
+    if (wok) {
+        if (g_inject_fail == FAIL_STAGE_FLUSH || !FlushFileBuffers(out))
+            wok = 0u;
+    }
     CloseHandle(out);
-    return wok;
+
+    if (!wok || !file_matches_crc(tmp_new, len, exp_crc)) {
+        clear_readonly_w(tmp_new);
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+    return commit_staged_file(tmp_new, abs_dst, len, exp_crc);
+}
+
+static BOOL copy_verified_file(const WCHAR *src_path, const WCHAR *abs_dst)
+{
+    DWORD src_sz = 0u, src_crc = 0u;
+    if (!compute_file_crc(src_path, &src_sz, &src_crc))
+        return 0u;
+    if (file_matches_crc(abs_dst, src_sz, src_crc) && g_inject_fail == FAIL_NONE)
+        return 1u;
+
+    WCHAR tmp_new[260];
+    yl_wcpy(tmp_new, abs_dst, 252u);
+    yl_wcat_ascii(tmp_new, ".new", 260u);
+    clear_readonly_w(tmp_new);
+    DeleteFileW(tmp_new);
+
+    if (g_inject_fail == FAIL_STAGE_CREATE)
+        return 0u;
+
+    HANDLE in_f = CreateFileW(src_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              0, OPEN_EXISTING, 0u, 0);
+    if (in_f == INVALID_HANDLE_VALUE)
+        return 0u;
+    HANDLE out_f = CreateFileW(tmp_new, GENERIC_WRITE, FILE_SHARE_READ,
+                               0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (out_f == INVALID_HANDLE_VALUE) {
+        CloseHandle(in_f);
+        return 0u;
+    }
+
+    BYTE *chunk = (BYTE *)VirtualAlloc(0, 65536u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    BOOL wok = chunk ? 1u : 0u;
+    DWORD rem = src_sz;
+    if (wok && g_inject_fail == FAIL_STAGE_WRITE) {
+        wok = 0u;
+    } else if (wok) {
+        while (rem > 0u) {
+            DWORD ask = (rem > 65536u) ? 65536u : rem;
+            DWORD rd = 0u, wr = 0u;
+            if (!ReadFile(in_f, chunk, ask, &rd, 0) || rd != ask ||
+                !WriteFile(out_f, chunk, rd, &wr, 0) || wr != rd) {
+                wok = 0u;
+                break;
+            }
+            rem -= rd;
+        }
+    }
+    if (chunk)
+        VirtualFree(chunk, 0u, MEM_RELEASE);
+    if (wok) {
+        if (g_inject_fail == FAIL_STAGE_FLUSH || !FlushFileBuffers(out_f))
+            wok = 0u;
+    }
+    CloseHandle(out_f);
+    CloseHandle(in_f);
+
+    if (!wok || !file_matches_crc(tmp_new, src_sz, src_crc)) {
+        clear_readonly_w(tmp_new);
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+    return commit_staged_file(tmp_new, abs_dst, src_sz, src_crc);
 }
 
 /* Decompresses entry `idx` into a VirtualAlloc buffer (caller frees with VirtualFree). */
@@ -579,6 +755,13 @@ static BYTE *decompress_entry_alloc(DWORD idx, const BYTE *opt_base_buf, DWORD o
     return dst;
 }
 
+static BOOL ensure_dir_w(const WCHAR *dir)
+{
+    CreateDirectoryW(dir, 0);
+    DWORD a = GetFileAttributesW(dir);
+    return (a != 0xffffffffu) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+}
+
 static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
 {
     INT idx = find_pkg_entry(key);
@@ -588,7 +771,7 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
             return 1u;
         BYTE *buf = decompress_entry_alloc((DWORD)idx, 0, 0u);
         if (!buf) return 0u;
-        BOOL wok = write_verified_buf(abs_dst, buf, e->raw_size);
+        BOOL wok = write_verified_buf(abs_dst, buf, e->raw_size, e->crc32);
         VirtualFree(buf, 0u, MEM_RELEASE);
         return wok;
     }
@@ -599,54 +782,55 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
     yl_wcat_ascii(wkey, key, 64u);
     build_path2(src, g_pkg_dir, wkey);
     if (!file_exists_w(src)) return 0u;
-    move_existing_aside(abs_dst);
-    BOOL ok = CopyFileW(src, abs_dst, 0);
-    if (ok) {
-        clear_readonly_w(abs_dst);
-        HANDLE hf = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                0, OPEN_EXISTING, 0u, 0);
-        if (hf != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(hf);
-            CloseHandle(hf);
-        }
-    }
-    return ok;
+    return copy_verified_file(src, abs_dst);
 }
 
 /* ============================================================================
  * Registry, Service Control Manager & Component Installers
  * ============================================================================ */
-static void reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
+static BOOL reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
 {
-    RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&val, 4u);
+    return (RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&val, 4u) == 0) ? 1u : 0u;
 }
 
-static void reg_set_sz(HKEY hk, const WCHAR *name, const WCHAR *val)
+static BOOL reg_set_sz(HKEY hk, const WCHAR *name, const WCHAR *val)
 {
     DWORD cb = (yl_wlen(val) + 1u) * 2u;
-    RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, cb);
+    return (RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, cb) == 0) ? 1u : 0u;
 }
 
-static void install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_name,
+static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_name,
                                       DWORD start_type, DWORD err_ctl,
                                       const WCHAR *bin_path, const WCHAR *load_group,
                                       BOOL try_start_now)
 {
+    if (g_inject_fail == FAIL_STAGE_SVC)
+        return 0u;
+
+    BOOL scm_ok = 0u;
     SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
     if (scm) {
         SC_HANDLE svc = CreateServiceW(scm, svc_name, disp_name, SERVICE_ALL_ACCESS,
                                        SERVICE_KERNEL_DRIVER, start_type, err_ctl,
                                        bin_path, load_group, 0, 0, 0, 0);
-        if (!svc) {
+        if (svc) {
+            scm_ok = 1u;
+        } else {
             svc = OpenServiceW(scm, svc_name, SERVICE_ALL_ACCESS);
             if (svc) {
-                ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER, start_type, err_ctl,
-                                     bin_path, load_group, 0, 0, 0, 0, disp_name);
+                if (ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER, start_type, err_ctl,
+                                         bin_path, load_group, 0, 0, 0, 0, disp_name))
+                    scm_ok = 1u;
             }
         }
         if (svc) {
-            if (try_start_now)
-                StartServiceW(svc, 0u, 0);
+            if (try_start_now && scm_ok) {
+                if (!StartServiceW(svc, 0u, 0)) {
+                    DWORD err = GetLastError();
+                    if (err != 1056u /* ERROR_SERVICE_ALREADY_RUNNING */)
+                        scm_ok = 0u;
+                }
+            }
             CloseServiceHandle(svc);
         }
         CloseServiceHandle(scm);
@@ -657,16 +841,18 @@ static void install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
     yl_wcat(key_path, svc_name, 160u);
     HKEY hk = 0;
     DWORD disp = 0u;
+    BOOL reg_ok = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_dword(hk, u"Type", SERVICE_KERNEL_DRIVER);
-        reg_set_dword(hk, u"Start", start_type);
-        reg_set_dword(hk, u"ErrorControl", err_ctl);
-        reg_set_sz(hk, u"ImagePath", bin_path);
-        reg_set_sz(hk, u"DisplayName", disp_name);
-        if (load_group)
-            reg_set_sz(hk, u"Group", load_group);
+        reg_ok = 1u;
+        if (!reg_set_dword(hk, u"Type", SERVICE_KERNEL_DRIVER)) reg_ok = 0u;
+        if (!reg_set_dword(hk, u"Start", start_type)) reg_ok = 0u;
+        if (!reg_set_dword(hk, u"ErrorControl", err_ctl)) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"ImagePath", bin_path)) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"DisplayName", disp_name)) reg_ok = 0u;
+        if (load_group && !reg_set_sz(hk, u"Group", load_group)) reg_ok = 0u;
         RegCloseKey(hk);
     }
+    return scm_ok && reg_ok;
 }
 
 static void heal_dhcp_boot_group(void)
@@ -677,7 +863,7 @@ static void heal_dhcp_boot_group(void)
         BYTE buf[128];
         DWORD typ = 0u, cb = sizeof(buf);
         if (RegQueryValueExW(hk, u"ImagePath", 0, &typ, buf, &cb) == 0 && cb > 2u)
-            reg_set_sz(hk, u"Group", u"");
+            (void)reg_set_sz(hk, u"Group", u"");
         RegCloseKey(hk);
     }
 }
@@ -687,33 +873,38 @@ static BOOL step_install_sm712(void)
     WCHAR d_sys[260], d_dll[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\sm712.sys");
     build_path2(d_dll, g_win_dir, u"System32\\sm712fb.dll");
-    BOOL ok1 = extract_pkg_file("SM712.SYS", d_sys);
-    BOOL ok2 = extract_pkg_file("SM712FB.DLL", d_dll);
+    BOOL ok = 1u;
+    if (!extract_pkg_file("SM712.SYS", d_sys)) ok = 0u;
+    if (!extract_pkg_file("SM712FB.DLL", d_dll)) ok = 0u;
 
     HKEY hk = 0, d0 = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Services\\sm712",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_dword(hk, u"Type", 1u);
-        reg_set_dword(hk, u"Start", 1u);
-        reg_set_dword(hk, u"ErrorControl", 0u);
-        reg_set_sz(hk, u"Group", u"Video");
-        reg_set_sz(hk, u"ImagePath", u"\\SystemRoot\\System32\\drivers\\sm712.sys");
+        if (!reg_set_dword(hk, u"Type", 1u)) ok = 0u;
+        if (!reg_set_dword(hk, u"Start", 1u)) ok = 0u;
+        if (!reg_set_dword(hk, u"ErrorControl", 0u)) ok = 0u;
+        if (!reg_set_sz(hk, u"Group", u"Video")) ok = 0u;
+        if (!reg_set_sz(hk, u"ImagePath", u"\\SystemRoot\\System32\\drivers\\sm712.sys")) ok = 0u;
         if (RegCreateKeyExW(hk, u"Device0", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &d0, &disp) == 0) {
             /* NT 4.0 MIPS MUST use sm712fb (shadow-FB, 32-bit aligned VRAM blits), NEVER framebuf! */
             static const WCHAR fb_msz[] = { 's','m','7','1','2','f','b',0,0 };
-            reg_set_dword(d0, u"VgaCompatible", 0u);
-            RegSetValueExW(d0, u"InstalledDisplayDrivers", 0u, REG_MULTI_SZ,
-                           (const BYTE *)fb_msz, sizeof(fb_msz));
-            reg_set_dword(d0, u"DefaultSettings.BitsPerPel", 16u);
-            reg_set_dword(d0, u"DefaultSettings.XResolution", 1024u);
-            reg_set_dword(d0, u"DefaultSettings.YResolution", 600u);
-            reg_set_dword(d0, u"DefaultSettings.VRefresh", 60u);
+            if (!reg_set_dword(d0, u"VgaCompatible", 0u)) ok = 0u;
+            if (RegSetValueExW(d0, u"InstalledDisplayDrivers", 0u, REG_MULTI_SZ,
+                               (const BYTE *)fb_msz, sizeof(fb_msz)) != 0) ok = 0u;
+            if (!reg_set_dword(d0, u"DefaultSettings.BitsPerPel", 16u)) ok = 0u;
+            if (!reg_set_dword(d0, u"DefaultSettings.XResolution", 1024u)) ok = 0u;
+            if (!reg_set_dword(d0, u"DefaultSettings.YResolution", 600u)) ok = 0u;
+            if (!reg_set_dword(d0, u"DefaultSettings.VRefresh", 60u)) ok = 0u;
             RegCloseKey(d0);
+        } else {
+            ok = 0u;
         }
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
-    return ok1 && ok2;
+    return ok;
 }
 
 static BOOL step_install_audio(void)
@@ -723,49 +914,61 @@ static BOOL step_install_audio(void)
     build_path2(d_dll, g_win_dir, u"System32\\cs5536ac.dll");
     build_path2(d_ac,  g_win_dir, u"System32\\actest.exe");
     build_path2(d_wv,  g_win_dir, u"System32\\wavtest.exe");
-    BOOL ok1 = extract_pkg_file("CS5536AC.SYS", d_sys);
-    BOOL ok2 = extract_pkg_file("CS5536AC.DLL", d_dll);
-    extract_pkg_file("ACTEST.EXE", d_ac);
-    extract_pkg_file("WAVTEST.EXE", d_wv);
+    BOOL ok = 1u;
+    if (!extract_pkg_file("CS5536AC.SYS", d_sys)) ok = 0u;
+    if (!extract_pkg_file("CS5536AC.DLL", d_dll)) ok = 0u;
+    if (!extract_pkg_file("ACTEST.EXE", d_ac)) ok = 0u;
+    if (!extract_pkg_file("WAVTEST.EXE", d_wv)) ok = 0u;
+    if (!ok)
+        return 0u;
 
-    install_or_update_service(u"cs5536ac", u"AMD CS5536 AC'97 Audio (Yeeloong 8089B)",
-                              SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
-                              u"\\SystemRoot\\System32\\drivers\\cs5536ac.sys",
-                              u"Base", 1u);
+    if (!install_or_update_service(u"cs5536ac", u"AMD CS5536 AC'97 Audio (Yeeloong 8089B)",
+                                   SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
+                                   u"\\SystemRoot\\System32\\drivers\\cs5536ac.sys",
+                                   u"Base", 1u))
+        ok = 0u;
 
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"wave", u"cs5536ac.dll");
-        reg_set_sz(hk, u"mixer", u"cs5536ac.dll");
-        reg_set_sz(hk, u"midi", u"cs5536ac.dll");
-        reg_set_sz(hk, u"aux", u"cs5536ac.dll");
-        reg_set_sz(hk, u"midimapper", u"midimap.dll");
+        if (!reg_set_sz(hk, u"wave", u"cs5536ac.dll")) ok = 0u;
+        if (!reg_set_sz(hk, u"mixer", u"cs5536ac.dll")) ok = 0u;
+        if (!reg_set_sz(hk, u"midi", u"cs5536ac.dll")) ok = 0u;
+        if (!reg_set_sz(hk, u"aux", u"cs5536ac.dll")) ok = 0u;
+        if (!reg_set_sz(hk, u"midimapper", u"midimap.dll")) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\drivers.desc",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"cs5536ac.dll", u"AMD CS5536 AC'97 Full-Duplex Audio, Mixer & GM Synth (ALC203)");
+        if (!reg_set_sz(hk, u"cs5536ac.dll", u"AMD CS5536 AC'97 Full-Duplex Audio, Mixer & GM Synth (ALC203)")) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Control\\MediaResources\\MIDI\\cs5536ac.dll<0000>",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"Driver", u"cs5536ac.dll");
-        reg_set_sz(hk, u"FriendlyName", u"CS5536 AC97 Synth (ALC203)");
-        reg_set_dword(hk, u"Active", 1u);
+        if (!reg_set_sz(hk, u"Driver", u"cs5536ac.dll")) ok = 0u;
+        if (!reg_set_sz(hk, u"FriendlyName", u"CS5536 AC97 Synth (ALC203)")) ok = 0u;
+        if (!reg_set_dword(hk, u"Active", 1u)) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
                         u"Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"CurrentInstrument", u"cs5536ac.dll<0000>");
-        reg_set_dword(hk, u"UseScheme", 0u);
-        reg_set_dword(hk, u"AutoScheme", 0u);
+        if (!reg_set_sz(hk, u"CurrentInstrument", u"cs5536ac.dll<0000>")) ok = 0u;
+        if (!reg_set_dword(hk, u"UseScheme", 0u)) ok = 0u;
+        if (!reg_set_dword(hk, u"AutoScheme", 0u)) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
                         u"Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\SysTray",
@@ -773,10 +976,12 @@ static BOOL step_install_audio(void)
         DWORD svcs = 0u, typ = 0u, cb = 4u;
         if (RegQueryValueExW(hk, u"Services", 0, &typ, (BYTE *)&svcs, &cb) != 0 || typ != REG_DWORD)
             svcs = 0u;
-        reg_set_dword(hk, u"Services", svcs | 0x00000004u);
+        if (!reg_set_dword(hk, u"Services", svcs | 0x00000004u)) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
-    return ok1 && ok2;
+    return ok;
 }
 
 static BOOL step_install_power(void)
@@ -784,21 +989,27 @@ static BOOL step_install_power(void)
     WCHAR d_sys[260], d_ctl[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylpower.sys");
     build_path2(d_ctl, g_win_dir, u"System32\\ecctl.exe");
-    BOOL ok = extract_pkg_file("YLPOWER.SYS", d_sys);
-    extract_pkg_file("ECCTL.EXE", d_ctl);
+    BOOL ok = 1u;
+    if (!extract_pkg_file("YLPOWER.SYS", d_sys)) ok = 0u;
+    if (!extract_pkg_file("ECCTL.EXE", d_ctl)) ok = 0u;
+    if (!ok)
+        return 0u;
 
-    install_or_update_service(u"ylpower", u"Yeeloong 8089B Power / KB3310B EC",
-                              SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
-                              u"\\SystemRoot\\System32\\drivers\\ylpower.sys",
-                              u"Base", 1u);
+    if (!install_or_update_service(u"ylpower", u"Yeeloong 8089B Power / KB3310B EC",
+                                   SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
+                                   u"\\SystemRoot\\System32\\drivers\\ylpower.sys",
+                                   u"Base", 1u))
+        ok = 0u;
 
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"PowerdownAfterShutdown", u"1");
+        if (!reg_set_sz(hk, u"PowerdownAfterShutdown", u"1")) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     return ok;
 }
@@ -809,86 +1020,102 @@ static BOOL step_install_usb(void)
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\usb8089.sys");
     build_path2(d_ctl, g_win_dir, u"System32\\usbctl.exe");
     build_path2(d_mon, g_win_dir, u"System32\\usbmon.exe");
-    BOOL ok1 = extract_pkg_file("USB8089.SYS", d_sys);
-    BOOL ok2 = extract_pkg_file("USBMON.EXE", d_mon);
-    extract_pkg_file("USBCTL.EXE", d_ctl);
+    BOOL ok = 1u;
+    if (!extract_pkg_file("USB8089.SYS", d_sys)) ok = 0u;
+    if (!extract_pkg_file("USBMON.EXE", d_mon)) ok = 0u;
+    if (!extract_pkg_file("USBCTL.EXE", d_ctl)) ok = 0u;
+    if (!ok)
+        return 0u;
 
-    install_or_update_service(u"usb8089",
-                              u"Yeeloong 8089B USB 1.1/2.0 Stack (OHCI/EHCI/HID/Storage)",
-                              SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
-                              u"\\SystemRoot\\System32\\drivers\\usb8089.sys",
-                              u"Keyboard Port", 0u);
+    if (!install_or_update_service(u"usb8089",
+                                   u"Yeeloong 8089B USB 1.1/2.0 Stack (OHCI/EHCI/HID/Storage)",
+                                   SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL,
+                                   u"\\SystemRoot\\System32\\drivers\\usb8089.sys",
+                                   u"Keyboard Port", 0u))
+        ok = 0u;
 
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Services\\Mouclass\\Parameters",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_dword(hk, u"ConnectMultiplePorts", 1u);
-        reg_set_dword(hk, u"MaximumPortsServiced", 4u);
+        if (!reg_set_dword(hk, u"ConnectMultiplePorts", 1u)) ok = 0u;
+        if (!reg_set_dword(hk, u"MaximumPortsServiced", 4u)) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Services\\Kbdclass\\Parameters",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_dword(hk, u"ConnectMultiplePorts", 1u);
-        reg_set_dword(hk, u"MaximumPortsServiced", 4u);
+        if (!reg_set_dword(hk, u"ConnectMultiplePorts", 1u)) ok = 0u;
+        if (!reg_set_dword(hk, u"MaximumPortsServiced", 4u)) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"UsbMon", u"usbmon.exe");
+        if (!reg_set_sz(hk, u"UsbMon", u"usbmon.exe")) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
                         u"Control Panel\\Desktop",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"WheelScrollLines", u"3");
+        if (!reg_set_sz(hk, u"WheelScrollLines", u"3")) ok = 0u;
         RegCloseKey(hk);
+    } else {
+        ok = 0u;
     }
     heal_dhcp_boot_group();
-    WinExec("usbmon.exe", SW_HIDE);
-    return ok1 && ok2;
+    if (ok)
+        WinExec("usbmon.exe", SW_HIDE);
+    return ok;
 }
 
 static BOOL step_install_network(void)
 {
     WCHAR dst[260];
+    BOOL ok = 1u;
+
     build_path2(dst, g_win_dir, u"System32\\drivers\\rtl8139.sys");
-    BOOL ok1 = extract_pkg_file("RTL8139.SYS", dst);
+    if (!extract_pkg_file("RTL8139.SYS", dst)) ok = 0u;
 
     build_path2(dst, g_win_dir, u"System32\\OEMNADRL.INF");
-    extract_pkg_file("OEMNADRL.INF", dst);
+    if (!extract_pkg_file("OEMNADRL.INF", dst)) ok = 0u;
 
     build_path2(dst, g_win_dir, u"System32\\drivers\\rtl8187b.sys");
-    BOOL ok2 = extract_pkg_file("RTL8187B.SYS", dst);
+    if (!extract_pkg_file("RTL8187B.SYS", dst)) ok = 0u;
 
     build_path2(dst, g_win_dir, u"System32\\OEMNADWL.INF");
-    extract_pkg_file("OEMNADWL.INF", dst);
+    if (!extract_pkg_file("OEMNADWL.INF", dst)) ok = 0u;
 
     build_path2(dst, g_win_dir, u"System32\\wifictl.exe");
-    extract_pkg_file("WIFICTL.EXE", dst);
+    if (!extract_pkg_file("WIFICTL.EXE", dst)) ok = 0u;
 
     /* Stage clean Have-Disk directories on C:\DRV8089 for NT 4.0 NCPA.CPL */
-    CreateDirectoryW(u"C:\\DRV8089", 0);
-    CreateDirectoryW(u"C:\\DRV8089\\Ethernet", 0);
-    CreateDirectoryW(u"C:\\DRV8089\\WiFi", 0);
-    extract_pkg_file("RTL8139.SYS",  u"C:\\DRV8089\\Ethernet\\RTL8139.SYS");
-    extract_pkg_file("OEMNADRL.INF", u"C:\\DRV8089\\Ethernet\\OEMSETUP.INF");
-    extract_pkg_file("RTL8187B.SYS", u"C:\\DRV8089\\WiFi\\RTL8187B.SYS");
-    extract_pkg_file("WIFICTL.EXE",  u"C:\\DRV8089\\WiFi\\WIFICTL.EXE");
-    extract_pkg_file("OEMSETUP.INF", u"C:\\DRV8089\\WiFi\\OEMSETUP.INF");
+    if (!ensure_dir_w(u"C:\\DRV8089") ||
+        !ensure_dir_w(u"C:\\DRV8089\\Ethernet") ||
+        !ensure_dir_w(u"C:\\DRV8089\\WiFi"))
+        ok = 0u;
+    if (!extract_pkg_file("RTL8139.SYS",  u"C:\\DRV8089\\Ethernet\\RTL8139.SYS")) ok = 0u;
+    if (!extract_pkg_file("OEMNADRL.INF", u"C:\\DRV8089\\Ethernet\\OEMSETUP.INF")) ok = 0u;
+    if (!extract_pkg_file("RTL8187B.SYS", u"C:\\DRV8089\\WiFi\\RTL8187B.SYS")) ok = 0u;
+    if (!extract_pkg_file("WIFICTL.EXE",  u"C:\\DRV8089\\WiFi\\WIFICTL.EXE")) ok = 0u;
+    if (!extract_pkg_file("OEMSETUP.INF", u"C:\\DRV8089\\WiFi\\OEMSETUP.INF")) ok = 0u;
 
     heal_dhcp_boot_group();
-    return ok1 && ok2;
+    return ok;
 }
 
 static BOOL step_install_chinese_display(void)
 {
     WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_nls[260];
     build_path2(fonts_dir, g_win_dir, u"Fonts");
-    CreateDirectoryW(fonts_dir, 0);
+    BOOL dir_ok = ensure_dir_w(fonts_dir);
     build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
     build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
     build_path2(f_nls,     g_win_dir, u"System32\\c_936.nls");
@@ -909,13 +1136,13 @@ static BOOL step_install_chinese_display(void)
         } else {
             BYTE *b1 = decompress_entry_alloc((DWORD)i_s1, 0, 0u);
             if (b1) {
-                ok_s1 = have1 ? 1u : write_verified_buf(f_simsun, b1, e1->raw_size);
+                ok_s1 = have1 ? 1u : write_verified_buf(f_simsun, b1, e1->raw_size, e1->crc32);
                 if (have2) {
                     ok_s2 = 1u;
                 } else {
                     BYTE *b2 = decompress_entry_alloc((DWORD)i_s2, b1, e1->raw_size);
                     if (b2) {
-                        ok_s2 = write_verified_buf(f_nsimsun, b2, e2->raw_size);
+                        ok_s2 = write_verified_buf(f_nsimsun, b2, e2->raw_size, e2->crc32);
                         VirtualFree(b2, 0u, MEM_RELEASE);
                     }
                 }
@@ -934,31 +1161,37 @@ static BOOL step_install_chinese_display(void)
         ok_nls = extract_pkg_file("C_936.NLS", f_nls);
     }
 
+    BOOL reg_ok = 1u;
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"Yeeloong 8089B SimSun (TrueType)", u"YLCHS01.TTF");
-        reg_set_sz(hk, u"Yeeloong 8089B NSimSun (TrueType)", u"YLCHS02.TTF");
+        if (!reg_set_sz(hk, u"Yeeloong 8089B SimSun (TrueType)", u"YLCHS01.TTF")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"Yeeloong 8089B NSimSun (TrueType)", u"YLCHS02.TTF")) reg_ok = 0u;
         RegCloseKey(hk);
+    } else {
+        reg_ok = 0u;
     }
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
         BYTE existing[128];
         DWORD typ = 0u, cb = sizeof(existing);
-        if (RegQueryValueExW(hk, u"936", 0, &typ, existing, &cb) != 0 || cb <= 2u)
-            reg_set_sz(hk, u"936", u"c_936.nls");
+        if (RegQueryValueExW(hk, u"936", 0, &typ, existing, &cb) != 0 || cb <= 2u) {
+            if (!reg_set_sz(hk, u"936", u"c_936.nls")) reg_ok = 0u;
+        }
         /* Deliberately DO NOT modify ACP or OEMCP so English NT 4.0 UI stays untouched */
         RegCloseKey(hk);
+    } else {
+        reg_ok = 0u;
     }
 
     if (ok_s1) AddFontResourceW(f_simsun);
     if (ok_s2) AddFontResourceW(f_nsimsun);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
-    return ok_s1 && ok_s2 && ok_nls;
+    return dir_ok && ok_s1 && ok_s2 && ok_nls && reg_ok;
 }
 
 static HANDLE dde_callback(UINT type, UINT fmt, HANDLE conv, HANDLE hsz1,
@@ -982,24 +1215,19 @@ static BOOL step_install_panel_and_group(void)
     build_path2(dst_setup, g_win_dir, u"System32\\YLSETUP.EXE");
     BOOL ok = extract_pkg_file("YLPANEL.EXE", dst_panel);
     if (g_self_exe[0] && !yl_weq_ci(g_self_exe, dst_setup)) {
-        move_existing_aside(dst_setup);
-        if (CopyFileW(g_self_exe, dst_setup, 0)) {
-            clear_readonly_w(dst_setup);
-            HANDLE hf = CreateFileW(dst_setup, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    0, OPEN_EXISTING, 0u, 0);
-            if (hf != INVALID_HANDLE_VALUE) { FlushFileBuffers(hf); CloseHandle(hf); }
-        }
+        if (!copy_verified_file(g_self_exe, dst_setup))
+            ok = 0u;
     }
 
     /* Archive CLI utilities into C:\DRV8089\CLI */
-    CreateDirectoryW(u"C:\\DRV8089", 0);
-    CreateDirectoryW(u"C:\\DRV8089\\CLI", 0);
-    extract_pkg_file("ACTEST.EXE",  u"C:\\DRV8089\\CLI\\ACTEST.EXE");
-    extract_pkg_file("WAVTEST.EXE", u"C:\\DRV8089\\CLI\\WAVTEST.EXE");
-    extract_pkg_file("ECCTL.EXE",   u"C:\\DRV8089\\CLI\\ECCTL.EXE");
-    extract_pkg_file("USBCTL.EXE",  u"C:\\DRV8089\\CLI\\USBCTL.EXE");
-    extract_pkg_file("USBMON.EXE",  u"C:\\DRV8089\\CLI\\USBMON.EXE");
-    extract_pkg_file("WIFICTL.EXE", u"C:\\DRV8089\\CLI\\WIFICTL.EXE");
+    if (!ensure_dir_w(u"C:\\DRV8089") || !ensure_dir_w(u"C:\\DRV8089\\CLI"))
+        ok = 0u;
+    if (!extract_pkg_file("ACTEST.EXE",  u"C:\\DRV8089\\CLI\\ACTEST.EXE")) ok = 0u;
+    if (!extract_pkg_file("WAVTEST.EXE", u"C:\\DRV8089\\CLI\\WAVTEST.EXE")) ok = 0u;
+    if (!extract_pkg_file("ECCTL.EXE",   u"C:\\DRV8089\\CLI\\ECCTL.EXE")) ok = 0u;
+    if (!extract_pkg_file("USBCTL.EXE",  u"C:\\DRV8089\\CLI\\USBCTL.EXE")) ok = 0u;
+    if (!extract_pkg_file("USBMON.EXE",  u"C:\\DRV8089\\CLI\\USBMON.EXE")) ok = 0u;
+    if (!extract_pkg_file("WIFICTL.EXE", u"C:\\DRV8089\\CLI\\WIFICTL.EXE")) ok = 0u;
 
     DWORD dde_inst = 0u;
     if (DdeInitializeW(&dde_inst, (PVOID)dde_callback, 0x00000010u /* APPCMD_CLIENTONLY */, 0u) == 0u) {
@@ -1092,14 +1320,14 @@ static BOOL run_installation_core(BOOL gui_mode)
         if (!step_install_panel_and_group()) all_ok = 0u;
     }
 
-    RegFlushKey(HKEY_LOCAL_MACHINE);
-    RegFlushKey(HKEY_CURRENT_USER);
+    if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0) all_ok = 0u;
+    if (RegFlushKey(HKEY_CURRENT_USER) != 0) all_ok = 0u;
 
     if (gui_mode) {
         Sleep(250u);
         SetCursor(old_cur);
         EnableWindow(g_btn_install, 1);
-        EnableWindow(g_btn_reboot, 1);
+        EnableWindow(g_btn_reboot, all_ok ? 1 : 0);
         SetForegroundWindow(g_hwnd);
     }
 
@@ -1107,8 +1335,8 @@ static BOOL run_installation_core(BOOL gui_mode)
         set_ui_status(u"Setup complete! Please reboot Windows NT 4.0 to activate all changes.",
                       u"All selected components installed. Click 'Network Setup...' to add NICs.", 24u);
     } else {
-        set_ui_status(u"One or more payload files could not be extracted or verified.",
-                      u"Ensure YLSETUP.EXE is intact and run as Administrator.", 24u);
+        set_ui_status(u"Installation incomplete: one or more files, services, or settings failed.",
+                      u"Existing files were preserved. Verify disk space and Administrator rights.", 24u);
     }
     return all_ok;
 }
@@ -1410,6 +1638,19 @@ void mainCRTStartup(void)
     const WCHAR *cmd = GetCommandLineW();
     if (yl_whas_flag_ci(cmd, "nozh"))
         g_checked[5] = 0u;
+    if (yl_whas_flag_ci(cmd, "only:audio")) {
+        for (DWORD i = 0u; i < ITEM_COUNT; ++i) g_checked[i] = 0u;
+        g_checked[1] = 1u;
+    } else if (yl_whas_flag_ci(cmd, "only:power")) {
+        for (DWORD i = 0u; i < ITEM_COUNT; ++i) g_checked[i] = 0u;
+        g_checked[2] = 1u;
+    }
+    if (yl_whas_flag_ci(cmd, "fail:create"))       g_inject_fail = FAIL_STAGE_CREATE;
+    else if (yl_whas_flag_ci(cmd, "fail:write"))   g_inject_fail = FAIL_STAGE_WRITE;
+    else if (yl_whas_flag_ci(cmd, "fail:flush"))   g_inject_fail = FAIL_STAGE_FLUSH;
+    else if (yl_whas_flag_ci(cmd, "fail:replace")) g_inject_fail = FAIL_STAGE_REPLACE;
+    else if (yl_whas_flag_ci(cmd, "fail:svc"))     g_inject_fail = FAIL_STAGE_SVC;
+
     if (yl_whas_flag_ci(cmd, "silent")) {
         BOOL ok = run_installation_core(0u);
         ExitProcess(ok ? 0u : 1u);

@@ -130,15 +130,33 @@ static void Usb8089PollThread(PVOID ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* Release any exclusive raw-volume transaction locks held by `file_obj` */
+static void usb_release_file_locks(PVOID file_obj)
+{
+    if (!file_obj)
+        return;
+    for (ULONG sl = 0u; sl < USB8089_MAX_SLOTS; ++sl) {
+        USB_MSC_SLOT *s = &g_msc[sl];
+        usb_lock_wait(&s->io_lock);
+        if (s->exclusive_owner_fo == file_obj) {
+            s->exclusive_owner_fo = 0;
+            s->exclusive_media_id = 0u;
+            KeSetEvent(&s->vol_tx_event, IO_NO_INCREMENT, FALSE);
+        }
+        usb_lock_release(&s->io_lock);
+    }
+}
+
 /* Management IOCTLs on \Device\USB8089 (\\.\USB8089) */
 static NTSTATUS usb_ctrl_ioctl(PVOID irp)
 {
-    UCHAR *irp_b  = (UCHAR *)irp;
-    UCHAR *stack  = *(UCHAR **)(irp_b + 0x60u);
-    ULONG out_len = *(ULONG *)(stack + 0x04u);
-    ULONG in_len  = *(ULONG *)(stack + 0x08u);
-    ULONG code    = *(ULONG *)(stack + 0x0cu);
-    PVOID buf     = *(PVOID *)(irp_b + 0x0cu);
+    UCHAR *irp_b    = (UCHAR *)irp;
+    UCHAR *stack    = *(UCHAR **)(irp_b + 0x60u);
+    ULONG out_len   = *(ULONG *)(stack + 0x04u);
+    ULONG in_len    = *(ULONG *)(stack + 0x08u);
+    ULONG code      = *(ULONG *)(stack + 0x0cu);
+    PVOID file_obj  = *(PVOID *)(stack + 0x18u);
+    PVOID buf       = *(PVOID *)(irp_b + 0x0cu);
 
     switch (code) {
     case IOCTL_USB8089_GET_STATUS: {
@@ -231,6 +249,7 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
             si[sl].part_start_lba  = s->part_start_lba;
             si[sl].part_sectors    = s->part_sectors;
             si[sl].part_type       = s->part_type;
+            si[sl].media_id        = s->media_id;
             if (s->dev_present && s->dev_idx < USB8089_MAX_DEVS) {
                 USB_DEV *d = &g_usb.devs[s->dev_idx];
                 si[sl].vid_pid = ((ULONG)d->vid << 16) | d->pid;
@@ -316,17 +335,127 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
         if (!buf || in_len < 4u)
             return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
         ULONG sl = *(ULONG *)buf;
+        NTSTATUS ej_st = usb_msc_eject_slot(sl);
+        return usb_complete_irp(irp, ej_st, 0u, IO_NO_INCREMENT);
+    }
+
+    case IOCTL_USB8089_FLUSH_SLOT: {
+        if (!buf || in_len < 4u)
+            return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        ULONG sl = *(ULONG *)buf;
+        ULONG req_mid = (in_len >= sizeof(USB8089_FLUSH_REQ))
+                        ? ((const USB8089_FLUSH_REQ *)buf)->media_id : 0u;
         if (sl >= USB8089_MAX_SLOTS)
             return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
         USB_MSC_SLOT *s = &g_msc[sl];
         usb_lock_wait(&s->io_lock);
-        s->ejected       = 1u;
-        s->media_present = 0u;
-        if (g_usb.disk_devs[sl])
-            *(ULONG *)((UCHAR *)g_usb.disk_devs[sl] + 0x1cu) |= DO_VERIFY_VOLUME;
+        NTSTATUS fst = STATUS_SUCCESS;
+        if (req_mid != 0u && (!s->dev_present || !s->media_present || s->ejected || s->media_id != req_mid)) {
+            fst = STATUS_WRONG_VOLUME;
+        } else if (!s->dev_present || !s->media_present || s->ejected) {
+            fst = STATUS_NO_MEDIA_IN_DEVICE;
+        } else {
+            fst = usb_msc_sync_cache_locked(s);
+        }
         usb_lock_release(&s->io_lock);
-        usb_msc_sync_symlink(sl);
+        return usb_complete_irp(irp, fst, 0u, IO_NO_INCREMENT);
+    }
+
+    case IOCTL_USB8089_VOL_LOCK: {
+        if (!buf || in_len < 4u || out_len < 4u || !file_obj)
+            return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        ULONG sl = *(ULONG *)buf;
+        ULONG tmo_ms = (in_len >= sizeof(USB8089_VOL_LOCK_REQ))
+                       ? ((const USB8089_VOL_LOCK_REQ *)buf)->timeout_ms : 15000u;
+        if (tmo_ms == 0u) tmo_ms = 15000u;
+        if (sl >= USB8089_MAX_SLOTS)
+            return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        USB_MSC_SLOT *s = &g_msc[sl];
+
+        ULONG waited = 0u;
+        for (;;) {
+            usb_lock_wait(&s->io_lock);
+            if (s->exclusive_owner_fo == 0 || s->exclusive_owner_fo == file_obj) {
+                NTSTATUS mst = s->media_present ? STATUS_SUCCESS : usb_msc_refresh_media_locked(sl);
+                if (mst != STATUS_SUCCESS || !s->dev_present || !s->media_present || s->ejected || s->media_id == 0u) {
+                    usb_lock_release(&s->io_lock);
+                    return usb_complete_irp(irp, STATUS_NO_MEDIA_IN_DEVICE, 0u, IO_NO_INCREMENT);
+                }
+                s->exclusive_owner_fo = file_obj;
+                s->exclusive_media_id = s->media_id;
+                *(ULONG *)buf = s->media_id;
+                KeClearEvent(&s->vol_tx_event);
+                usb_lock_release(&s->io_lock);
+                return usb_complete_irp(irp, STATUS_SUCCESS, 4u, IO_NO_INCREMENT);
+            }
+            KeClearEvent(&s->vol_tx_event);
+            usb_lock_release(&s->io_lock);
+            if (waited >= tmo_ms || g_usb.stop_thread)
+                return usb_complete_irp(irp, STATUS_SHARING_VIOLATION, 0u, IO_NO_INCREMENT);
+            LARGE_INTEGER li = { (ULONG)(0u - 200000u), -1 }; /* 20 ms slice */
+            (void)KeWaitForSingleObject(&s->vol_tx_event, 0u, 0, FALSE, &li);
+            waited += 20u;
+        }
+    }
+
+    case IOCTL_USB8089_VOL_UNLOCK: {
+        if (!buf || in_len < 4u || !file_obj)
+            return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        ULONG sl = *(ULONG *)buf;
+        if (sl >= USB8089_MAX_SLOTS)
+            return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        USB_MSC_SLOT *s = &g_msc[sl];
+        usb_lock_wait(&s->io_lock);
+        if (s->exclusive_owner_fo == file_obj) {
+            s->exclusive_owner_fo = 0;
+            s->exclusive_media_id = 0u;
+            KeSetEvent(&s->vol_tx_event, IO_NO_INCREMENT, FALSE);
+        }
+        usb_lock_release(&s->io_lock);
         return usb_complete_irp(irp, STATUS_SUCCESS, 0u, IO_NO_INCREMENT);
+    }
+
+    case IOCTL_USB8089_MSC_INJECT: {
+        if (!buf || out_len < sizeof(USB8089_INJECT_IO))
+            return usb_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u, IO_NO_INCREMENT);
+        USB8089_INJECT_IO req;
+        usb_mem_zero(&req, sizeof(req));
+        if (in_len >= 16u)
+            usb_mem_copy(&req, buf, (in_len < sizeof(req)) ? in_len : sizeof(req));
+        if (req.cmd == 1u) {
+            g_usb.inject_mode  = req.mode;
+            g_usb.inject_param = req.param;
+            g_usb.inject_armed = req.count;
+        } else if (req.cmd == 2u) {
+            g_usb.inject_mode  = 0u;
+            g_usb.inject_param = 0u;
+            g_usb.inject_armed = 0u;
+        } else if (req.cmd == 3u) {
+            ULONG sl = req.param & 0xffu;
+            ULONG swap_new = (req.param & 0x100u) ? 1u : 0u;
+            if (sl < USB8089_MAX_SLOTS) {
+                USB_MSC_SLOT *s = &g_msc[sl];
+                usb_lock_wait(&s->io_lock);
+                if (!swap_new) {
+                    usb_msc_invalidate_media_locked(s, g_usb.disk_devs[sl]);
+                } else if (s->dev_present) {
+                    s->media_present      = 1u;
+                    s->ejected            = 0u;
+                    s->media_id           = usb_msc_next_media_id();
+                    s->exclusive_media_id = 0u;
+                    if (g_usb.disk_devs[sl])
+                        *(ULONG *)((UCHAR *)g_usb.disk_devs[sl] + 0x1cu) |= DO_VERIFY_VOLUME;
+                }
+                usb_lock_release(&s->io_lock);
+                usb_msc_sync_symlink(sl);
+            }
+        }
+        USB8089_INJECT_IO *out_io = (USB8089_INJECT_IO *)buf;
+        out_io->msc_sync_count         = g_usb.msc_sync_count;
+        out_io->iaa_reclaim_count      = g_usb.iaa_reclaim_count;
+        out_io->iaa_fallback_count     = g_usb.iaa_fallback_count;
+        out_io->periodic_reclaim_count = g_usb.periodic_reclaim_count;
+        return usb_complete_irp(irp, STATUS_SUCCESS, sizeof(USB8089_INJECT_IO), IO_NO_INCREMENT);
     }
 
     case IOCTL_USB8089_WAIT_VOL_CHANGE: {
@@ -347,10 +476,11 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
     }
 
     case IOCTL_USB8089_RAW_READ: {
-        if (!buf || in_len < sizeof(USB8089_RAW_IO_HDR))
+        if (!buf || in_len < 16u)
             return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
         USB8089_RAW_IO_HDR hdr;
-        usb_mem_copy(&hdr, buf, sizeof(hdr));
+        usb_mem_zero(&hdr, sizeof(hdr));
+        usb_mem_copy(&hdr, buf, (in_len >= sizeof(hdr)) ? sizeof(hdr) : 16u);
         if (hdr.slot_index >= USB8089_MAX_SLOTS || hdr.sector_count == 0u || hdr.sector_count > 64u)
             return usb_complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
         ULONG bytes = hdr.sector_count * 512u;
@@ -358,7 +488,13 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
             return usb_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u, IO_NO_INCREMENT);
         USB_MSC_SLOT *s = &g_msc[hdr.slot_index];
         usb_lock_wait(&s->io_lock);
-        NTSTATUS st = s->media_present ? STATUS_SUCCESS : usb_msc_refresh_media_locked(hdr.slot_index);
+        NTSTATUS st = STATUS_SUCCESS;
+        if (hdr.media_id != 0u) {
+            if (!s->dev_present || !s->media_present || s->ejected || s->media_id != hdr.media_id)
+                st = STATUS_WRONG_VOLUME;
+        } else {
+            st = s->media_present ? STATUS_SUCCESS : usb_msc_refresh_media_locked(hdr.slot_index);
+        }
         if (st == STATUS_SUCCESS) {
             ULONG base_lba = hdr.use_raw_disk ? 0u : s->part_start_lba;
             ULONG limit    = hdr.use_raw_disk ? s->total_sectors : s->part_sectors;
@@ -383,19 +519,22 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
             return usb_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u, IO_NO_INCREMENT);
         USB_MSC_SLOT *s = &g_msc[hdr.slot_index];
         usb_lock_wait(&s->io_lock);
-        NTSTATUS st = s->media_present ? STATUS_SUCCESS : usb_msc_refresh_media_locked(hdr.slot_index);
-        if (st == STATUS_SUCCESS) {
-            if (s->write_protected) {
-                st = STATUS_MEDIA_WRITE_PROTECTED;
-            } else {
-                ULONG base_lba = hdr.use_raw_disk ? 0u : s->part_start_lba;
-                ULONG limit    = hdr.use_raw_disk ? s->total_sectors : s->part_sectors;
-                if (hdr.start_lba >= limit || hdr.sector_count > (limit - hdr.start_lba))
-                    st = STATUS_NONEXISTENT_SECTOR;
-                else
-                    st = usb_msc_rw_blocks_locked(s, base_lba + hdr.start_lba, hdr.sector_count,
-                                                  1u, (UCHAR *)buf + sizeof(USB8089_RAW_IO_HDR));
-            }
+        NTSTATUS st = STATUS_SUCCESS;
+        if (!file_obj || s->exclusive_owner_fo != file_obj) {
+            st = STATUS_ACCESS_DENIED;
+        } else if (hdr.media_id == 0u || !s->dev_present || !s->media_present || s->ejected ||
+                   s->media_id != hdr.media_id || s->exclusive_media_id != hdr.media_id) {
+            st = STATUS_WRONG_VOLUME;
+        } else if (s->write_protected) {
+            st = STATUS_MEDIA_WRITE_PROTECTED;
+        } else {
+            ULONG base_lba = hdr.use_raw_disk ? 0u : s->part_start_lba;
+            ULONG limit    = hdr.use_raw_disk ? s->total_sectors : s->part_sectors;
+            if (hdr.start_lba >= limit || hdr.sector_count > (limit - hdr.start_lba))
+                st = STATUS_NONEXISTENT_SECTOR;
+            else
+                st = usb_msc_rw_blocks_locked(s, base_lba + hdr.start_lba, hdr.sector_count,
+                                              1u, (UCHAR *)buf + sizeof(USB8089_RAW_IO_HDR));
         }
         usb_lock_release(&s->io_lock);
         return usb_complete_irp(irp, st, (st == STATUS_SUCCESS) ? bytes : 0u, IO_NO_INCREMENT);
@@ -410,74 +549,193 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
 static NTSTATUS Usb8089CreateClose(PVOID dev_obj, PVOID irp)
 {
     (void)dev_obj;
+    UCHAR *stack = *(UCHAR **)((UCHAR *)irp + 0x60u);
+    UCHAR mj     = *(UCHAR *)(stack + 0x00u);
+    PVOID fobj   = *(PVOID *)(stack + 0x18u);
+    if (mj == IRP_MJ_CREATE && g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    if (mj == IRP_MJ_CLOSE || mj == IRP_MJ_CLEANUP)
+        usb_release_file_locks(fobj);
     return usb_complete_irp(irp, STATUS_SUCCESS, 0u, IO_NO_INCREMENT);
 }
 
 static NTSTATUS Usb8089FlushShutdown(PVOID dev_obj, PVOID irp)
 {
-    (void)dev_obj;
-    return usb_complete_irp(irp, STATUS_SUCCESS, 0u, IO_NO_INCREMENT);
+    if (g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    usb_io_enter();
+    UCHAR *stack  = *(UCHAR **)((UCHAR *)irp + 0x60u);
+    UCHAR mj      = *(UCHAR *)(stack + 0x00u);
+    UCHAR sflags  = *(UCHAR *)(stack + 0x02u);
+    NTSTATUS st   = STATUS_SUCCESS;
+
+    ULONG sl = usb_msc_find_slot_by_devobj(dev_obj);
+    if (mj == IRP_MJ_FLUSH_BUFFERS && sl != 0xffu) {
+        ULONG dflags = *(ULONG *)((UCHAR *)dev_obj + 0x1cu);
+        USB_MSC_SLOT *s = &g_msc[sl];
+        if (!s->dev_present || !s->media_present) {
+            st = STATUS_NO_MEDIA_IN_DEVICE;
+        } else if ((dflags & DO_VERIFY_VOLUME) && !(sflags & SL_OVERRIDE_VERIFY_VOLUME)) {
+            IoSetHardErrorOrVerifyDevice(irp, dev_obj);
+            st = STATUS_VERIFY_REQUIRED;
+        } else {
+            usb_lock_wait(&s->io_lock);
+            st = usb_msc_sync_cache_locked(s);
+            usb_lock_release(&s->io_lock);
+        }
+    } else {
+        for (ULONG i = 0u; i < USB8089_MAX_SLOTS; ++i) {
+            USB_MSC_SLOT *s = &g_msc[i];
+            usb_lock_wait(&s->io_lock);
+            if (s->dev_present && s->media_present && !s->write_protected) {
+                NTSTATUS cst = usb_msc_sync_cache_locked(s);
+                if (mj == IRP_MJ_FLUSH_BUFFERS && st == STATUS_SUCCESS && cst != STATUS_SUCCESS)
+                    st = cst;
+            }
+            usb_lock_release(&s->io_lock);
+        }
+    }
+
+    usb_io_leave();
+    return usb_complete_irp(irp, st, 0u, IO_NO_INCREMENT);
 }
 
 static NTSTATUS Usb8089Read(PVOID dev_obj, PVOID irp)
 {
+    if (g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    usb_io_enter();
     ULONG sl = usb_msc_find_slot_by_devobj(dev_obj);
-    if (sl != 0xffu)
-        return usb_msc_dispatch_rw(sl, dev_obj, irp, 0u);
-    return usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    NTSTATUS st = (sl != 0xffu)
+                  ? usb_msc_dispatch_rw(sl, dev_obj, irp, 0u)
+                  : usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    usb_io_leave();
+    return st;
 }
 
 static NTSTATUS Usb8089Write(PVOID dev_obj, PVOID irp)
 {
+    if (g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    usb_io_enter();
     ULONG sl = usb_msc_find_slot_by_devobj(dev_obj);
-    if (sl != 0xffu)
-        return usb_msc_dispatch_rw(sl, dev_obj, irp, 1u);
-    return usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    NTSTATUS st = (sl != 0xffu)
+                  ? usb_msc_dispatch_rw(sl, dev_obj, irp, 1u)
+                  : usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    usb_io_leave();
+    return st;
 }
 
 static NTSTATUS Usb8089DeviceControl(PVOID dev_obj, PVOID irp)
 {
-    if (dev_obj == g_usb.ctrl_dev_obj)
-        return usb_ctrl_ioctl(irp);
-    ULONG sl = usb_msc_find_slot_by_devobj(dev_obj);
-    if (sl != 0xffu)
-        return usb_msc_dispatch_ioctl(sl, dev_obj, irp);
-    if (dev_obj == g_usb.kbd_port_dev || dev_obj == g_usb.mou_port_dev)
-        return usb_hid_internal_ioctl(dev_obj, irp);
-    return usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    if (g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    usb_io_enter();
+    NTSTATUS st;
+    if (dev_obj == g_usb.ctrl_dev_obj) {
+        st = usb_ctrl_ioctl(irp);
+    } else {
+        ULONG sl = usb_msc_find_slot_by_devobj(dev_obj);
+        if (sl != 0xffu)
+            st = usb_msc_dispatch_ioctl(sl, dev_obj, irp);
+        else if (dev_obj == g_usb.kbd_port_dev || dev_obj == g_usb.mou_port_dev)
+            st = usb_hid_internal_ioctl(dev_obj, irp);
+        else
+            st = usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    }
+    usb_io_leave();
+    return st;
 }
 
 static NTSTATUS Usb8089InternalDeviceControl(PVOID dev_obj, PVOID irp)
 {
-    if (dev_obj == g_usb.kbd_port_dev || dev_obj == g_usb.mou_port_dev)
-        return usb_hid_internal_ioctl(dev_obj, irp);
-    return usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    if (g_usb.stop_thread)
+        return usb_complete_irp(irp, STATUS_DELETE_PENDING, 0u, IO_NO_INCREMENT);
+    usb_io_enter();
+    NTSTATUS st = (dev_obj == g_usb.kbd_port_dev || dev_obj == g_usb.mou_port_dev)
+                  ? usb_hid_internal_ioctl(dev_obj, irp)
+                  : usb_complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u, IO_NO_INCREMENT);
+    usb_io_leave();
+    return st;
 }
 
 static void Usb8089Unload(PVOID driver_obj)
 {
     (void)driver_obj;
     g_usb.stop_thread = 1u;
+    if (g_usb.ctrl_dev_obj)
+        IoUnregisterShutdownNotification(g_usb.ctrl_dev_obj);
+
     KeCancelTimer(&g_usb.reap_timer);
     KeSetEvent(&g_usb.rescan_event, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&g_usb.vol_event, IO_NO_INCREMENT, FALSE);
-    usb_delay_ms(60u);
+    for (ULONG sl = 0u; sl < USB8089_MAX_SLOTS; ++sl)
+        KeSetEvent(&g_msc[sl].vol_tx_event, IO_NO_INCREMENT, FALSE);
+    for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
+        if (g_usb.hcs[h].present)
+            KeSetEvent(&g_usb.hcs[h].done_event, IO_NO_INCREMENT, FALSE);
+    }
 
+    /* Wait for background PollThread to terminate completely before touching HCs/DMA */
+    if (g_usb.poll_thread_obj) {
+        KeWaitForSingleObject(g_usb.poll_thread_obj, 0u, 0, FALSE, 0);
+        ObfDereferenceObject(g_usb.poll_thread_obj);
+        g_usb.poll_thread_obj = 0;
+    }
+
+    /* Mask hardware interrupts first, then disconnect ISR vectors on all CPUs */
+    for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
+        USB_HC *hc = &g_usb.hcs[h];
+        if (!hc->present) continue;
+        if (hc->type == HC_TYPE_OHCI && hc->mmio)
+            hc_write32(hc->mmio, OHCI_INTRDISABLE, 0x8000007fu);
+        else if (hc->type == HC_TYPE_EHCI && hc->op_base)
+            hc_write32(hc->op_base, EHCI_USBINTR, 0u);
+    }
     for (ULONG b = 0u; b < g_usb.irq_bind_count; ++b) {
         if (g_usb.irq_binds[b].irq_obj) {
             IoDisconnectInterrupt(g_usb.irq_binds[b].irq_obj);
             g_usb.irq_binds[b].irq_obj = 0;
         }
     }
+    KeCancelTimer(&g_usb.reap_timer);
+
+    /* Drain any in-flight DPCs, async URB callbacks, and IRP/URB callers */
+    for (;;) {
+        UCHAR oirql = 0u;
+        KeAcquireSpinLock(&g_usb.async_lock, &oirql);
+        ULONG busy = g_usb.dpc_active_count | g_usb.active_io_count;
+        KeReleaseSpinLock(&g_usb.async_lock, oirql);
+        if (!busy)
+            break;
+        usb_delay_ms(5u);
+    }
+    usb_delay_ms(15u);
+
+    /* Stop HC DMA engines and confirm EHCI HCHalted before freeing DMA pages */
     for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
         USB_HC *hc = &g_usb.hcs[h];
         if (!hc->present) continue;
-        if (hc->type == HC_TYPE_OHCI && hc->mmio)
+        hc->operational = 0u;
+        if (hc->type == HC_TYPE_OHCI && hc->mmio) {
             hc_write32(hc->mmio, OHCI_CONTROL, OHCI_CTRL_HCFS_RESET);
-        else if (hc->type == HC_TYPE_EHCI && hc->op_base)
+            KeStallExecutionProcessor(200u);
+        } else if (hc->type == HC_TYPE_EHCI && hc->op_base) {
             hc_write32(hc->op_base, EHCI_USBCMD, 0u);
-        if (hc->dma_va) MmFreeContiguousMemory(hc->dma_va);
-        if (hc->mmio)   MmUnmapIoSpace((PVOID)hc->mmio, hc->mmio_size);
+            for (ULONG k = 0u; k < 200u; ++k) {
+                if (hc_read32(hc->op_base, EHCI_USBSTS) & EHCI_STS_HALT)
+                    break;
+                KeStallExecutionProcessor(50u);
+            }
+        }
+        if (hc->dma_va) {
+            MmFreeContiguousMemory(hc->dma_va);
+            hc->dma_va = 0;
+        }
+        if (hc->mmio) {
+            MmUnmapIoSpace((PVOID)hc->mmio, hc->mmio_size);
+            hc->mmio = 0;
+        }
     }
 
     const WCHAR *syms[3] = { g_disk_sym_0, g_disk_sym_1, g_disk_sym_2 };
@@ -526,9 +784,12 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
     KeInitializeEvent(&g_usb.rescan_event, 0u /* NotificationEvent */, FALSE);
     KeInitializeEvent(&g_usb.enum_lock, 1u /* SynchronizationEvent */, TRUE);
     KeInitializeEvent(&g_usb.vol_event, 0u /* NotificationEvent */, FALSE);
-    g_usb.vol_seq = 1u;
-    for (ULONG sl = 0u; sl < USB8089_MAX_SLOTS; ++sl)
+    g_usb.vol_seq       = 1u;
+    g_usb.media_seq_gen = 1u;
+    for (ULONG sl = 0u; sl < USB8089_MAX_SLOTS; ++sl) {
         KeInitializeEvent(&g_msc[sl].io_lock, 1u /* SynchronizationEvent */, TRUE);
+        KeInitializeEvent(&g_msc[sl].vol_tx_event, 0u /* NotificationEvent */, TRUE);
+    }
 
     /* 1. Control device \Device\USB8089 (\DosDevices\USB8089) */
     UNICODE_STRING u_dev, u_sym;
@@ -608,6 +869,8 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
     *(PVOID *)(drv + 0x38u + IRP_MJ_DEVICE_CONTROL * 4u)          = (PVOID)Usb8089DeviceControl;
     *(PVOID *)(drv + 0x38u + IRP_MJ_INTERNAL_DEVICE_CONTROL * 4u) = (PVOID)Usb8089InternalDeviceControl;
     *(PVOID *)(drv + 0x38u + IRP_MJ_SHUTDOWN * 4u)                = (PVOID)Usb8089FlushShutdown;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_CLEANUP * 4u)                 = (PVOID)Usb8089CreateClose;
+    IoRegisterShutdownNotification(g_usb.ctrl_dev_obj);
 
     /* 5. Discover & initialize EHCI + OHCI controllers */
     usb_hcd_discover_all();
@@ -620,8 +883,11 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
 
     /* 7. Spawn background hotplug & hub polling kernel thread */
     HANDLE th = 0;
+    g_usb.poll_thread_obj = 0;
     if (PsCreateSystemThread(&th, 0x001fffffu, 0, 0, 0,
                              (PVOID)Usb8089PollThread, 0) == STATUS_SUCCESS && th) {
+        ObReferenceObjectByHandle(th, 0x00100000u /* SYNCHRONIZE */, 0, 0,
+                                  &g_usb.poll_thread_obj, 0);
         ZwClose(th);
     }
 

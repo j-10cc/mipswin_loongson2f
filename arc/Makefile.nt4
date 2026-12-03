@@ -99,7 +99,7 @@ $(B)/nt4-diag.o: nt4-diag.c pmon-m0-diag.h nt4-kernel-offsets-generated.h | $(B)
 $(B)/nt4-m2-hal.o: nt4-m2-hal.c pmon-m0-diag.h | $(B)
 	$(CROSS_COMPILE)gcc $(NT4_RT_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections -fno-jump-tables -c $< -o $@
 
-$(B)/nt4-entry.o: nt4-entry.S pmon-uncached-r9-entry.S | $(B)
+$(B)/nt4-entry.o: nt4-entry.S | $(B)
 	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) -g -c $< -o $@
 
 $(B)/nt4-provider.o: nt4-provider.c qemu.c nt4-kernel-offsets-generated.h | $(B)

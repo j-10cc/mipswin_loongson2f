@@ -64,6 +64,8 @@ extern void r14_refill_clear_fast(void);
 extern void nt4_mp_refill_save_pte(void);
 extern void nt4_mp_refill_clear_fast(void);
 extern void nt4_clear_large_pages(void);
+extern void nt4_pool_kseg0_reclaim_up(void);
+extern void nt4_pool_kseg0_reclaim_mp(void);
 extern void r14_clean_ip3(void);
 extern void pmon_clean_ip3(void);
 extern void r17_hal_clean_ip3(void);
@@ -89,6 +91,7 @@ static uint32_t arc_boot_status[174];
 volatile uint32_t *pmon_native_report(void) { return arc_boot_status; }
 uint32_t clean_tlb_slots;
 uint32_t r14_large_page_resume;
+uint32_t r14_pool_kseg0_resume;
 uint32_t r14_nt_base;
 uint32_t r14_io_init_system;
 uint32_t r14_rtl_append_unicode;
@@ -233,6 +236,11 @@ NT4_BOOT_TEXT static void m0_hex(const char *prefix, uint32_t v)
 
 NT4_BOOT_TEXT static int m0_fail(const char *tag, uint32_t a, uint32_t b)
 {
+    if (M0_DIAG->magic == M0_DIAG_MAGIC) {
+        M0_DIAG->hal_breadcrumb = 0xfa110000u;
+        M0_DIAG->usb_detail     = a;
+        M0_DIAG->usb_last_err   = b;
+    }
     m0_hal_display_string("\r\nNT4-8089B FAIL ");
     m0_hal_display_string(tag);
     m0_hex(" A=", a);
@@ -282,21 +290,164 @@ typedef int32_t (*zw_create_key_fn)(uint32_t *, uint32_t, const struct nt_object
                                     uint32_t, const struct nt_unicode_string *, uint32_t, uint32_t *);
 typedef int32_t (*zw_set_value_key_fn)(uint32_t, const struct nt_unicode_string *, uint32_t,
                                        uint32_t, const void *, uint32_t);
+typedef int32_t (*zw_query_value_key_fn)(uint32_t, const struct nt_unicode_string *, uint32_t,
+                                         void *, uint32_t, uint32_t *);
 typedef int32_t (*zw_create_file_fn)(uint32_t *, uint32_t, const struct nt_object_attributes *,
                                      struct nt_io_status_block *, void *, uint32_t, uint32_t,
                                      uint32_t, uint32_t, void *, uint32_t);
+typedef int32_t (*zw_open_file_fn)(uint32_t *, uint32_t, const struct nt_object_attributes *,
+                                   struct nt_io_status_block *, uint32_t, uint32_t);
+typedef int32_t (*zw_read_file_fn)(uint32_t, uint32_t, void *, void *, struct nt_io_status_block *,
+                                   void *, uint32_t, const void *, void *);
 typedef int32_t (*zw_write_file_fn)(uint32_t, uint32_t, void *, void *, struct nt_io_status_block *,
-                                    const void *, uint32_t, void *, void *);
+                                    const void *, uint32_t, const void *, void *);
+typedef int32_t (*zw_delete_file_fn)(const struct nt_object_attributes *);
+typedef int32_t (*zw_query_info_file_fn)(uint32_t, struct nt_io_status_block *, void *, uint32_t, uint32_t);
+typedef int32_t (*zw_set_info_file_fn)(uint32_t, struct nt_io_status_block *, const void *, uint32_t, uint32_t);
 typedef int32_t (*zw_close_fn)(uint32_t);
 typedef int32_t (*zw_load_driver_fn)(const struct nt_unicode_string *);
 typedef uint32_t (*mi_reserve_sys_ptes_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*mi_release_sys_ptes_fn)(uint32_t, uint32_t, uint32_t);
+
+NT4_BOOT_TEXT static inline uint16_t rd_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+NT4_BOOT_TEXT static inline uint32_t rd_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
 NT4_BOOT_TEXT static void init_ustr(struct nt_unicode_string *u, const uint16_t *s, uint16_t chars)
 {
     u->length = (uint16_t)(chars * 2u);
     u->max_length = (uint16_t)((chars + 1u) * 2u);
     u->buffer = s;
+}
+
+/* NT4-R10: Non-destructive validity check for an existing \SystemRoot\System32\sm712fb.dll.
+ * Opens read-only with full sharing (succeeds on read-only, in-use, same-version, or newer-version
+ * DLLs installed by YLSETUP.EXE) and verifies EOF covers all PE sections so truncated remnants
+ * from an aborted write are still detected and repaired, while valid DLLs are NEVER overwritten. */
+NT4_BOOT_TEXT static bool nt4_is_valid_sm712fb_present(uint32_t b, const struct nt_object_attributes *oa_fb)
+{
+    const zw_open_file_fn ZwOpenFile = (zw_open_file_fn)(uintptr_t)(b + NT4_UP_ZW_OPEN_FILE_RVA);
+    const zw_read_file_fn ZwReadFile = (zw_read_file_fn)(uintptr_t)(b + NT4_UP_ZW_READ_FILE_RVA);
+    const zw_query_info_file_fn ZwQueryInformationFile =
+        (zw_query_info_file_fn)(uintptr_t)(b + NT4_UP_ZW_QUERY_INFO_FILE_RVA);
+    const zw_close_fn ZwClose = (zw_close_fn)(uintptr_t)(b + NT4_UP_ZW_CLOSE_RVA);
+
+    struct nt_io_status_block iosb = { 0, 0 };
+    uint32_t fh = 0;
+    /* SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA, Share R|W|D, SYNC_IO_NONALERT | NON_DIR */
+    if (ZwOpenFile(&fh, 0x00100081u, oa_fb, &iosb, 7u, 0x60u) < 0)
+        return false;
+
+    uint32_t std_info[6] __attribute__((aligned(8))) = { 0 };
+    uint8_t hdr[512] __attribute__((aligned(4)));
+    const uint32_t zero_off[2] __attribute__((aligned(8))) = { 0u, 0u };
+    bool ok = false;
+
+    if (ZwQueryInformationFile(fh, &iosb, std_info, sizeof(std_info), 5u /* FileStandardInformation */) >= 0 &&
+        iosb.status >= 0 && std_info[3] == 0u && std_info[2] >= 2048u && std_info[2] <= 0x00400000u &&
+        ((std_info[5] & 0x0000ffffu) == 0u)) {
+        const uint32_t eof_bytes = std_info[2];
+        iosb.status = -1;
+        iosb.information = 0u;
+        if (ZwReadFile(fh, 0, 0, 0, &iosb, hdr, sizeof(hdr), zero_off, 0) >= 0 &&
+            iosb.status >= 0 && iosb.information == sizeof(hdr) &&
+            hdr[0] == 'M' && hdr[1] == 'Z') {
+            const uint32_t pe_off = rd_u32_le(hdr + 0x3cu);
+            if (pe_off >= 0x40u && pe_off <= 0x160u && rd_u32_le(hdr + pe_off) == 0x00004550u &&
+                rd_u16_le(hdr + pe_off + 4u) == 0x0166u) {
+                const uint32_t nsec = rd_u16_le(hdr + pe_off + 6u);
+                const uint32_t optsz = rd_u16_le(hdr + pe_off + 20u);
+                const uint32_t sh_base = pe_off + 24u + optsz;
+                if (nsec >= 1u && nsec <= 8u && sh_base + nsec * 40u <= sizeof(hdr)) {
+                    uint32_t min_end = sh_base + nsec * 40u;
+                    for (uint32_t i = 0; i < nsec; ++i) {
+                        const uint32_t s_off = sh_base + i * 40u;
+                        const uint32_t raw_sz = rd_u32_le(hdr + s_off + 16u);
+                        const uint32_t raw_ptr = rd_u32_le(hdr + s_off + 20u);
+                        if (raw_sz > 0u && raw_ptr + raw_sz > min_end)
+                            min_end = raw_ptr + raw_sz;
+                    }
+                    if (eof_bytes >= min_end)
+                        ok = true;
+                }
+            }
+        }
+    }
+    (void)ZwClose(fh);
+    return ok;
+}
+
+/* NT4-R10: Deploys embedded sm712fb.dll ONLY when missing or proven truncated, writing first to
+ * sm712fb.tmp, verifying complete byte count, and atomically renaming to sm712fb.dll. */
+NT4_BOOT_TEXT static bool nt4_ensure_sm712fb_file(uint32_t b)
+{
+    static const uint16_t w_sm712fb_path[] = u"\\SystemRoot\\System32\\sm712fb.dll";
+    static const uint16_t w_sm712fb_tmp[]  = u"\\SystemRoot\\System32\\sm712fb.tmp";
+
+    struct nt_unicode_string u_fb, u_tmp;
+    init_ustr(&u_fb, w_sm712fb_path, (uint16_t)(sizeof(w_sm712fb_path) / 2u - 1u));
+    init_ustr(&u_tmp, w_sm712fb_tmp, (uint16_t)(sizeof(w_sm712fb_tmp) / 2u - 1u));
+    struct nt_object_attributes oa_fb  = { sizeof(oa_fb),  0, &u_fb,  0x40u, 0, 0 };
+    struct nt_object_attributes oa_tmp = { sizeof(oa_tmp), 0, &u_tmp, 0x40u, 0, 0 };
+
+    if (nt4_is_valid_sm712fb_present(b, &oa_fb))
+        return true;
+
+    const zw_create_file_fn ZwCreateFile = (zw_create_file_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_FILE_RVA);
+    const zw_write_file_fn ZwWriteFile = (zw_write_file_fn)(uintptr_t)(b + NT4_UP_ZW_WRITE_FILE_RVA);
+    const zw_delete_file_fn ZwDeleteFile = (zw_delete_file_fn)(uintptr_t)(b + NT4_UP_ZW_DELETE_FILE_RVA);
+    const zw_set_info_file_fn ZwSetInformationFile =
+        (zw_set_info_file_fn)(uintptr_t)(b + NT4_UP_ZW_SET_INFO_FILE_RVA);
+    const zw_close_fn ZwClose = (zw_close_fn)(uintptr_t)(b + NT4_UP_ZW_CLOSE_RVA);
+
+    (void)ZwDeleteFile(&oa_tmp);
+
+    struct nt_io_status_block iosb = { -1, 0 };
+    uint32_t th = 0;
+    /* GENERIC_WRITE | DELETE | SYNCHRONIZE (0x40110000), FILE_CREATE (2), SYNC_IO_NONALERT|NON_DIR */
+    if (ZwCreateFile(&th, 0x40110000u, &oa_tmp, &iosb, 0, 0x80u, 0u, 2u, 0x60u, 0, 0) < 0)
+        return false;
+
+    const uint32_t want_len = (uint32_t)sizeof(nt4_sm712fb_dll);
+    const uint32_t zero_off[2] __attribute__((aligned(8))) = { 0u, 0u };
+    iosb.status = -1;
+    iosb.information = 0u;
+    const int32_t wst = ZwWriteFile(th, 0, 0, 0, &iosb, nt4_sm712fb_dll, want_len, zero_off, 0);
+    if (wst < 0 || iosb.status < 0 || iosb.information != want_len) {
+        (void)ZwClose(th);
+        (void)ZwDeleteFile(&oa_tmp);
+        return false;
+    }
+
+    struct {
+        uint8_t  replace_if_exists;
+        uint8_t  pad[3];
+        uint32_t root_dir;
+        uint32_t name_bytes;
+        uint16_t name[40];
+    } ren;
+    ren.replace_if_exists = 1u;
+    ren.pad[0] = 0u; ren.pad[1] = 0u; ren.pad[2] = 0u;
+    ren.root_dir = 0u;
+    const uint32_t path_chars = (uint32_t)(sizeof(w_sm712fb_path) / 2u - 1u);
+    ren.name_bytes = path_chars * 2u;
+    for (uint32_t i = 0; i < path_chars; ++i)
+        ren.name[i] = w_sm712fb_path[i];
+
+    iosb.status = -1;
+    const int32_t rst = ZwSetInformationFile(th, &iosb, &ren, 12u + ren.name_bytes, 10u /* FileRenameInformation */);
+    (void)ZwClose(th);
+    if (rst < 0 || iosb.status < 0) {
+        (void)ZwDeleteFile(&oa_tmp);
+        return false;
+    }
+    return nt4_is_valid_sm712fb_present(b, &oa_fb);
 }
 
 /* Carves out any top-of-SystemPteSpace virtual addresses >= 0xFB800000 before IoInitSystem loads
@@ -348,12 +499,10 @@ NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
     const uint32_t b = r14_nt_base;
     const zw_create_key_fn ZwCreateKey = (zw_create_key_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_KEY_RVA);
     const zw_set_value_key_fn ZwSetValueKey = (zw_set_value_key_fn)(uintptr_t)(b + NT4_UP_ZW_SET_VALUE_KEY_RVA);
-    const zw_create_file_fn ZwCreateFile = (zw_create_file_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_FILE_RVA);
-    const zw_write_file_fn ZwWriteFile = (zw_write_file_fn)(uintptr_t)(b + NT4_UP_ZW_WRITE_FILE_RVA);
+    const zw_query_value_key_fn ZwQueryValueKey = (zw_query_value_key_fn)(uintptr_t)(b + NT4_UP_ZW_QUERY_VALUE_KEY_RVA);
     const zw_close_fn ZwClose = (zw_close_fn)(uintptr_t)(b + NT4_UP_ZW_CLOSE_RVA);
     const zw_load_driver_fn ZwLoadDriver = (zw_load_driver_fn)(uintptr_t)(b + NT4_UP_ZW_LOAD_DRIVER_RVA);
 
-    static const uint16_t w_sm712fb_path[] = u"\\SystemRoot\\System32\\sm712fb.dll";
     static const uint16_t w_i8042_path[] = u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\i8042prt";
     static const uint16_t w_params[] = u"Parameters";
     static const uint16_t w_wheel[] = u"EnableWheelDetection";
@@ -372,26 +521,33 @@ NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
     static const uint16_t w_def_bpp[] = u"DefaultSettings.BitsPerPel";
     static const uint16_t w_def_hz[] = u"DefaultSettings.VRefresh";
     static const uint16_t w_fb_multi[] = { 's','m','7','1','2','f','b',0,0 };
+    static const uint16_t w_fb_fallback[] = { 'f','r','a','m','e','b','u','f',0,0 };
 
     uint32_t one = 1u, zero = 0u, disp = 0;
 
-    struct nt_unicode_string u_i8042;
-    init_ustr(&u_i8042, w_i8042_path, (uint16_t)(sizeof(w_i8042_path) / 2u - 1u));
-    struct nt_object_attributes oa_i8042 = { sizeof(oa_i8042), 0, &u_i8042, 0x40u, 0, 0 };
-    uint32_t i8h = 0;
-    if (ZwCreateKey(&i8h, 0x000f003fu, &oa_i8042, 0, 0, 0, &disp) >= 0) {
-        struct nt_unicode_string u_par;
-        init_ustr(&u_par, w_params, 10);
-        struct nt_object_attributes oa_par = { sizeof(oa_par), i8h, &u_par, 0x40u, 0, 0 };
-        uint32_t ph = 0;
-        if (ZwCreateKey(&ph, 0x000f003fu, &oa_par, 0, 0, 0, &disp) >= 0) {
-            struct nt_unicode_string vn_w;
-            init_ustr(&vn_w, w_wheel, 20);
-            (void)ZwSetValueKey(ph, &vn_w, 0, 4u, &zero, 4u);
-            (void)ZwClose(ph);
+    if (!load_sm712_now) {
+        struct nt_unicode_string u_i8042;
+        init_ustr(&u_i8042, w_i8042_path, (uint16_t)(sizeof(w_i8042_path) / 2u - 1u));
+        struct nt_object_attributes oa_i8042 = { sizeof(oa_i8042), 0, &u_i8042, 0x40u, 0, 0 };
+        uint32_t i8h = 0;
+        if (ZwCreateKey(&i8h, 0x000f003fu, &oa_i8042, 0, 0, 0, &disp) >= 0) {
+            struct nt_unicode_string u_par;
+            init_ustr(&u_par, w_params, 10);
+            struct nt_object_attributes oa_par = { sizeof(oa_par), i8h, &u_par, 0x40u, 0, 0 };
+            uint32_t ph = 0;
+            if (ZwCreateKey(&ph, 0x000f003fu, &oa_par, 0, 0, 0, &disp) >= 0) {
+                struct nt_unicode_string vn_w;
+                init_ustr(&vn_w, w_wheel, 20);
+                (void)ZwSetValueKey(ph, &vn_w, 0, 4u, &zero, 4u);
+                (void)ZwClose(ph);
+            }
+            (void)ZwClose(i8h);
         }
-        (void)ZwClose(i8h);
     }
+
+    bool fb_ready = true;
+    if (load_sm712_now)
+        fb_ready = nt4_ensure_sm712fb_file(b);
 
     struct nt_unicode_string u_svc;
     init_ustr(&u_svc, w_svc_path, (uint16_t)(sizeof(w_svc_path) / 2u - 1u));
@@ -400,39 +556,52 @@ NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
     if (ZwCreateKey(&kh, 0x000f003fu, &oa_svc, 0, 0, 0, &disp) >= 0) {
         uint32_t xres = 1024u, yres = 600u, bpp = 16u, hz = 60u;
         struct nt_unicode_string vn;
-        init_ustr(&vn, w_type, 4);  (void)ZwSetValueKey(kh, &vn, 0, 4u, &one, 4u);
-        init_ustr(&vn, w_start, 5); (void)ZwSetValueKey(kh, &vn, 0, 4u, &one, 4u);
-        init_ustr(&vn, w_err, 12);  (void)ZwSetValueKey(kh, &vn, 0, 4u, &zero, 4u);
-        init_ustr(&vn, w_group, 5); (void)ZwSetValueKey(kh, &vn, 0, 1u, w_video, sizeof(w_video));
-
         struct nt_unicode_string u_d0;
         init_ustr(&u_d0, w_dev0, 7);
         struct nt_object_attributes oa_d0 = { sizeof(oa_d0), kh, &u_d0, 0x40u, 0, 0 };
         uint32_t d0h = 0;
-        if (ZwCreateKey(&d0h, 0x000f003fu, &oa_d0, 0, 0, 0, &disp) >= 0) {
-            init_ustr(&vn, w_vgac, 13);    (void)ZwSetValueKey(d0h, &vn, 0, 4u, &zero, 4u);
-            init_ustr(&vn, w_idd, 23);     (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_multi, sizeof(w_fb_multi));
-            init_ustr(&vn, w_def_x, 27);   (void)ZwSetValueKey(d0h, &vn, 0, 4u, &xres, 4u);
-            init_ustr(&vn, w_def_y, 27);   (void)ZwSetValueKey(d0h, &vn, 0, 4u, &yres, 4u);
-            init_ustr(&vn, w_def_bpp, 26); (void)ZwSetValueKey(d0h, &vn, 0, 4u, &bpp, 4u);
-            init_ustr(&vn, w_def_hz, 24);  (void)ZwSetValueKey(d0h, &vn, 0, 4u, &hz, 4u);
+
+        if (!load_sm712_now) {
+            /* Pre-IoInit: seed sm712 service defaults ONLY if Device0\InstalledDisplayDrivers is absent. */
+            bool has_idd = false;
+            if (ZwCreateKey(&d0h, 0x000f003fu, &oa_d0, 0, 0, 0, &disp) >= 0) {
+                uint8_t qbuf[64] __attribute__((aligned(4)));
+                uint32_t res_len = 0u;
+                init_ustr(&vn, w_idd, 23);
+                if (ZwQueryValueKey(d0h, &vn, 2u /* KeyValuePartialInformation */, qbuf, sizeof(qbuf), &res_len) >= 0 &&
+                    res_len >= 16u)
+                    has_idd = true;
+                if (!has_idd) {
+                    init_ustr(&vn, w_vgac, 13);    (void)ZwSetValueKey(d0h, &vn, 0, 4u, &zero, 4u);
+                    init_ustr(&vn, w_idd, 23);     (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_multi, sizeof(w_fb_multi));
+                    init_ustr(&vn, w_def_x, 27);   (void)ZwSetValueKey(d0h, &vn, 0, 4u, &xres, 4u);
+                    init_ustr(&vn, w_def_y, 27);   (void)ZwSetValueKey(d0h, &vn, 0, 4u, &yres, 4u);
+                    init_ustr(&vn, w_def_bpp, 26); (void)ZwSetValueKey(d0h, &vn, 0, 4u, &bpp, 4u);
+                    init_ustr(&vn, w_def_hz, 24);  (void)ZwSetValueKey(d0h, &vn, 0, 4u, &hz, 4u);
+                }
+                (void)ZwClose(d0h);
+            }
+            if (!has_idd) {
+                init_ustr(&vn, w_type, 4);  (void)ZwSetValueKey(kh, &vn, 0, 4u, &one, 4u);
+                init_ustr(&vn, w_start, 5); (void)ZwSetValueKey(kh, &vn, 0, 4u, &one, 4u);
+                init_ustr(&vn, w_err, 12);  (void)ZwSetValueKey(kh, &vn, 0, 4u, &zero, 4u);
+                init_ustr(&vn, w_group, 5); (void)ZwSetValueKey(kh, &vn, 0, 1u, w_video, sizeof(w_video));
+            }
+        } else if (ZwCreateKey(&d0h, 0x000f003fu, &oa_d0, 0, 0, 0, &disp) >= 0) {
+            init_ustr(&vn, w_idd, 23);
+            if (fb_ready) {
+                (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_multi, sizeof(w_fb_multi));
+            } else {
+                /* NT4-R10 fallback: if sm712fb.dll is absent and could not be deployed, never point WIN32K at a missing DLL. */
+                (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_fallback, sizeof(w_fb_fallback));
+            }
             (void)ZwClose(d0h);
         }
         (void)ZwClose(kh);
     }
 
-    if (load_sm712_now) {
-        struct nt_unicode_string u_fb;
-        init_ustr(&u_fb, w_sm712fb_path, (uint16_t)(sizeof(w_sm712fb_path) / 2u - 1u));
-        struct nt_object_attributes oa_fb = { sizeof(oa_fb), 0, &u_fb, 0x40u, 0, 0 };
-        struct nt_io_status_block iosb = { 0, 0 };
-        uint32_t fh = 0;
-        if (ZwCreateFile(&fh, 0x40100000u, &oa_fb, &iosb, 0, 0x80u, 1u, 5u, 0x60u, 0, 0) >= 0) {
-            (void)ZwWriteFile(fh, 0, 0, 0, &iosb, nt4_sm712fb_dll, sizeof(nt4_sm712fb_dll), 0, 0);
-            (void)ZwClose(fh);
-        }
+    if (load_sm712_now && fb_ready)
         (void)ZwLoadDriver(&u_svc);
-    }
 }
 
 NT4_BOOT_TEXT void nt4_configure_pre_ioinit_registry(void)
@@ -795,11 +964,23 @@ NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, 
 
 NT4_BOOT_TEXT static int verify_hal8089b(uint32_t hal_base)
 {
-    if (peek_word(hal_base + 0x2f8u) != 0x240b0030u ||
-        peek_word(hal_base + 0x2d4u) != 0x04110027u ||
+    if (peek_word(hal_base + 0x2d4u) != 0x04110027u ||
+        peek_word(hal_base + 0x2f8u) != 0x240b0030u ||
+        peek_word(hal_base + 0x3f8u) != 0x40086000u ||
         peek_word(hal_base + 0x4a0u) != 0x1000051eu ||
         peek_word(hal_base + 0x4a4u) != 0u ||
-        peek_word(hal_base + 0xd64u) != 0x40086000u)
+        peek_word(hal_base + 0x514u) != 0x3c088000u ||
+        peek_word(hal_base + 0x538u) != 0x3c088000u ||
+        peek_word(hal_base + 0x56cu) != 0x3c088000u ||
+        peek_word(hal_base + 0x590u) != 0x1000ffe0u ||
+        peek_word(hal_base + 0x5a0u) != 0x00064300u ||
+        peek_word(hal_base + 0xb14u) != 0x8fa80010u ||
+        peek_word(hal_base + 0xbfcu) != 0x8fa80010u ||
+        peek_word(hal_base + 0xc70u) != 0x2484ffe0u ||
+        peek_word(hal_base + 0xc7cu) != 0x2484ffe0u ||
+        peek_word(hal_base + 0xd64u) != 0x40086000u ||
+        peek_word(hal_base + 0x1510u) != 0x24030004u ||
+        peek_word(hal_base + 0x1df0u) != 0x1000ffffu)
         return m0_fail("HALSIG", hal_base, peek_word(hal_base + 0x4a0u));
     return 1;
 }
@@ -811,6 +992,7 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
     if (!extract_loader_bases(block, &nt_base, &hal_base))
         return 0;
 
+    /* ==================== Phase A: Zero-Mutation Mandatory Preflight (NT4-R11) ==================== */
     uint32_t prid;
     __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     if (prid != 0x6303u)
@@ -839,11 +1021,12 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
         peek_word(nt_base + NT4_UP_INIT_EPILOG_RVA + 4u) != (0x27bd0000u | NT4_UP_INIT_SP_ADJ) ||
         peek_word(nt_base + NT4_UP_LARGE_PAGE_RVA) != 0x8faf00a4u ||
         peek_word(nt_base + NT4_UP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u ||
-        (peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA) != 0x14200073u &&
-         peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA) != 0x10000073u) ||
+        peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA) != 0x14200073u ||
         peek_word(nt_base + NT4_UP_VIDEO_LP_BRANCH_RVA + 4u) != 0xafad0058u ||
-        (peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA) != NT4_UP_SYSLOAD_VIEW_BR_ORIG &&
-         peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA) != NT4_UP_SYSLOAD_VIEW_BR_REPL))
+        peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA) != NT4_UP_SYSLOAD_VIEW_BR_ORIG ||
+        peek_word(nt_base + NT4_UP_SYSLOAD_VIEW_BR_RVA + 4u) != 0u ||
+        peek_word(nt_base + NT4_UP_UTLB1_TMPL_RVA + 0x0cu) != 0x409ae000u ||
+        peek_word(nt_base + NT4_UP_GEN_TMPL_RVA) != 0x401a6800u)
         return m0_fail("NTSIG", nt_base, peek_word(nt_base + NT4_UP_INIT_EPILOG_RVA));
 
     if (!verify_hal8089b(hal_base))
@@ -852,9 +1035,32 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
     volatile uint32_t *ex_call = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_EX_CALL_RVA);
     const uint32_t ex_orig = 0x0c000000u | (((nt_base + NT4_UP_EX_TARGET_RVA) >> 2) & 0x03ffffffu);
     const uint32_t ex_repl = 0x0c000000u | (((uintptr_t)nt4_2f_dispatch >> 2) & 0x03ffffffu);
-    if (ex_call[-1] != 0x03c03025u || ex_call[1] != 0xafa80010u ||
-        (*ex_call != ex_orig && *ex_call != ex_repl))
+    if (ex_call[-1] != 0x03c03025u || ex_call[1] != 0xafa80010u || *ex_call != ex_orig)
         return m0_fail("EXCALL", *ex_call, ex_orig);
+
+    const uint32_t ioinit_target = nt_base + NT4_UP_IO_INIT_SYSTEM_RVA;
+    const uint32_t expected_ioinit_jal = 0x0c000000u | ((ioinit_target >> 2) & 0x03ffffffu);
+    if (peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA) != expected_ioinit_jal ||
+        peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA + 4u) != 0x8fa40248u ||
+        (peek_word(nt_base + NT4_UP_MI_RESERVE_PTES_RVA) >> 16) != 0x27bdu ||
+        (peek_word(nt_base + NT4_UP_MI_RELEASE_PTES_RVA) >> 16) != 0x27bdu)
+        return m0_fail("PREIO", peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA), expected_ioinit_jal);
+
+    const uint32_t append_target = nt_base + NT4_UP_RTL_APPEND_USTR_RVA;
+    const uint32_t expected_jal = 0x0c000000u | ((append_target >> 2) & 0x03ffffffu);
+    if (peek_word(nt_base + NT4_UP_PHASE1_SM712_RVA) != expected_jal ||
+        peek_word(nt_base + NT4_UP_PHASE1_SM712_RVA + 4u) != 0x24840030u)
+        return m0_fail("PH1", peek_word(nt_base + NT4_UP_PHASE1_SM712_RVA), expected_jal);
+
+    if (peek_word(nt_base + NT4_UP_MMLOCKED_K0_BR_RVA) != NT4_UP_MMLOCKED_K0_BR_ORIG ||
+        peek_word(nt_base + NT4_UP_MMLOCKED_K0_BR_RVA + 4u) != 0x0061082bu ||
+        peek_word(nt_base + NT4_UP_HYPERSPACE_K0_BR_RVA) != NT4_UP_HYPERSPACE_K0_BR_ORIG ||
+        peek_word(nt_base + NT4_UP_HYPERSPACE_K0_BR_RVA + 4u) != 0x0201082bu ||
+        peek_word(nt_base + NT4_UP_POOL_K0_PFN_RVA) != 0x3c048000u ||
+        peek_word(nt_base + NT4_UP_POOL_K0_PFN_RVA + 4u) != NT4_UP_POOL_K0_PFN_W1)
+        return m0_fail("V01", peek_word(nt_base + NT4_UP_MMLOCKED_K0_BR_RVA), NT4_UP_MMLOCKED_K0_BR_ORIG);
+
+    /* ==================== Phase B: Commit All Mandatory Patches ==================== */
     nt4_ex_dispatch_target = nt_base + NT4_UP_EX_TARGET_RVA;
     *ex_call = ex_repl;
     sync_native_code(ex_call, false);
@@ -900,6 +1106,24 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
                       0x08000000u | (((uintptr_t)r14_clean_ip3 >> 2) & 0x03ffffffu),
                       PMON_SAFE_NOP);
 
+    /* NT4-V01: In M3 cached mode, route MmMapLockedPages & MiMapPageInHyperSpace 1-page KSEG0
+     * shortcuts through coherent SystemPteSpace / HyperSpace TLB PTEs and reclaim stale PFN bits
+     * in MiAllocatePoolPages so live CCA=2 aliases never diverge from KSEG0 CCA=3 accesses. */
+    if (m3_cache_mode) {
+        volatile uint32_t *mml_br = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_MMLOCKED_K0_BR_RVA);
+        *mml_br = NT4_UP_MMLOCKED_K0_BR_REPL;
+        sync_native_code(mml_br, false);
+
+        volatile uint32_t *hs_br = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_HYPERSPACE_K0_BR_RVA);
+        *hs_br = NT4_UP_HYPERSPACE_K0_BR_REPL;
+        sync_native_code(hs_br, false);
+
+        r14_pool_kseg0_resume = nt_base + NT4_UP_POOL_K0_PFN_RVA + 8u;
+        set_native_vector(nt_base + NT4_UP_POOL_K0_PFN_RVA,
+                          0x08000000u | (((uintptr_t)nt4_pool_kseg0_reclaim_up >> 2) & 0x03ffffffu),
+                          PMON_SAFE_NOP);
+    }
+
     for (unsigned i = 0; i < sizeof(nt4_up_safe_nop_rvas) / sizeof(nt4_up_safe_nop_rvas[0]); ++i) {
         volatile uint32_t *site = (volatile uint32_t *)(uintptr_t)(nt_base + nt4_up_safe_nop_rvas[i]);
         if (*site == 0u) {
@@ -908,21 +1132,15 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
         }
     }
 
-    const uint32_t ioinit_target = nt_base + NT4_UP_IO_INIT_SYSTEM_RVA;
-    const uint32_t expected_ioinit_jal = 0x0c000000u | ((ioinit_target >> 2) & 0x03ffffffu);
-    if (peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA) == expected_ioinit_jal &&
-        peek_word(nt_base + NT4_UP_PRE_IOINIT_RVA + 4u) == 0x8fa40248u) {
-        r14_io_init_system = ioinit_target;
+    r14_io_init_system = ioinit_target;
+    {
         volatile uint32_t *io_call = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_PRE_IOINIT_RVA);
         *io_call = 0x0c000000u | (((uintptr_t)nt4_pre_ioinit_tramp >> 2) & 0x03ffffffu);
         sync_native_code(io_call, false);
     }
 
-    const uint32_t append_target = nt_base + NT4_UP_RTL_APPEND_USTR_RVA;
-    const uint32_t expected_jal = 0x0c000000u | ((append_target >> 2) & 0x03ffffffu);
-    if (peek_word(nt_base + NT4_UP_PHASE1_SM712_RVA) == expected_jal &&
-        peek_word(nt_base + NT4_UP_PHASE1_SM712_RVA + 4u) == 0x24840030u) {
-        r14_rtl_append_unicode = append_target;
+    r14_rtl_append_unicode = append_target;
+    {
         volatile uint32_t *p1_call = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_UP_PHASE1_SM712_RVA);
         *p1_call = 0x0c000000u | (((uintptr_t)nt4_phase1_sm712_tramp >> 2) & 0x03ffffffu);
         sync_native_code(p1_call, false);
@@ -930,6 +1148,7 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
 
     hook_common_hal(hal_base);
     m0_diag_set_bases(nt_base, hal_base);
+    /* Optional diagnostic banner hook (non-essential to kernel memory/execution safety). */
     if (peek_word(nt_base + NT4_UP_BUGCHECK_RVA) == NT4_UP_BUGCHECK_W0 &&
         peek_word(nt_base + NT4_UP_BUGCHECK_RVA + 4u) == NT4_UP_BUGCHECK_W1) {
         m0_bugcheck_resume = nt_base + NT4_UP_BUGCHECK_RVA + 8u;
@@ -949,6 +1168,7 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
     if (!extract_loader_bases(block, &nt_base, &hal_base))
         return 0;
 
+    /* ==================== Phase A: Zero-Mutation Mandatory Preflight (NT4-R11) ==================== */
     uint32_t prid;
     __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     if (prid != 0x6303u)
@@ -977,9 +1197,10 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
         peek_word(nt_base + NT4_MP_INIT_EPILOG_RVA + 4u) != (0x27bd0000u | NT4_MP_INIT_SP_ADJ) ||
         peek_word(nt_base + NT4_MP_LARGE_PAGE_RVA) != 0x8faf00a4u ||
         peek_word(nt_base + NT4_MP_LARGE_PAGE_RVA + 4u) != 0x8fa50084u ||
-        (peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA) != 0x14200073u &&
-         peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA) != 0x10000073u) ||
-        peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA + 4u) != 0xafad0058u)
+        peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA) != 0x14200073u ||
+        peek_word(nt_base + NT4_MP_VIDEO_LP_BRANCH_RVA + 4u) != 0xafad0058u ||
+        peek_word(nt_base + NT4_MP_UTLB1_TMPL_RVA + 0x1cu) != 0x409ae000u ||
+        peek_word(nt_base + NT4_MP_GEN_TMPL_RVA) != 0x401a6800u)
         return m0_fail("SNTS", nt_base, peek_word(nt_base + NT4_MP_INIT_EPILOG_RVA));
 
     if (!verify_hal8089b(hal_base))
@@ -988,9 +1209,18 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
     volatile uint32_t *ex_call = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_MP_EX_CALL_RVA);
     const uint32_t ex_orig = 0x0c000000u | (((nt_base + NT4_MP_EX_TARGET_RVA) >> 2) & 0x03ffffffu);
     const uint32_t ex_repl = 0x0c000000u | (((uintptr_t)nt4_2f_dispatch >> 2) & 0x03ffffffu);
-    if (ex_call[-1] != 0x03c03025u || ex_call[1] != 0xafa80010u ||
-        (*ex_call != ex_orig && *ex_call != ex_repl))
+    if (ex_call[-1] != 0x03c03025u || ex_call[1] != 0xafa80010u || *ex_call != ex_orig)
         return m0_fail("SEXC", *ex_call, ex_orig);
+
+    if (peek_word(nt_base + NT4_MP_MMLOCKED_K0_BR_RVA) != NT4_MP_MMLOCKED_K0_BR_ORIG ||
+        peek_word(nt_base + NT4_MP_MMLOCKED_K0_BR_RVA + 4u) != 0x0061082bu ||
+        peek_word(nt_base + NT4_MP_HYPERSPACE_K0_BR_RVA) != NT4_MP_HYPERSPACE_K0_BR_ORIG ||
+        peek_word(nt_base + NT4_MP_HYPERSPACE_K0_BR_RVA + 4u) != 0x0201082bu ||
+        peek_word(nt_base + NT4_MP_POOL_K0_PFN_RVA) != 0x3c048000u ||
+        peek_word(nt_base + NT4_MP_POOL_K0_PFN_RVA + 4u) != NT4_MP_POOL_K0_PFN_W1)
+        return m0_fail("SV01", peek_word(nt_base + NT4_MP_MMLOCKED_K0_BR_RVA), NT4_MP_MMLOCKED_K0_BR_ORIG);
+
+    /* ==================== Phase B: Commit All Mandatory Patches ==================== */
     nt4_ex_dispatch_target = nt_base + NT4_MP_EX_TARGET_RVA;
     *ex_call = ex_repl;
     sync_native_code(ex_call, false);
@@ -1031,6 +1261,21 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
         sync_native_code(v_lp, false);
     }
 
+    if (m3_cache_mode) {
+        volatile uint32_t *mml_br = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_MP_MMLOCKED_K0_BR_RVA);
+        *mml_br = NT4_MP_MMLOCKED_K0_BR_REPL;
+        sync_native_code(mml_br, false);
+
+        volatile uint32_t *hs_br = (volatile uint32_t *)(uintptr_t)(nt_base + NT4_MP_HYPERSPACE_K0_BR_RVA);
+        *hs_br = NT4_MP_HYPERSPACE_K0_BR_REPL;
+        sync_native_code(hs_br, false);
+
+        r14_pool_kseg0_resume = nt_base + NT4_MP_POOL_K0_PFN_RVA + 8u;
+        set_native_vector(nt_base + NT4_MP_POOL_K0_PFN_RVA,
+                          0x08000000u | (((uintptr_t)nt4_pool_kseg0_reclaim_mp >> 2) & 0x03ffffffu),
+                          PMON_SAFE_NOP);
+    }
+
     for (unsigned i = 0; i < sizeof(nt4_mp_safe_nop_rvas) / sizeof(nt4_mp_safe_nop_rvas[0]); ++i) {
         volatile uint32_t *site = (volatile uint32_t *)(uintptr_t)(nt_base + nt4_mp_safe_nop_rvas[i]);
         if (*site == 0u) {
@@ -1041,6 +1286,7 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
 
     hook_common_hal(hal_base);
     m0_diag_set_bases(nt_base, hal_base);
+    /* Optional diagnostic banner hook (non-essential to kernel memory/execution safety). */
     if (peek_word(nt_base + NT4_MP_BUGCHECK_RVA) == NT4_MP_BUGCHECK_W0 &&
         peek_word(nt_base + NT4_MP_BUGCHECK_RVA + 4u) == NT4_MP_BUGCHECK_W1) {
         m0_bugcheck_resume = nt_base + NT4_MP_BUGCHECK_RVA + 8u;

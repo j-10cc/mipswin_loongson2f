@@ -594,11 +594,67 @@ static u32 r8187_ccmp_encrypt(const u8 tk[16], const u8 *hdr80211, u32 hdr_len,
     return plen + 16u;
 }
 
+/* ============================================================================
+ * 5b. 48-bit Replay Counter (PN / TSC) Helpers
+ * ============================================================================ */
+typedef struct {
+    u8  initialized;
+    u8  pad0;
+    u16 hi16;
+    u32 lo32;
+} WIFI_PN48;
+
+static inline u32 rd_be32(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static inline int wifi_pn48_is_newer(u16 cand_hi, u32 cand_lo, const WIFI_PN48 *ref)
+{
+    if (!ref->initialized)
+        return 1;
+    if (cand_hi != ref->hi16)
+        return (cand_hi > ref->hi16) ? 1 : 0;
+    return (cand_lo > ref->lo32) ? 1 : 0;
+}
+
+static inline void wifi_pn48_commit(WIFI_PN48 *ref, u16 cand_hi, u32 cand_lo)
+{
+    ref->initialized = 1u;
+    ref->hi16 = cand_hi;
+    ref->lo32 = cand_lo;
+}
+
+static inline int r8187_ccmp_extract_pn(const u8 *in, u32 in_len, u8 *key_id_out,
+                                        u16 *pn_hi_out, u32 *pn_lo_out)
+{
+    if (in_len < 16u || in[2] != 0u || !(in[3] & 0x20u))
+        return 0;
+    if (key_id_out)
+        *key_id_out = (u8)((in[3] >> 6) & 3u);
+    *pn_lo_out = (u32)in[0] | ((u32)in[1] << 8) | ((u32)in[4] << 16) | ((u32)in[5] << 24);
+    *pn_hi_out = (u16)in[6] | ((u16)in[7] << 8);
+    return 1;
+}
+
+static inline int r8187_tkip_extract_tsc(const u8 *in, u32 in_len, u8 *key_id_out,
+                                         u16 *tsc_hi_out, u32 *tsc_lo_out)
+{
+    if (in_len < 20u || !(in[3] & 0x20u))
+        return 0;
+    if (key_id_out)
+        *key_id_out = (u8)((in[3] >> 6) & 3u);
+    /* Extended IV: [TSC1, WEPSeed, TSC0, (KeyID<<6)|ExtIV, TSC2, TSC3, TSC4, TSC5] */
+    *tsc_lo_out = (u32)in[2] | ((u32)in[0] << 8) | ((u32)in[4] << 16) | ((u32)in[5] << 24);
+    *tsc_hi_out = (u16)in[6] | ((u16)in[7] << 8);
+    return 1;
+}
+
 /* Decrypts in[in_len] ([8B CCMP hdr | ciphertext | 8B MIC]) into out[in_len - 16]; returns 0 on MIC error */
 static u32 r8187_ccmp_decrypt(const u8 tk[16], const u8 *hdr80211, u32 hdr_len,
                               const u8 *in, u32 in_len, u8 *out)
 {
-    if (in_len < 16u || !(in[3] & 0x20u)) return 0u;
+    if (in_len < 16u || in[2] != 0u || !(in[3] & 0x20u)) return 0u;
     u32 plen = in_len - 16u;
 
     AES128_CTX ctx;
@@ -646,11 +702,15 @@ static u32 r8187_ccmp_decrypt(const u8 tk[16], const u8 *hdr80211, u32 hdr_len,
     u8 diff = 0u;
     for (u32 k = 0u; k < 8u; ++k)
         diff |= (in[8u + plen + k] ^ (x[k] ^ s0[k]));
-    return (diff == 0u) ? plen : 0u;
+    if (diff != 0u) {
+        c_mem_zero(out, plen);
+        return 0u;
+    }
+    return plen;
 }
 
 /* ============================================================================
- * 6. TKIP Group (Broadcast/Multicast) RX Decrypt Fallback (Mixed WPA/WPA2 APs)
+ * 6. TKIP Group (Broadcast/Multicast) RX Decrypt + IEEE 802.11i Michael MIC
  * ============================================================================ */
 static const u16 g_tkip_sbox[256] = {
     0xC6A5,0xF884,0xEE99,0xF68D,0xFF0D,0xD6BD,0xDEB1,0x9154,0x6050,0x0203,0xCEA9,0x567D,0xE719,0xB562,0x4DE6,0xEC9A,
@@ -673,10 +733,65 @@ static const u16 g_tkip_sbox[256] = {
 static inline u16 tkip_s(u16 v) { return g_tkip_sbox[v & 0xffu] ^ ((g_tkip_sbox[v >> 8] >> 8) | (g_tkip_sbox[v >> 8] << 8)); }
 static inline u16 ror16_1(u16 v) { return (u16)((v >> 1) | (v << 15)); }
 
-static u32 r8187_tkip_decrypt_group(const u8 gtk[16], const u8 ta[6], const u8 *in, u32 in_len, u8 *out)
+static inline void michael_block(u32 *l_io, u32 *r_io, u32 m)
 {
+    u32 l = *l_io ^ m;
+    u32 r = *r_io;
+    r ^= (l << 17) | (l >> 15);
+    l += r;
+    r ^= ((l & 0x00ff00ffu) << 8) | ((l & 0xff00ff00u) >> 8);
+    l += r;
+    r ^= (l << 3) | (l >> 29);
+    l += r;
+    r ^= (l >> 2) | (l << 30);
+    l += r;
+    *l_io = l;
+    *r_io = r;
+}
+
+static void r8187_michael_mic(const u8 mic_key[8], const u8 da[6], const u8 sa[6], u8 prio,
+                              const u8 *msdu, u32 msdu_len, u8 mic_out[8])
+{
+    u32 l = rd_le32(mic_key + 0u);
+    u32 r = rd_le32(mic_key + 4u);
+
+    /* 16-byte Michael pseudo-header: DA[6] | SA[6] | Priority(1) | 0(3) */
+    michael_block(&l, &r, rd_le32(da + 0u));
+    michael_block(&l, &r, (u32)da[4] | ((u32)da[5] << 8) | ((u32)sa[0] << 16) | ((u32)sa[1] << 24));
+    michael_block(&l, &r, rd_le32(sa + 2u));
+    michael_block(&l, &r, (u32)(prio & 0x0fu));
+
+    u32 full = msdu_len & ~3u;
+    for (u32 off = 0u; off < full; off += 4u)
+        michael_block(&l, &r, rd_le32(msdu + off));
+
+    u32 rem = msdu_len & 3u;
+    u32 last = 0u;
+    for (u32 k = 0u; k < rem; ++k)
+        last |= (u32)msdu[full + k] << (k * 8u);
+    last |= 0x5au << (rem * 8u);
+    michael_block(&l, &r, last);
+    michael_block(&l, &r, 0u);
+
+    wr_le32(mic_out + 0u, l);
+    wr_le32(mic_out + 4u, r);
+}
+
+/* Decrypts Downlink Group TKIP MPDU using GTK[0..15] (EK) and verifies Michael MIC using
+ * GTK[16..23] (Authenticator Tx / Supplicant Rx Michael key per IEEE 802.11i 8.5.2). */
+static u32 r8187_tkip_decrypt_group(const u8 gtk[32], const u8 *hdr80211, u32 hdr_len,
+                                    const u8 *in, u32 in_len, u8 *out, u8 *mic_failed_out)
+{
+    if (mic_failed_out)
+        *mic_failed_out = 0u;
     /* [TSC1, WEPSeed, TSC0, (KeyID<<6)|ExtIV, TSC2, TSC3, TSC4, TSC5 | RC4(MSDU + 8B Michael + 4B ICV)] */
-    if (in_len < 20u || !(in[3] & 0x20u)) return 0u;
+    if (in_len < 20u || hdr_len < 24u || !(in[3] & 0x20u)) return 0u;
+    const u8 *da = hdr80211 + 4u;
+    const u8 *ta = hdr80211 + 10u;
+    const u8 *sa = hdr80211 + 16u;
+    u16 fc = rd_le16(hdr80211);
+    u8 prio = ((fc & 0x008cu) == 0x0088u && hdr_len >= 26u) ? (hdr80211[24] & 0x0fu) : 0u;
+
     u16 iv16 = (u16)in[2] | ((u16)in[0] << 8);
     u32 iv32 = rd_le32(in + 4u);
 
@@ -718,9 +833,24 @@ static u32 r8187_tkip_decrypt_group(const u8 gtk[16], const u8 ta[6], const u8 *
     r8187_rc4_crypt(rc4key, 16u, out, body);
     u32 no_icv = body - 4u;
     u32 want = rd_le32(out + no_icv);
-    if (r8187_crc32(out, no_icv) != want || no_icv < 8u)
+    if (r8187_crc32(out, no_icv) != want || no_icv < 8u) {
+        c_mem_zero(out, body);
         return 0u;
-    return no_icv - 8u; /* strip 8-byte Michael MIC */
+    }
+
+    u32 msdu_len = no_icv - 8u;
+    u8 calc_mic[8];
+    r8187_michael_mic(gtk + 16u, da, sa, prio, out, msdu_len, calc_mic);
+    u8 diff = 0u;
+    for (u32 k = 0u; k < 8u; ++k)
+        diff |= (out[msdu_len + k] ^ calc_mic[k]);
+    if (diff != 0u) {
+        c_mem_zero(out, body);
+        if (mic_failed_out)
+            *mic_failed_out = 1u;
+        return 0u;
+    }
+    return msdu_len;
 }
 
 #endif /* RTL8187B_CRYPTO_H */

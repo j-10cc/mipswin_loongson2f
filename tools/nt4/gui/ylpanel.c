@@ -1989,18 +1989,21 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         if (h != INVALID_HANDLE_VALUE) {
             if (yl_flush_slot_volume(h, g_cur_slot) < 0) {
                 CloseHandle(h);
-                set_status_bar(LTXT(u"Cache flush failed; close open files on the drive before ejecting.",
-                                    u"卷缓存刷写失败，请先关闭占用的文件后再弹出。"));
+                set_status_bar(LTXT(u"Cache flush failed; close open files or check media before ejecting.",
+                                    u"卷缓存刷写失败，请检查介质或关闭占用的文件后再弹出。"));
                 return;
             }
             DWORD sl = g_cur_slot, ret = 0u;
-            DeviceIoControl(h, IOCTL_USB8089_EJECT_SLOT, &sl, 4u, 0, 0u, &ret, 0);
+            BOOL ej_ok = DeviceIoControl(h, IOCTL_USB8089_EJECT_SLOT, &sl, 4u, 0, 0u, &ret, 0);
             CloseHandle(h);
             query_usb_all();
             refresh_slot_combo();
             refresh_rem_dir();
-            set_status_bar(LTXT(u"Storage slot safely ejected (Explorer icon removed automatically).",
-                                u"已安全弹出存储槽位（桌面盘符图标已自动移除）。"));
+            set_status_bar(ej_ok
+                           ? LTXT(u"Storage slot safely ejected (Explorer icon removed automatically).",
+                                  u"已安全弹出存储槽位（桌面盘符图标已自动移除）。")
+                           : LTXT(u"Device cache sync failed; eject aborted to prevent data loss.",
+                                  u"设备级缓存落盘失败，已中止安全弹出以防丢失数据。"));
             InvalidateRect(hwnd, 0, 0);
         }
         return;
@@ -2118,8 +2121,14 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             dst16[1] = ':'; dst16[2] = '\\'; dst16[3] = 0u;
             yl_wcat(dst16, g_loc_items[(DWORD)sel].name, 260u);
             ok = CopyFileW(src, dst16, 0);
-            HANDLE h = open_drv("\\\\.\\USB8089");
-            if (h != INVALID_HANDLE_VALUE) { yl_flush_slot_volume(h, g_cur_slot); CloseHandle(h); }
+            if (ok) {
+                HANDLE h = open_drv("\\\\.\\USB8089");
+                if (h != INVALID_HANDLE_VALUE) {
+                    if (yl_flush_slot_volume(h, g_cur_slot) < 0)
+                        ok = 0u;
+                    CloseHandle(h);
+                }
+            }
         } else {
             char leaf_a[128];
             yl_zero(leaf_a, sizeof(leaf_a));

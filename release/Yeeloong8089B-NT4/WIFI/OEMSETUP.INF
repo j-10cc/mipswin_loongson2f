@@ -499,7 +499,7 @@ STF_PLATFORM = Mips
 [Files-Inf]
 2,	oemsetup.inf,	 SIZE=1000,	RENAME=$(!UG_Filename)
 [Files-RTL8187B]
-1,RTL8187B.SYS , SIZE=165376
+1,RTL8187B.SYS , SIZE=174592
 [Files-Tools]
 1,WIFICTL.EXE , SIZE=20992
 [LanguagesSupported]

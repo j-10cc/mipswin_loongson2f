@@ -36,6 +36,9 @@ typedef void    *HANDLE, *PVOID;
 #define IOCTL_USB8089_GET_SLOTS    0x8000241Cu
 #define IOCTL_USB8089_GET_HID_INFO 0x80002420u
 #define IOCTL_USB8089_DIAG_CTRL    0x80002424u
+#define IOCTL_USB8089_FLUSH_SLOT   0x8000242Cu
+#define IOCTL_USB8089_VOL_LOCK     0x80002430u
+#define IOCTL_USB8089_VOL_UNLOCK   0x80002434u
 
 #define USB8089_MAX_HCS      6u
 #define USB8089_MAX_DEVS     16u
@@ -63,6 +66,7 @@ typedef struct {
 typedef struct {
     ULONG slot_index, dev_present, media_present, write_protected, removable;
     ULONG total_sectors, part_start_lba, part_sectors, part_type, vid_pid;
+    ULONG media_id;
     char  vendor_prod[28];
 } USB8089_SLOT_INFO;
 
@@ -102,8 +106,16 @@ typedef struct {
 } USB_M0_DIAG_SHARED;
 
 typedef struct {
-    ULONG slot_index, use_raw_disk, start_lba, sector_count;
+    ULONG slot_index, use_raw_disk, start_lba, sector_count, media_id;
 } USB8089_RAW_IO_HDR;
+
+typedef struct {
+    ULONG slot_index, timeout_ms;
+} USB8089_VOL_LOCK_REQ;
+
+typedef struct {
+    ULONG slot_index, media_id;
+} USB8089_FLUSH_REQ;
 
 extern HANDLE GetStdHandle(DWORD nStdHandle);
 extern BOOL   WriteFile(HANDLE h, const void *buf, DWORD len, DWORD *written, PVOID ovl);
@@ -201,6 +213,7 @@ static DWORD split_args(char *cmd, char *argv[], DWORD max_args)
  * ============================================================================ */
 typedef struct {
     DWORD slot;
+    DWORD media_id;
     DWORD is_fat32;
     DWORD sec_per_clus;
     DWORD rsvd_secs;
@@ -217,10 +230,11 @@ static BYTE g_io_buf[sizeof(USB8089_RAW_IO_HDR) + 32768u];
 static BYTE g_clus_buf[32768u];
 static BYTE g_fat_sec_buf[512u];
 static DWORD g_fat_cached_lba = 0xffffffffu;
+static DWORD g_bound_mid      = 0u;
 
 static BOOL raw_read_secs(DWORD slot, DWORD lba, DWORD count, void *out)
 {
-    USB8089_RAW_IO_HDR hdr = { slot, 0u, lba, count };
+    USB8089_RAW_IO_HDR hdr = { slot, 0u, lba, count, g_bound_mid };
     DWORD ret = 0u;
     return DeviceIoControl(g_drv, IOCTL_USB8089_RAW_READ, &hdr, sizeof(hdr),
                            out, count * 512u, &ret, 0) && ret == count * 512u;
@@ -228,16 +242,22 @@ static BOOL raw_read_secs(DWORD slot, DWORD lba, DWORD count, void *out)
 
 static BOOL raw_write_secs(DWORD slot, DWORD lba, DWORD count, const void *in_data)
 {
+    if (g_bound_mid == 0u)
+        return 0u;
+    g_fat_cached_lba = 0xffffffffu;
     USB8089_RAW_IO_HDR *hdr = (USB8089_RAW_IO_HDR *)g_io_buf;
     hdr->slot_index   = slot;
     hdr->use_raw_disk = 0u;
     hdr->start_lba    = lba;
     hdr->sector_count = count;
+    hdr->media_id     = g_bound_mid;
     mem_copy(g_io_buf + sizeof(USB8089_RAW_IO_HDR), in_data, count * 512u);
     DWORD ret = 0u;
-    return DeviceIoControl(g_drv, IOCTL_USB8089_RAW_WRITE,
-                           g_io_buf, sizeof(USB8089_RAW_IO_HDR) + count * 512u,
-                           0, 0u, &ret, 0);
+    BOOL ok = DeviceIoControl(g_drv, IOCTL_USB8089_RAW_WRITE,
+                              g_io_buf, sizeof(USB8089_RAW_IO_HDR) + count * 512u,
+                              0, 0u, &ret, 0);
+    g_fat_cached_lba = 0xffffffffu;
+    return ok;
 }
 
 static WORD rd16(const BYTE *p) { return (WORD)(p[0] | ((WORD)p[1] << 8)); }
@@ -245,15 +265,18 @@ static DWORD rd32(const BYTE *p) { return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((D
 static void wr16(BYTE *p, WORD v) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); }
 static void wr32(BYTE *p, DWORD v) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); p[2] = (BYTE)(v >> 16); p[3] = (BYTE)(v >> 24); }
 
-static BOOL fat_mount(DWORD slot, FAT_VOL *v)
+static BOOL fat_mount_bound(DWORD slot, DWORD mid, FAT_VOL *v)
 {
     BYTE bpb[512];
+    g_fat_cached_lba = 0xffffffffu;
+    g_bound_mid      = mid;
     if (!raw_read_secs(slot, 0u, 1u, bpb)) return 0;
     if (bpb[510] != 0x55u || bpb[511] != 0xAAu || rd16(&bpb[11]) != 512u)
         return 0;
 
     mem_zero(v, sizeof(*v));
     v->slot         = slot;
+    v->media_id     = mid;
     v->sec_per_clus = bpb[13];
     v->rsvd_secs    = rd16(&bpb[14]);
     v->num_fats     = bpb[16];
@@ -276,6 +299,19 @@ static BOOL fat_mount(DWORD slot, FAT_VOL *v)
     v->root_clus      = v->is_fat32 ? rd32(&bpb[44]) : 0u;
     g_fat_cached_lba  = 0xffffffffu;
     return 1u;
+}
+
+static BOOL fat_mount(DWORD slot, FAT_VOL *v)
+{
+    USB8089_SLOT_INFO slots[USB8089_MAX_SLOTS];
+    DWORD ret = 0u, mid = 0u;
+    mem_zero(slots, sizeof(slots));
+    if (slot < USB8089_MAX_SLOTS &&
+        DeviceIoControl(g_drv, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0) &&
+        ret >= sizeof(slots)) {
+        mid = slots[slot].media_id;
+    }
+    return fat_mount_bound(slot, mid, v);
 }
 
 static DWORD fat_clus_to_lba(const FAT_VOL *v, DWORD clus)
@@ -571,6 +607,26 @@ static int cmd_pull(DWORD slot, const char *rem_path, const char *loc_path)
     return 0;
 }
 
+static void fat_free_chain(const FAT_VOL *v, DWORD start_clus)
+{
+    DWORD c = start_clus, guard = 0u;
+    while (c >= 2u && c < 0x0ffffff8u && guard++ <= v->total_clus) {
+        DWORD nxt = fat_next_clus(v, c);
+        if (!fat_set_clus(v, c, 0u))
+            break;
+        if (nxt == 0u || nxt >= 0x0ffffff8u)
+            break;
+        c = nxt;
+    }
+}
+
+static void unlock_slot_tx(DWORD slot)
+{
+    DWORD ret = 0u;
+    g_bound_mid = 0u;
+    (void)DeviceIoControl(g_drv, IOCTL_USB8089_VOL_UNLOCK, &slot, 4u, 0, 0u, &ret, 0);
+}
+
 static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
 {
     HANDLE hf = CreateFileA(loc_path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -580,9 +636,20 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
     }
     DWORD fsize = GetFileSize(hf, 0);
 
-    FAT_VOL v;
-    if (!fat_mount(slot, &v)) {
+    DWORD locked_mid = 0u, lret = 0u;
+    USB8089_VOL_LOCK_REQ lreq = { slot, 15000u };
+    if (!DeviceIoControl(g_drv, IOCTL_USB8089_VOL_LOCK, &lreq, sizeof(lreq),
+                         &locked_mid, sizeof(locked_mid), &lret, 0) ||
+        lret < 4u || locked_mid == 0u) {
         CloseHandle(hf);
+        puts_s("ERROR: Cannot acquire exclusive volume lock on slot.\r\n");
+        return 3;
+    }
+
+    FAT_VOL v;
+    if (!fat_mount_bound(slot, locked_mid, &v)) {
+        CloseHandle(hf);
+        unlock_slot_tx(slot);
         puts_s("ERROR: Cannot mount FAT volume on slot.\r\n");
         return 3;
     }
@@ -592,23 +659,14 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
     FAT_DIRENT existing;
     mem_zero(&existing, sizeof(existing));
     BOOL exists = fat_resolve_path(&v, rem_path, &parent_clus, &leaf, &existing);
-    if (!leaf || !leaf[0]) {
+    if (!leaf || !leaf[0] || (exists && (existing.attr & 0x10u))) {
         CloseHandle(hf);
+        unlock_slot_tx(slot);
         puts_s("ERROR: Invalid destination filename.\r\n");
         return 4;
     }
 
-    /* Free old cluster chain if overwriting */
-    if (exists && !(existing.attr & 0x10u)) {
-        DWORD c = existing.first_clus;
-        while (c >= 2u && c < 0x0ffffff8u) {
-            DWORD nxt = fat_next_clus(&v, c);
-            fat_set_clus(&v, c, 0u);
-            c = nxt;
-        }
-    }
-
-    /* Allocate and write clusters */
+    /* Allocate and write new cluster chain FIRST before modifying existing directory entry */
     DWORD first_clus = 0u, prev_clus = 0u;
     DWORD rem = fsize;
     DWORD clus_bytes = v.sec_per_clus * 512u;
@@ -616,19 +674,30 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
         DWORD nc = fat_alloc_clus(&v);
         if (!nc) {
             CloseHandle(hf);
-            puts_s("ERROR: Disk full on USB/SD volume.\r\n");
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
+            puts_s("ERROR: Disk full or media changed during allocation.\r\n");
             return 5;
         }
         if (!first_clus) first_clus = nc;
-        if (prev_clus)   fat_set_clus(&v, prev_clus, nc);
+        if (prev_clus && !fat_set_clus(&v, prev_clus, nc)) {
+            fat_set_clus(&v, nc, 0u);
+            CloseHandle(hf);
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
+            puts_s("ERROR: FAT link write failed.\r\n");
+            return 5;
+        }
         prev_clus = nc;
 
         mem_zero(g_clus_buf, clus_bytes);
         DWORD to_rd = (rem > clus_bytes) ? clus_bytes : rem;
         DWORD rd = 0u;
-        ReadFile(hf, g_clus_buf, to_rd, &rd, 0);
-        if (!raw_write_secs(slot, fat_clus_to_lba(&v, nc), v.sec_per_clus, g_clus_buf)) {
+        if (!ReadFile(hf, g_clus_buf, to_rd, &rd, 0) || rd != to_rd ||
+            !raw_write_secs(slot, fat_clus_to_lba(&v, nc), v.sec_per_clus, g_clus_buf)) {
             CloseHandle(hf);
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
             puts_s("ERROR: USB write error during push.\r\n");
             return 6;
         }
@@ -639,12 +708,22 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
     /* Update existing directory entry or find free 32-byte slot in parent_clus */
     BYTE sec[512];
     if (exists) {
-        if (!raw_read_secs(slot, existing.dir_lba, 1u, sec)) return 7;
+        if (!raw_read_secs(slot, existing.dir_lba, 1u, sec)) {
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
+            return 7;
+        }
         BYTE *de = &sec[existing.dir_off];
         wr16(&de[20], (WORD)(first_clus >> 16));
         wr16(&de[26], (WORD)(first_clus & 0xffffu));
         wr32(&de[28], fsize);
-        if (!raw_write_secs(slot, existing.dir_lba, 1u, sec)) return 7;
+        if (!raw_write_secs(slot, existing.dir_lba, 1u, sec)) {
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
+            return 7;
+        }
+        if (existing.first_clus >= 2u && existing.first_clus != first_clus)
+            fat_free_chain(&v, existing.first_clus);
     } else {
         BYTE n83[11];
         make_83_name(leaf, n83);
@@ -661,7 +740,11 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
                 secs = v.sec_per_clus;
             }
             for (DWORD s = 0u; s < secs && !placed; ++s) {
-                if (!raw_read_secs(slot, lba + s, 1u, sec)) break;
+                if (!raw_read_secs(slot, lba + s, 1u, sec)) {
+                    fat_free_chain(&v, first_clus);
+                    unlock_slot_tx(slot);
+                    return 7;
+                }
                 for (DWORD off = 0u; off < 512u; off += 32u) {
                     if (sec[off] == 0x00u || sec[off] == 0xE5u) {
                         BYTE was_end = (sec[off] == 0x00u) ? 1u : 0u;
@@ -673,7 +756,11 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
                         wr32(&sec[off + 28u], fsize);
                         if (was_end && off + 32u < 512u)
                             sec[off + 32u] = 0x00u;
-                        raw_write_secs(slot, lba + s, 1u, sec);
+                        if (!raw_write_secs(slot, lba + s, 1u, sec)) {
+                            fat_free_chain(&v, first_clus);
+                            unlock_slot_tx(slot);
+                            return 7;
+                        }
                         placed = 1u;
                         break;
                     }
@@ -684,18 +771,31 @@ static int cmd_push(const char *loc_path, DWORD slot, const char *rem_path)
                 if (nxt >= 0x0ffffff8u) {
                     nxt = fat_alloc_clus(&v);
                     if (!nxt) break;
-                    fat_set_clus(&v, cur_c, nxt);
                     mem_zero(g_clus_buf, clus_bytes);
-                    raw_write_secs(slot, fat_clus_to_lba(&v, nxt), v.sec_per_clus, g_clus_buf);
+                    if (!raw_write_secs(slot, fat_clus_to_lba(&v, nxt), v.sec_per_clus, g_clus_buf) ||
+                        !fat_set_clus(&v, cur_c, nxt)) {
+                        fat_set_clus(&v, nxt, 0u);
+                        break;
+                    }
                 }
                 cur_c = nxt;
             }
         }
         if (!placed) {
+            fat_free_chain(&v, first_clus);
+            unlock_slot_tx(slot);
             puts_s("ERROR: No free directory entry slot.\r\n");
             return 8;
         }
     }
+
+    USB8089_FLUSH_REQ freq = { slot, locked_mid };
+    if (!DeviceIoControl(g_drv, IOCTL_USB8089_FLUSH_SLOT, &freq, sizeof(freq), 0, 0u, &lret, 0)) {
+        unlock_slot_tx(slot);
+        puts_s("ERROR: Device cache synchronization failed.\r\n");
+        return 9;
+    }
+    unlock_slot_tx(slot);
 
     puts_s("Pushed "); put_dec(fsize); puts_s(" bytes -> "); puts_s(rem_path); puts_s("\r\n");
     return 0;
@@ -931,26 +1031,32 @@ static void show_status(void)
     }
 }
 
-static void flush_slot_volume(DWORD sl)
+static BOOL flush_slot_volume(DWORD sl)
 {
     static const char *vols[3] = { "\\\\.\\S:", "\\\\.\\U:", "\\\\.\\V:" };
-    if (sl >= 3u) return;
+    if (sl >= 3u) return 0u;
     USB8089_SLOT_INFO slots[USB8089_MAX_SLOTS];
     DWORD ret = 0u;
-    if (!DeviceIoControl(g_drv, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0))
-        return;
-    if (!slots[sl].dev_present || !slots[sl].media_present)
-        return;
+    mem_zero(slots, sizeof(slots));
+    if (!DeviceIoControl(g_drv, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0) ||
+        ret < sizeof(slots))
+        return 0u;
+    if (!slots[sl].dev_present || !slots[sl].media_present || slots[sl].write_protected)
+        return 1u;
     DWORD pt = slots[sl].part_type;
-    if (pt == 0x0Bu || pt == 0x0Cu) /* Skip FAT32 (not mounted by NT 3.51 FASTFAT) */
-        return;
-    HANDLE hv = CreateFileA(vols[sl], GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
-                            OPEN_EXISTING, 0u, 0);
-    if (hv != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(hv);
+    if (pt != 0x0Bu && pt != 0x0Cu) {
+        HANDLE hv = CreateFileA(vols[sl], GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                                OPEN_EXISTING, 0u, 0);
+        if (hv == INVALID_HANDLE_VALUE)
+            return 0u;
+        BOOL fok = FlushFileBuffers(hv);
         CloseHandle(hv);
+        if (!fok)
+            return 0u;
     }
+    USB8089_FLUSH_REQ freq = { sl, slots[sl].media_id };
+    return DeviceIoControl(g_drv, IOCTL_USB8089_FLUSH_SLOT, &freq, sizeof(freq), 0, 0u, &ret, 0);
 }
 
 void mainCRTStartup(void)
@@ -991,15 +1097,19 @@ void mainCRTStartup(void)
         puts_s(m ? "Force-OHCI 1.1\r\n" : "Auto EHCI 2.0 + OHCI 1.1\r\n");
         show_status();
     } else if (str_eq(argv[1], "sync")) {
+        BOOL ok = 1u;
         if (argc >= 3u) {
             DWORD sl = parse_slot(argv[2]);
-            flush_slot_volume(sl);
+            ok = flush_slot_volume(sl);
         } else {
-            flush_slot_volume(0u);
-            flush_slot_volume(1u);
-            flush_slot_volume(2u);
+            ok = flush_slot_volume(0u) && flush_slot_volume(1u) && flush_slot_volume(2u);
         }
-        puts_s("Flushed removable USB volume buffers.\r\n");
+        if (ok) {
+            puts_s("Flushed removable USB volume buffers.\r\n");
+        } else {
+            puts_s("ERROR: Failed to synchronize USB volume cache.\r\n");
+            rc = 4;
+        }
     } else if (str_eq(argv[1], "rescan")) {
         DeviceIoControl(g_drv, IOCTL_USB8089_RESCAN, 0, 0u, 0, 0u, &ret, 0);
         puts_s("USB bus & storage slots rescanned.\r\n");
@@ -1009,9 +1119,11 @@ void mainCRTStartup(void)
         if (sl >= 3u) {
             puts_s("ERROR: Specify slot s, u, or v.\r\n");
             rc = 2;
+        } else if (!flush_slot_volume(sl) ||
+                   !DeviceIoControl(g_drv, IOCTL_USB8089_EJECT_SLOT, &sl, 4u, 0, 0u, &ret, 0)) {
+            puts_s("ERROR: Cache flush failed; unsafe to eject slot.\r\n");
+            rc = 4;
         } else {
-            flush_slot_volume(sl);
-            DeviceIoControl(g_drv, IOCTL_USB8089_EJECT_SLOT, &sl, 4u, 0, 0u, &ret, 0);
             puts_s("Slot ejected safely (run 'usbctl rescan' after inserting new media).\r\n");
         }
     } else if ((str_eq(argv[1], "ls") || str_eq(argv[1], "dir")) && argc >= 3u) {
