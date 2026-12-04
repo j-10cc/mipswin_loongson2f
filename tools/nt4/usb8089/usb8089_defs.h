@@ -150,7 +150,10 @@ typedef struct {
 #define IOCTL_USB8089_FLUSH_SLOT         0x8000242Cu
 #define IOCTL_USB8089_VOL_LOCK           0x80002430u
 #define IOCTL_USB8089_VOL_UNLOCK         0x80002434u
+#ifdef NT4_TEST_INJECT
 #define IOCTL_USB8089_MSC_INJECT         0x80002438u
+#endif
+#define IOCTL_USB8089_GET_COUNTERS       0x8000243Cu
 
 /* Shared Resident ELF Watchdog & CS5536 Handoff Page at KSEG1 0xa02ff000 */
 #define M0_DIAG_MAGIC_VAL                0x44494147u
@@ -418,10 +421,23 @@ typedef struct {
     ULONG media_id;        /* Optional: if non-zero, fail with STATUS_WRONG_VOLUME if media changed */
 } USB8089_FLUSH_REQ;
 
-/* Controlled test & telemetry structure for IOCTL_USB8089_MSC_INJECT */
+/* Read-only production telemetry counters for IOCTL_USB8089_GET_COUNTERS */
 typedef struct {
-    ULONG cmd;             /* 0=query only, 1=set fault rule, 2=clear fault rule, 3=simulate media swap on slot */
-    ULONG mode;            /* Fault mode: 1..3=R02 doorbell, 10..16=R04 BOT/CSW, 20..21=R05 sync cache */
+    ULONG msc_sync_count;
+    ULONG iaa_reclaim_count;
+    ULONG iaa_fallback_count;
+    ULONG periodic_reclaim_count;
+    ULONG dpc_barrier_count;
+    ULONG set_mode_quiesce_count;
+    ULONG dma_pinned_count;
+    ULONG unit_attn_abort_count;
+} USB8089_COUNTERS_OUT;
+
+#ifdef NT4_TEST_INJECT
+/* Controlled test-only structure for IOCTL_USB8089_MSC_INJECT (excluded from release SYS!) */
+typedef struct {
+    ULONG cmd;             /* 0=query, 1=set fault rule, 2=clear, 3=media swap, 4=inspect pipe state */
+    ULONG mode;            /* 1..7=HCD/Unload, 10..16=BOT/CSW, 20..21=sync, 25=UnitAttn, 26=ModeSense08 */
     ULONG param;           /* Mode-specific parameter / slot index */
     ULONG count;           /* Number of times fault triggers before auto-clearing */
     ULONG msc_sync_count;
@@ -429,6 +445,7 @@ typedef struct {
     ULONG iaa_fallback_count;
     ULONG periodic_reclaim_count;
 } USB8089_INJECT_IO;
+#endif
 
 typedef struct {
     ULONG seq;             /* Monotonic sequence incremented on U:/V: mount/unmount */
@@ -459,6 +476,7 @@ extern void     KeAcquireSpinLock(KSPIN_LOCK *SpinLock, UCHAR *OldIrql);
 extern void     KeReleaseSpinLock(KSPIN_LOCK *SpinLock, UCHAR NewIrql);
 extern void     KeInitializeDpc(PVOID Dpc, PVOID DeferredRoutine, PVOID DeferredContext);
 extern BOOLEAN  KeInsertQueueDpc(PVOID Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
+extern void     KeSetTargetProcessorDpc(PVOID Dpc, CHAR Number);
 extern void     KeInitializeTimer(PVOID Timer);
 extern BOOLEAN  KeSetTimer(PVOID Timer, LARGE_INTEGER DueTime, PVOID Dpc);
 extern BOOLEAN  KeCancelTimer(PVOID Timer);
@@ -476,6 +494,7 @@ extern NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 extern NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, PVOID ObjectType,
                                           CHAR AccessMode, PVOID *Object, PVOID HandleInformation);
 extern void     ObfDereferenceObject(PVOID Object);
+extern NTSTATUS ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, LARGE_INTEGER *Timeout);
 extern NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES_USB *ObjectAttributes);
 extern NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
                                 ULONG KeyValueInformationClass, PVOID KeyValueInformation,

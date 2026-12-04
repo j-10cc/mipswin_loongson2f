@@ -270,10 +270,16 @@ DIAG_TEXT static void m0_diag_draw_banner(uint32_t reason)
 
 DIAG_TEXT void m0_diag_early_init(void)
 {
+    typedef char m0_diag_layout_chk[(sizeof(M0_DIAG_BLOCK) <= 0x200u) ? 1 : -1];
+    (void)sizeof(m0_diag_layout_chk);
+
+    /* Clear KSEG1 [0x000..0x7ff) ONLY; keep [0x800..0xfff) exclusively KSEG0-accessed! */
     uint8_t *raw = (uint8_t *)(uintptr_t)M0_DIAG_KSEG1_ADDR;
     for (uint32_t i = 0u; i < 0x800u; ++i)
         raw[i] = 0u;
-    *(volatile uint32_t *)(uintptr_t)0x802ff400u = 0u; /* Shared NT4 EC KSPIN_LOCK */
+    uint32_t *lock_line = (uint32_t *)(uintptr_t)0x802ff800u; /* Dedicated 64B KSEG0 cache line */
+    for (uint32_t w = 0u; w < 16u; ++w)
+        lock_line[w] = 0u;
     *(volatile uint32_t *)(uintptr_t)0xa02ff200u = 0x45434C4Bu; /* 'ECLK' */
     M0_DIAG->magic            = M0_DIAG_MAGIC;
     M0_DIAG->version          = M0_DIAG_VERSION;

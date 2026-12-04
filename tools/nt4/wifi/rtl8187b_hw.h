@@ -26,6 +26,7 @@ typedef struct __attribute__((aligned(8))) { ULONG LowPart; LONG HighPart; } PHY
 #define STATUS_INVALID_PARAMETER      0xC000000Du
 #define STATUS_INVALID_DEVICE_REQUEST 0xC0000010u
 #define STATUS_DEVICE_NOT_CONNECTED   0xC000009Du
+#define STATUS_IO_DEVICE_ERROR        0xC0000185u
 
 /* Imported USB8089.SYS Kernel URB Exports */
 typedef void (*USB8089_ASYNC_CB)(PVOID ctx, NTSTATUS status, ULONG actual_len);

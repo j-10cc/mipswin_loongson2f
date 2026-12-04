@@ -36,6 +36,7 @@ build_inner() {
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/usb8089/usb8089.c" --output-dir "$out/usb8089" --output-name USB8089.SYS --spec "$sp/usb8089.json" \
         --exports Usb8089FindDevice,Usb8089ControlTransfer,Usb8089BulkTransfer,Usb8089SubmitAsyncBulk,Usb8089CancelEndpoint
+    cp "$out/usb8089/USB8089.SYS" "$work/tools/nt4/refs/usb8089_ref.sys"
     $py --source "$work/tools/nt4/usb8089/usbctl.c"  --output-dir "$out/usbctl"  --output-name USBCTL.EXE  --spec "$sp/usbctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/usb8089/usbmon.c"  --output-dir "$out/usbmon"  --output-name USBMON.EXE  --spec "$sp/usbmon.json" \
@@ -165,6 +166,23 @@ for subdir, fname, strict_ops in targets:
     if bad_diag:
         raise SystemExit(f"ERROR: CP0 $22 write missing RAS_DISABLE|BTB_CLEAR in {fname}: {bad_diag}")
     print(f"  [Gate] {fname:14s} ({len(b):5d} B, {len(fmap):2d} funcs): 0 zero-words, 0 64-bit/unaligned ops, CP0 $22 OK.")
+
+# 3. Production Purity Gate (NT4-F04): ensure zero fault-injection strings/hooks exist in release PEs
+setup_bin = (out_dir / "ylsetup" / "YLSETUP.EXE").read_bytes()
+for tok in (b"fail:create", b"fail:write", b"fail:replace", b"fail:midrename", b"fail:rollback"):
+    if tok in setup_bin:
+        raise SystemExit(f"ERROR: Fault-injection token {tok!r} leaked into production YLSETUP.EXE")
+usb_bin = (out_dir / "usb8089" / "USB8089.SYS").read_bytes()
+# MIPS immediate 0x2438 (IOCTL_USB8089_MSC_INJECT low16) must not appear as ori/addiu in production USB8089.SYS
+usb_fmap = json.loads((out_dir / "usb8089" / "driver-map.json").read_text())["functions"]
+u_po, = struct.unpack_from("<I", usb_bin, 0x3c)
+u_os, = struct.unpack_from("<H", usb_bin, u_po + 20)
+_, u_trva, _, u_troff = struct.unpack_from("<4I", usb_bin, u_po + 24 + u_os + 8)
+for rva in range(usb_fmap["usb_ctrl_ioctl"]["rva"], usb_fmap["usb_ctrl_ioctl"]["rva"] + usb_fmap["usb_ctrl_ioctl"]["size"], 4):
+    w, = struct.unpack_from("<I", usb_bin, u_troff + (rva - u_trva))
+    if (w & 0xffff) == 0x2438 and (w >> 26) in (9, 13):
+        raise SystemExit(f"ERROR: IOCTL_USB8089_MSC_INJECT (0x80002438) leaked into production USB8089.SYS at {hex(rva)}")
+print("  [Gate] Production Purity (NT4-F04): 0 fault-injection hooks/tokens in release binaries.")
 PY
 
     echo "[2/3] Building NT4-8089B.ELF..."

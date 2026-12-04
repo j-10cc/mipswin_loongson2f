@@ -31,6 +31,7 @@ typedef struct {
 #define STATUS_ACCESS_DENIED            0xC0000022u
 #define STATUS_BUFFER_TOO_SMALL         0xC0000023u
 #define STATUS_INSUFFICIENT_RESOURCES   0xC000009Au
+#define STATUS_IO_DEVICE_ERROR          0xC0000185u
 
 #define FILE_DEVICE_SOUND               0x0000001Du
 #define DO_BUFFERED_IO                  0x00000004u
@@ -163,6 +164,7 @@ extern void     IoDisconnectInterrupt(PVOID InterruptObject);
 extern void     KeInitializeSpinLock(ULONG *SpinLock);
 extern void     KeAcquireSpinLock(ULONG *SpinLock, UCHAR *OldIrql);
 extern void     KeReleaseSpinLock(ULONG *SpinLock, UCHAR NewIrql);
+extern void     KeQuerySystemTime(PHYSICAL_ADDRESS *CurrentTime);
 
 extern BOOLEAN  HalTranslateBusAddress(ULONG Iface, ULONG Bus, PHYSICAL_ADDRESS BusAddr,
                                        ULONG *AddrSpace, PHYSICAL_ADDRESS *Translated);
@@ -202,8 +204,18 @@ typedef struct {
     ULONG               stream_pos[2];  /* [0]=Wave, [1]=MIDI byte offsets */
     ULONG               stream_seq[2];  /* unwrapped byte counters for mixing */
     ULONG               mix_frontier;   /* unwrapped furthest written byte */
+    ULONG               hw_bm0_last_off;
+    ULONG               sim_last_time_lo;
+    ULONG               wave_submitted_bytes;
+    ULONG               wave_consumed_bytes;
     ULONG               rec_read_pos;
     ULONG               sim_rec_phase;
+    ULONG               rec_session_id;
+#ifdef NT4_TEST_INJECT
+    ULONG               test_stall_hw;
+    ULONG               test_fail_write;
+#endif
+    int16_t             stream_shadow[2][PCM_RING_BYTES / 2u];
     CS5536_MIXER_STATE  mix;
 } CS5536_AC_DEV;
 
@@ -395,6 +407,79 @@ static void ac97_setup_prd_rings(CS5536_AC_DEV *d)
     __asm__ volatile("sync" ::: "memory");
 }
 
+static ULONG ac_now_time_lo(void)
+{
+    PHYSICAL_ADDRESS now = { 0u, 0 };
+    KeQuerySystemTime(&now);
+    return now.LowPart;
+}
+
+/* Advance WaveOut consumption cursor from hardware ACC_BM0_PNTR (when hw_present)
+ * or kernel system clock (when running in QEMU without CS5536 PCI 00:0e.3). */
+static void ac_update_wave_progress_locked(CS5536_AC_DEV *d)
+{
+    ULONG now_lo = ac_now_time_lo();
+    if (!(d->play_mask & 1u) || d->wave_paused || d->wave_consumed_bytes >= d->wave_submitted_bytes) {
+        d->sim_last_time_lo = now_lo;
+        if (d->hw_present && d->play_running && d->io) {
+            ULONG pntr = acc_in32(d, ACC_BM0_PNTR);
+            ULONG play_bus = d->dma_bus + PLAY_RING_OFF;
+            if (pntr >= play_bus && pntr < play_bus + PCM_RING_BYTES)
+                d->hw_bm0_last_off = (pntr - play_bus) & (PCM_RING_BYTES - 4u);
+        }
+        return;
+    }
+
+#ifdef NT4_TEST_INJECT
+    if (d->test_stall_hw) {
+        d->sim_last_time_lo = now_lo;
+        return;
+    }
+#endif
+
+    ULONG delta = 0u;
+    if (d->hw_present && d->play_running && d->io) {
+        ULONG pntr = acc_in32(d, ACC_BM0_PNTR);
+        ULONG play_bus = d->dma_bus + PLAY_RING_OFF;
+        if (pntr >= play_bus && pntr < play_bus + PCM_RING_BYTES) {
+            ULONG cur_off = (pntr - play_bus) & (PCM_RING_BYTES - 4u);
+            delta = (cur_off - d->hw_bm0_last_off) & (PCM_RING_BYTES - 1u);
+            d->hw_bm0_last_off = cur_off;
+        }
+    } else if (!d->hw_present) {
+        ULONG dt_100ns = now_lo - d->sim_last_time_lo;
+        ULONG dt_ms = dt_100ns / 10000u;
+        if (dt_ms > 0u) {
+            delta = dt_ms * 192u; /* 48 kHz * 4 B = 192 B/ms */
+            d->sim_last_time_lo += dt_ms * 10000u;
+        }
+    }
+
+    if (delta > 0u) {
+        ULONG rem = d->wave_submitted_bytes - d->wave_consumed_bytes;
+        if (delta > rem)
+            delta = rem;
+        d->wave_consumed_bytes += delta;
+    }
+}
+
+/* Rebuild shared hardware DMA ring from per-stream shadow buffers (instant WaveOut scrub!) */
+static void ac_rebuild_ring_from_shadows_locked(CS5536_AC_DEV *d)
+{
+    volatile int16_t *ring16 = (volatile int16_t *)(d->dma_kseg1 + PLAY_RING_OFF);
+    BOOLEAN w_on = ((d->play_mask & 1u) != 0u) && !d->wave_paused;
+    BOOLEAN m_on = ((d->play_mask & 2u) != 0u);
+    for (ULONG k = 0u; k < (PCM_RING_BYTES / 2u); ++k) {
+        int32_t v = 0;
+        if (w_on) v += (int32_t)d->stream_shadow[0][k];
+        if (m_on) v += (int32_t)d->stream_shadow[1][k];
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        ring16[k] = (int16_t)v;
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
 static void ac97_start_bm0(CS5536_AC_DEV *d)
 {
     if (!d->hw_present || d->play_running)
@@ -403,6 +488,7 @@ static void ac97_start_bm0(CS5536_AC_DEV *d)
     (void)acc_in8(d, ACC_BM0_STATUS);
     acc_out32(d, ACC_BM0_PRD, d->dma_bus + PRD_BM0_OFF);
     acc_out8(d, ACC_BM0_CMD, 0x01u);
+    d->hw_bm0_last_off = 0u;
     d->play_running = 1u;
 }
 
@@ -412,6 +498,7 @@ static void ac97_stop_bm0(CS5536_AC_DEV *d)
         acc_out8(d, ACC_BM0_CMD, 0x00u);
         (void)acc_in8(d, ACC_BM0_STATUS);
     }
+    d->hw_bm0_last_off = 0u;
     d->play_running = 0u;
 }
 
@@ -420,6 +507,7 @@ static void ac97_start_bm1(CS5536_AC_DEV *d)
     mem_zero((void *)(d->dma_kseg1 + REC_RING_OFF), PCM_RING_BYTES);
     d->rec_read_pos = 0u;
     d->sim_rec_phase = 0u;
+    d->rec_session_id++;
     if (d->hw_present) {
         ac97_apply_mixer(d);
         acc_out8(d, ACC_BM1_CMD, 0x00u);
@@ -436,6 +524,9 @@ static void ac97_stop_bm1(CS5536_AC_DEV *d)
         acc_out8(d, ACC_BM1_CMD, 0x00u);
         (void)acc_in8(d, ACC_BM1_STATUS);
     }
+    mem_zero((void *)(d->dma_kseg1 + REC_RING_OFF), PCM_RING_BYTES);
+    d->rec_read_pos = 0u;
+    d->sim_rec_phase = 0u;
     d->rec_running = 0u;
 }
 
@@ -501,7 +592,9 @@ static NTSTATUS complete_irp(PVOID irp, NTSTATUS status, ULONG info)
 static void ac_open_stream_locked(CS5536_AC_DEV *d, ULONG sid, PVOID file_obj)
 {
     ULONG bit = (sid == 1u) ? 2u : 1u;
+    mem_zero(d->stream_shadow[sid], sizeof(d->stream_shadow[sid]));
     if (d->play_mask == 0u) {
+        mem_zero(d->stream_shadow[sid ^ 1u], sizeof(d->stream_shadow[sid ^ 1u]));
         mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
         __asm__ volatile("sync" ::: "memory");
         d->write_pos = 0u;
@@ -525,10 +618,14 @@ static void ac_open_stream_locked(CS5536_AC_DEV *d, ULONG sid, PVOID file_obj)
             d->stream_seq[sid] = d->mix_frontier - (PCM_RING_BYTES - delta);
         d->stream_pos[sid] = d->stream_seq[sid] & (PCM_RING_BYTES - 1u);
     }
-    if (sid == 0u)
-        d->wave_paused = 0u;
-    else if (d->wave_paused && d->hw_present && d->play_running)
+    if (sid == 0u) {
+        d->wave_paused          = 0u;
+        d->wave_submitted_bytes = 0u;
+        d->wave_consumed_bytes  = 0u;
+        d->sim_last_time_lo     = ac_now_time_lo();
+    } else if (d->wave_paused && d->hw_present && d->play_running) {
         acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
+    }
     d->play_owner_fo[sid] = file_obj;
     d->play_mask |= bit;
 }
@@ -538,8 +635,12 @@ static void ac_close_play_slot_locked(CS5536_AC_DEV *d, ULONG sid)
     ULONG bit = (sid == 1u) ? 2u : 1u;
     d->play_owner_fo[sid] = 0;
     d->play_mask &= ~bit;
-    if (sid == 0u)
-        d->wave_paused = 0u;
+    mem_zero(d->stream_shadow[sid], sizeof(d->stream_shadow[sid]));
+    if (sid == 0u) {
+        d->wave_paused          = 0u;
+        d->wave_submitted_bytes = 0u;
+        d->wave_consumed_bytes  = 0u;
+    }
 
     if (d->play_mask == 0u) {
         ac97_stop_bm0(d);
@@ -549,8 +650,10 @@ static void ac_close_play_slot_locked(CS5536_AC_DEV *d, ULONG sid)
         d->mix_frontier = 0u;
         d->stream_pos[0] = 0u; d->stream_pos[1] = 0u;
         d->stream_seq[0] = 0u; d->stream_seq[1] = 0u;
-    } else if (d->play_mask == 2u && d->hw_present && d->play_running) {
-        acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
+    } else {
+        ac_rebuild_ring_from_shadows_locked(d);
+        if (d->play_mask == 2u && d->hw_present && d->play_running)
+            acc_out8(d, ACC_BM0_CMD, BM_CTL_EN);
     }
 }
 
@@ -586,6 +689,9 @@ static NTSTATUS AcDispatchCreateClose(PVOID dev_obj, PVOID irp)
 static void write_mixed_stream(CS5536_AC_DEV *d, ULONG sid, const int16_t *src_s16, ULONG byte_len)
 {
     sid &= 1u;
+    ULONG other = sid ^ 1u;
+    ac_update_wave_progress_locked(d);
+
     ULONG n_samples = (byte_len & ~3u) >> 1;
     volatile int16_t *ring16 = (volatile int16_t *)(d->dma_kseg1 + PLAY_RING_OFF);
     ULONG pos = d->stream_pos[sid] & (PCM_RING_BYTES - 4u);
@@ -597,20 +703,29 @@ static void write_mixed_stream(CS5536_AC_DEV *d, ULONG sid, const int16_t *src_s
         pos = seq & (PCM_RING_BYTES - 4u);
     }
 
-    BOOLEAN other_active = (d->play_mask == 3u) && !(sid == 1u && d->wave_paused);
+    BOOLEAN other_enabled = ((d->play_mask & (1u << other)) != 0u) && !(other == 0u && d->wave_paused);
     for (ULONG i = 0u; i < n_samples; i += 2u) {
         ULONG s_idx = pos >> 1;
-        int32_t l = (int32_t)src_s16[i];
-        int32_t r = (int32_t)src_s16[i + 1u];
-        if ((LONG)(d->mix_frontier - seq) > 0 && other_active) {
-            l += (int32_t)ring16[s_idx];
-            r += (int32_t)ring16[s_idx + 1u];
+        int16_t sl = src_s16[i];
+        int16_t sr = src_s16[i + 1u];
+        d->stream_shadow[sid][s_idx]      = sl;
+        d->stream_shadow[sid][s_idx + 1u] = sr;
+
+        int32_t l = (sid == 0u && d->wave_paused) ? 0 : (int32_t)sl;
+        int32_t r = (sid == 0u && d->wave_paused) ? 0 : (int32_t)sr;
+        if (other_enabled && (LONG)(d->stream_seq[other] - seq) > 0 &&
+            (ULONG)(d->stream_seq[other] - seq) <= PCM_RING_BYTES) {
+            l += (int32_t)d->stream_shadow[other][s_idx];
+            r += (int32_t)d->stream_shadow[other][s_idx + 1u];
             if (l > 32767) l = 32767;
             else if (l < -32768) l = -32768;
             if (r > 32767) r = 32767;
             else if (r < -32768) r = -32768;
+        } else {
+            d->stream_shadow[other][s_idx]      = 0;
+            d->stream_shadow[other][s_idx + 1u] = 0;
         }
-        ring16[s_idx] = (int16_t)l;
+        ring16[s_idx]      = (int16_t)l;
         ring16[s_idx + 1u] = (int16_t)r;
         pos = (pos + 4u) & (PCM_RING_BYTES - 1u);
         seq += 4u;
@@ -621,7 +736,13 @@ static void write_mixed_stream(CS5536_AC_DEV *d, ULONG sid, const int16_t *src_s
     d->stream_pos[sid] = pos;
     d->stream_seq[sid] = seq;
     d->write_pos = pos;
-    d->bytes_played += (n_samples << 1);
+    ULONG added = n_samples << 1;
+    d->bytes_played += added;
+    if (sid == 0u) {
+        if (d->wave_submitted_bytes <= d->wave_consumed_bytes)
+            d->sim_last_time_lo = ac_now_time_lo();
+        d->wave_submitted_bytes += added;
+    }
     if (d->hw_present && !(sid == 0u && d->wave_paused && (d->play_mask & 2u) == 0u))
         ac97_start_bm0(d);
 }
@@ -800,10 +921,22 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             KeReleaseSpinLock(&d->state_lock, irql);
             return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
         }
+#ifdef NT4_TEST_INJECT
+        if (sid == 0u && d->test_fail_write) {
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_IO_DEVICE_ERROR, 0u);
+        }
+#endif
         if (pcm_bytes > 0u)
             write_mixed_stream(d, sid, (const int16_t *)(buf + 1), pcm_bytes);
+        ULONG info_ret = 0u;
+        if (out_len >= 8u) {
+            buf[0] = d->wave_submitted_bytes;
+            buf[1] = d->wave_consumed_bytes;
+            info_ret = 8u;
+        }
         KeReleaseSpinLock(&d->state_lock, irql);
-        return complete_irp(irp, STATUS_SUCCESS, pcm_bytes);
+        return complete_irp(irp, STATUS_SUCCESS, info_ret);
     }
 
     case IOCTL_CS5536_PLAY_CTRL: {
@@ -811,22 +944,49 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u);
         ULONG cmd = buf[0];
         KeAcquireSpinLock(&d->state_lock, &irql);
+#ifdef NT4_TEST_INJECT
+        if (cmd >= 100u && cmd <= 104u) {
+            ULONG ret_info = 0u;
+            if (cmd == 100u) { ac_update_wave_progress_locked(d); d->test_stall_hw = 1u; }
+            else if (cmd == 101u) { d->test_stall_hw = 0u; d->sim_last_time_lo = ac_now_time_lo(); }
+            else if (cmd == 102u) { d->test_fail_write = 1u; }
+            else if (cmd == 103u) { d->test_fail_write = 0u; }
+            else if (cmd == 104u && out_len >= 4u) {
+                const volatile int16_t *ring16 = (const volatile int16_t *)(d->dma_kseg1 + PLAY_RING_OFF);
+                ULONG max_abs = 0u;
+                for (ULONG k = 0u; k < (PCM_RING_BYTES / 2u); ++k) {
+                    int32_t v = ring16[k];
+                    ULONG av = (v < 0) ? (ULONG)(-v) : (ULONG)v;
+                    if (av > max_abs) max_abs = av;
+                }
+                buf[0] = max_abs;
+                ret_info = 4u;
+            }
+            KeReleaseSpinLock(&d->state_lock, irql);
+            return complete_irp(irp, STATUS_SUCCESS, ret_info);
+        }
+#endif
         if (d->play_owner_fo[0] != file_obj) {
             KeReleaseSpinLock(&d->state_lock, irql);
             return complete_irp(irp, STATUS_ACCESS_DENIED, 0u);
         }
+        ac_update_wave_progress_locked(d);
         if (cmd == 1u) { /* PAUSE WaveOut */
             d->wave_paused = 1u;
             if ((d->play_mask & 2u) == 0u) {
                 if (d->hw_present && d->play_running)
                     acc_out8(d, ACC_BM0_CMD, BM_CTL_PAUSE);
-            } else if ((LONG)(d->stream_seq[0] - d->stream_seq[1]) > 0) {
-                d->mix_frontier = d->stream_seq[1];
+            } else {
+                ac_rebuild_ring_from_shadows_locked(d);
+                if ((LONG)(d->stream_seq[0] - d->stream_seq[1]) > 0)
+                    d->mix_frontier = d->stream_seq[1];
             }
         } else if (cmd == 2u) { /* RESUME WaveOut */
             if (d->wave_paused) {
                 d->wave_paused = 0u;
+                d->sim_last_time_lo = ac_now_time_lo();
                 if ((d->play_mask & 2u) != 0u) {
+                    ac_rebuild_ring_from_shadows_locked(d);
                     d->stream_seq[0] = d->mix_frontier;
                     d->stream_pos[0] = d->mix_frontier & (PCM_RING_BYTES - 4u);
                 } else if (d->hw_present && d->play_running) {
@@ -835,6 +995,10 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             }
         } else if (cmd == 3u) { /* RESET WaveOut */
             d->wave_paused = 0u;
+            d->wave_submitted_bytes = 0u;
+            d->wave_consumed_bytes  = 0u;
+            d->sim_last_time_lo     = ac_now_time_lo();
+            mem_zero(d->stream_shadow[0], sizeof(d->stream_shadow[0]));
             if ((d->play_mask & 2u) == 0u) {
                 ac97_stop_bm0(d);
                 mem_zero((void *)(d->dma_kseg1 + PLAY_RING_OFF), PCM_RING_BYTES);
@@ -844,8 +1008,9 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
                 d->stream_pos[0] = 0u;
                 d->stream_seq[0] = 0u;
             } else {
-                if ((LONG)(d->stream_seq[0] - d->stream_seq[1]) > 0)
-                    d->mix_frontier = d->stream_seq[1];
+                /* NT4-F09: Scrub all unplayed WaveOut samples from shared DMA ring while preserving MIDI! */
+                ac_rebuild_ring_from_shadows_locked(d);
+                d->mix_frontier = d->stream_seq[1];
                 d->stream_seq[0] = d->mix_frontier;
                 d->stream_pos[0] = d->mix_frontier & (PCM_RING_BYTES - 4u);
             }
@@ -874,19 +1039,11 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
         if (!buf || out_len < 16u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
         KeAcquireSpinLock(&d->state_lock, &irql);
+        ac_update_wave_progress_locked(d);
         buf[0] = d->hw_present;
         buf[1] = d->play_running;
-        buf[2] = d->write_pos;
-        if (d->hw_present && d->play_running && d->io) {
-            ULONG pntr = acc_in32(d, ACC_BM0_PNTR);
-            ULONG pcm_bus = d->dma_bus + PLAY_RING_OFF;
-            if (pntr >= pcm_bus && pntr < pcm_bus + PCM_RING_BYTES)
-                buf[3] = pntr - pcm_bus;
-            else
-                buf[3] = 0u;
-        } else {
-            buf[3] = 0u;
-        }
+        buf[2] = d->wave_submitted_bytes;
+        buf[3] = d->wave_consumed_bytes;
         KeReleaseSpinLock(&d->state_lock, irql);
         return complete_irp(irp, STATUS_SUCCESS, 16u);
 
@@ -991,6 +1148,11 @@ static NTSTATUS AcDispatchIoctl(PVOID dev_obj, PVOID irp)
             ULONG gr = (d->mix.rec_vol >> 16) & 0xffffu;
             for (ULONG f = 0u; f < frames; ++f) {
                 int32_t s = muted ? 0 : (int32_t)g_test_sine16[(d->sim_rec_phase >> 3) & 15u];
+#ifdef NT4_TEST_INJECT
+                /* Distinct DC-free step signature per capture session to verify F12 session isolation */
+                if (!muted)
+                    s = ((d->rec_session_id & 1u) != 0u) ? 4096 : 16384;
+#endif
                 d->sim_rec_phase += 1u;
                 dst16[f * 2u] = (int16_t)((s * (int32_t)gl) >> 16);
                 dst16[f * 2u + 1u] = (int16_t)((s * (int32_t)gr) >> 16);

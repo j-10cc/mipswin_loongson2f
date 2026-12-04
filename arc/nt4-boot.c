@@ -326,11 +326,17 @@ NT4_BOOT_TEXT static void init_ustr(struct nt_unicode_string *u, const uint16_t 
     u->buffer = s;
 }
 
-/* NT4-R10: Non-destructive validity check for an existing \SystemRoot\System32\sm712fb.dll.
- * Opens read-only with full sharing (succeeds on read-only, in-use, same-version, or newer-version
- * DLLs installed by YLSETUP.EXE) and verifies EOF covers all PE sections so truncated remnants
- * from an aborted write are still detected and repaired, while valid DLLs are NEVER overwritten. */
-NT4_BOOT_TEXT static bool nt4_is_valid_sm712fb_present(uint32_t b, const struct nt_object_attributes *oa_fb)
+/* NT4-R10 / NT4-F08: Three-state classification for \SystemRoot\System32\sm712fb.dll so
+ * sharing conflicts / large-header valid DLLs are NEVER conflated with missing/truncated files,
+ * and failed fallback NEVER binds Microsoft's unaligned framebuf.dll onto SM712 PCI VRAM! */
+enum sm712fb_state {
+    SM712FB_VALID = 0,
+    SM712FB_MISSING_OR_CORRUPT = 1,
+    SM712FB_INDETERMINATE_LOCKED = 2,
+    SM712FB_UNREADABLE = 3,
+};
+
+NT4_BOOT_TEXT static enum sm712fb_state nt4_probe_sm712fb_state(uint32_t b, const struct nt_object_attributes *oa_fb)
 {
     const zw_open_file_fn ZwOpenFile = (zw_open_file_fn)(uintptr_t)(b + NT4_UP_ZW_OPEN_FILE_RVA);
     const zw_read_file_fn ZwReadFile = (zw_read_file_fn)(uintptr_t)(b + NT4_UP_ZW_READ_FILE_RVA);
@@ -341,50 +347,81 @@ NT4_BOOT_TEXT static bool nt4_is_valid_sm712fb_present(uint32_t b, const struct 
     struct nt_io_status_block iosb = { 0, 0 };
     uint32_t fh = 0;
     /* SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA, Share R|W|D, SYNC_IO_NONALERT | NON_DIR */
-    if (ZwOpenFile(&fh, 0x00100081u, oa_fb, &iosb, 7u, 0x60u) < 0)
-        return false;
+    const int32_t ost = ZwOpenFile(&fh, 0x00100081u, oa_fb, &iosb, 7u, 0x60u);
+    if (ost < 0) {
+        const uint32_t uost = (uint32_t)ost;
+        if (uost == 0xC0000034u /* OBJECT_NAME_NOT_FOUND */ ||
+            uost == 0xC000003Au /* OBJECT_PATH_NOT_FOUND */ ||
+            uost == 0xC000000Fu /* NO_SUCH_FILE */ ||
+            uost == 0xC0000056u /* DELETE_PENDING */)
+            return SM712FB_MISSING_OR_CORRUPT;
+        if (uost == 0xC0000043u /* SHARING_VIOLATION */ ||
+            uost == 0xC0000022u /* ACCESS_DENIED */)
+            return SM712FB_INDETERMINATE_LOCKED;
+        return SM712FB_UNREADABLE;
+    }
 
     uint32_t std_info[6] __attribute__((aligned(8))) = { 0 };
-    uint8_t hdr[512] __attribute__((aligned(4)));
+    uint8_t hdr[1024] __attribute__((aligned(4)));
     const uint32_t zero_off[2] __attribute__((aligned(8))) = { 0u, 0u };
-    bool ok = false;
+    enum sm712fb_state res = SM712FB_UNREADABLE;
 
     if (ZwQueryInformationFile(fh, &iosb, std_info, sizeof(std_info), 5u /* FileStandardInformation */) >= 0 &&
-        iosb.status >= 0 && std_info[3] == 0u && std_info[2] >= 2048u && std_info[2] <= 0x00400000u &&
-        ((std_info[5] & 0x0000ffffu) == 0u)) {
-        const uint32_t eof_bytes = std_info[2];
-        iosb.status = -1;
-        iosb.information = 0u;
-        if (ZwReadFile(fh, 0, 0, 0, &iosb, hdr, sizeof(hdr), zero_off, 0) >= 0 &&
-            iosb.status >= 0 && iosb.information == sizeof(hdr) &&
-            hdr[0] == 'M' && hdr[1] == 'Z') {
-            const uint32_t pe_off = rd_u32_le(hdr + 0x3cu);
-            if (pe_off >= 0x40u && pe_off <= 0x160u && rd_u32_le(hdr + pe_off) == 0x00004550u &&
-                rd_u16_le(hdr + pe_off + 4u) == 0x0166u) {
-                const uint32_t nsec = rd_u16_le(hdr + pe_off + 6u);
-                const uint32_t optsz = rd_u16_le(hdr + pe_off + 20u);
-                const uint32_t sh_base = pe_off + 24u + optsz;
-                if (nsec >= 1u && nsec <= 8u && sh_base + nsec * 40u <= sizeof(hdr)) {
-                    uint32_t min_end = sh_base + nsec * 40u;
-                    for (uint32_t i = 0; i < nsec; ++i) {
-                        const uint32_t s_off = sh_base + i * 40u;
-                        const uint32_t raw_sz = rd_u32_le(hdr + s_off + 16u);
-                        const uint32_t raw_ptr = rd_u32_le(hdr + s_off + 20u);
-                        if (raw_sz > 0u && raw_ptr + raw_sz > min_end)
-                            min_end = raw_ptr + raw_sz;
+        iosb.status >= 0) {
+        if ((std_info[5] & 0x0000ffffu) != 0u) {
+            res = SM712FB_MISSING_OR_CORRUPT;
+        } else if (std_info[3] != 0u || std_info[2] > 0x01000000u) {
+            res = SM712FB_INDETERMINATE_LOCKED;
+        } else if (std_info[2] < 1024u) {
+            res = SM712FB_MISSING_OR_CORRUPT;
+        } else {
+            const uint32_t eof_bytes = std_info[2];
+            iosb.status = -1;
+            iosb.information = 0u;
+            if (ZwReadFile(fh, 0, 0, 0, &iosb, hdr, sizeof(hdr), zero_off, 0) >= 0 &&
+                iosb.status >= 0 && iosb.information == sizeof(hdr)) {
+                if (hdr[0] != 'M' || hdr[1] != 'Z') {
+                    res = SM712FB_MISSING_OR_CORRUPT;
+                } else {
+                    const uint32_t pe_off = rd_u32_le(hdr + 0x3cu);
+                    if (pe_off < 0x40u) {
+                        res = SM712FB_MISSING_OR_CORRUPT;
+                    } else if (pe_off + 24u > sizeof(hdr)) {
+                        res = (eof_bytes >= pe_off + 256u) ? SM712FB_INDETERMINATE_LOCKED : SM712FB_MISSING_OR_CORRUPT;
+                    } else if (rd_u32_le(hdr + pe_off) != 0x00004550u ||
+                               rd_u16_le(hdr + pe_off + 4u) != 0x0166u) {
+                        res = SM712FB_MISSING_OR_CORRUPT;
+                    } else {
+                        const uint32_t nsec = rd_u16_le(hdr + pe_off + 6u);
+                        const uint32_t optsz = rd_u16_le(hdr + pe_off + 20u);
+                        const uint32_t sh_base = pe_off + 24u + optsz;
+                        if (nsec == 0u || nsec > 32u) {
+                            res = SM712FB_MISSING_OR_CORRUPT;
+                        } else if (sh_base + nsec * 40u > sizeof(hdr)) {
+                            res = (eof_bytes >= sh_base + nsec * 40u)
+                                  ? SM712FB_INDETERMINATE_LOCKED : SM712FB_MISSING_OR_CORRUPT;
+                        } else {
+                            uint32_t min_end = sh_base + nsec * 40u;
+                            for (uint32_t i = 0; i < nsec; ++i) {
+                                const uint32_t s_off = sh_base + i * 40u;
+                                const uint32_t raw_sz = rd_u32_le(hdr + s_off + 16u);
+                                const uint32_t raw_ptr = rd_u32_le(hdr + s_off + 20u);
+                                if (raw_sz > 0u && raw_ptr + raw_sz > min_end)
+                                    min_end = raw_ptr + raw_sz;
+                            }
+                            res = (eof_bytes >= min_end) ? SM712FB_VALID : SM712FB_MISSING_OR_CORRUPT;
+                        }
                     }
-                    if (eof_bytes >= min_end)
-                        ok = true;
                 }
             }
         }
     }
     (void)ZwClose(fh);
-    return ok;
+    return res;
 }
 
-/* NT4-R10: Deploys embedded sm712fb.dll ONLY when missing or proven truncated, writing first to
- * sm712fb.tmp, verifying complete byte count, and atomically renaming to sm712fb.dll. */
+/* NT4-R10 / NT4-F08: Deploys embedded sm712fb.dll ONLY when proven missing or truncated.
+ * Preserves existing files on sharing conflict / large header, and returns false if unusable. */
 NT4_BOOT_TEXT static bool nt4_ensure_sm712fb_file(uint32_t b)
 {
     static const uint16_t w_sm712fb_path[] = u"\\SystemRoot\\System32\\sm712fb.dll";
@@ -396,8 +433,11 @@ NT4_BOOT_TEXT static bool nt4_ensure_sm712fb_file(uint32_t b)
     struct nt_object_attributes oa_fb  = { sizeof(oa_fb),  0, &u_fb,  0x40u, 0, 0 };
     struct nt_object_attributes oa_tmp = { sizeof(oa_tmp), 0, &u_tmp, 0x40u, 0, 0 };
 
-    if (nt4_is_valid_sm712fb_present(b, &oa_fb))
+    const enum sm712fb_state st0 = nt4_probe_sm712fb_state(b, &oa_fb);
+    if (st0 == SM712FB_VALID || st0 == SM712FB_INDETERMINATE_LOCKED)
         return true;
+    if (st0 == SM712FB_UNREADABLE)
+        return false;
 
     const zw_create_file_fn ZwCreateFile = (zw_create_file_fn)(uintptr_t)(b + NT4_UP_ZW_CREATE_FILE_RVA);
     const zw_write_file_fn ZwWriteFile = (zw_write_file_fn)(uintptr_t)(b + NT4_UP_ZW_WRITE_FILE_RVA);
@@ -447,7 +487,7 @@ NT4_BOOT_TEXT static bool nt4_ensure_sm712fb_file(uint32_t b)
         (void)ZwDeleteFile(&oa_tmp);
         return false;
     }
-    return nt4_is_valid_sm712fb_present(b, &oa_fb);
+    return nt4_probe_sm712fb_state(b, &oa_fb) == SM712FB_VALID;
 }
 
 /* Carves out any top-of-SystemPteSpace virtual addresses >= 0xFB800000 before IoInitSystem loads
@@ -521,7 +561,9 @@ NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
     static const uint16_t w_def_bpp[] = u"DefaultSettings.BitsPerPel";
     static const uint16_t w_def_hz[] = u"DefaultSettings.VRefresh";
     static const uint16_t w_fb_multi[] = { 's','m','7','1','2','f','b',0,0 };
-    static const uint16_t w_fb_fallback[] = { 'f','r','a','m','e','b','u','f',0,0 };
+    static const uint16_t w_vmap_path[] = u"\\Registry\\Machine\\Hardware\\DeviceMap\\Video";
+    static const uint16_t w_vid0_name[] = u"\\Device\\Video0";
+    static const uint16_t w_vid1_name[] = u"\\Device\\Video1";
 
     uint32_t one = 1u, zero = 0u, disp = 0;
 
@@ -588,20 +630,43 @@ NT4_BOOT_TEXT static void nt4_apply_8089b_registry_fixes(bool load_sm712_now)
                 init_ustr(&vn, w_group, 5); (void)ZwSetValueKey(kh, &vn, 0, 1u, w_video, sizeof(w_video));
             }
         } else if (ZwCreateKey(&d0h, 0x000f003fu, &oa_d0, 0, 0, 0, &disp) >= 0) {
-            init_ustr(&vn, w_idd, 23);
             if (fb_ready) {
+                init_ustr(&vn, w_idd, 23);
                 (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_multi, sizeof(w_fb_multi));
-            } else {
-                /* NT4-R10 fallback: if sm712fb.dll is absent and could not be deployed, never point WIN32K at a missing DLL. */
-                (void)ZwSetValueKey(d0h, &vn, 0, 7u, w_fb_fallback, sizeof(w_fb_fallback));
             }
             (void)ZwClose(d0h);
         }
         (void)ZwClose(kh);
     }
 
-    if (load_sm712_now && fb_ready)
-        (void)ZwLoadDriver(&u_svc);
+    if (load_sm712_now) {
+        if (fb_ready) {
+            (void)ZwLoadDriver(&u_svc);
+        } else {
+            /* NT4-F08: NEVER point SM712 at Microsoft's raw framebuf.dll (which lacks our cached
+             * shadow surface and performs unaligned/64-bit accesses onto Loongson-2F PCI VRAM).
+             * Instead, if SM712 was already registered as \Device\Video0 alongside VgaSave at
+             * \Device\Video1, redirect \Device\Video0 to VgaSave so WIN32K falls back to VGA! */
+            struct nt_unicode_string u_vm;
+            init_ustr(&u_vm, w_vmap_path, (uint16_t)(sizeof(w_vmap_path) / 2u - 1u));
+            struct nt_object_attributes oa_vm = { sizeof(oa_vm), 0, &u_vm, 0x40u, 0, 0 };
+            uint32_t vmh = 0;
+            if (ZwCreateKey(&vmh, 0x000f003fu, &oa_vm, 0, 0, 0, &disp) >= 0) {
+                uint8_t qv1[192] __attribute__((aligned(4)));
+                uint32_t rv1 = 0u;
+                struct nt_unicode_string uv0, uv1;
+                init_ustr(&uv0, w_vid0_name, 14);
+                init_ustr(&uv1, w_vid1_name, 14);
+                if (ZwQueryValueKey(vmh, &uv1, 2u, qv1, sizeof(qv1), &rv1) >= 0 && rv1 > 16u) {
+                    const uint32_t vtype = rd_u32_le(qv1 + 4u);
+                    const uint32_t vlen  = rd_u32_le(qv1 + 8u);
+                    if (vtype == 1u && vlen > 2u && 12u + vlen <= rv1)
+                        (void)ZwSetValueKey(vmh, &uv0, 0, 1u, qv1 + 12u, vlen);
+                }
+                (void)ZwClose(vmh);
+            }
+        }
+    }
 }
 
 NT4_BOOT_TEXT void nt4_configure_pre_ioinit_registry(void)
@@ -962,26 +1027,79 @@ NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, 
     return 1;
 }
 
+/* NT4-F07: Complete 49-site dual-word fingerprint table covering EVERY offset in HAL8089B.DLL
+ * overwritten by hook_common_hal, JTLB slot expansion (+0x02f8), and IRQ resume (+0x191c). */
+static const struct {
+    uint16_t rva;
+    uint32_t w0;
+    uint32_t w1;
+} g_hal8089b_sites[] = {
+    { 0x02d4u, 0x04110027u, 0x00000000u },
+    { 0x02f8u, 0x240b0030u, 0xad0a0000u },
+    { 0x03f8u, 0x40086000u, 0x35080001u },
+    { 0x04a0u, 0x1000051eu, 0x00000000u },
+    { 0x0514u, 0x3c088000u, 0x3c098001u },
+    { 0x0538u, 0x3c088000u, 0x3c098001u },
+    { 0x055cu, 0x1000ffedu, 0x00000000u },
+    { 0x0564u, 0x1000fff4u, 0x00000000u },
+    { 0x056cu, 0x3c088000u, 0x3c098001u },
+    { 0x0590u, 0x1000ffe0u, 0x00000000u },
+    { 0x05a0u, 0x00064300u, 0x3c098000u },
+    { 0x0b14u, 0x8fa80010u, 0x8fa90014u },
+    { 0x0bfcu, 0x8fa80010u, 0x8fa90014u },
+    { 0x0c70u, 0x2484ffe0u, 0x10000374u },
+    { 0x0c7cu, 0x2484ffe0u, 0x10000371u },
+    { 0x0d40u, 0x03e00008u, 0x00000000u },
+    { 0x0d48u, 0x24080050u, 0xac880000u },
+    { 0x0d64u, 0x40086000u, 0x2409fffeu },
+    { 0x0d88u, 0x03e00008u, 0x00000000u },
+    { 0x1510u, 0x24030004u, 0x1483003bu },
+    { 0x16c8u, 0x24030004u, 0x10830003u },
+    { 0x18e0u, 0x03e00008u, 0x00001025u },
+    { 0x18e8u, 0x03e00008u, 0x00001025u },
+    { 0x191cu, 0x3c04bfe0u, 0x8c850124u },
+    { 0x1d30u, 0x1000002fu, 0x341a0004u },
+    { 0x1d38u, 0x1000002du, 0x341a0005u },
+    { 0x1d40u, 0x1000002bu, 0x341a0006u },
+    { 0x1d48u, 0x10000029u, 0x341a0007u },
+    { 0x1d50u, 0x10000027u, 0x341a0009u },
+    { 0x1d58u, 0x10000025u, 0x341a000eu },
+    { 0x1d60u, 0x10000023u, 0x341a000fu },
+    { 0x1d68u, 0x10000021u, 0x341a0011u },
+    { 0x1d70u, 0x1000001fu, 0x341a0012u },
+    { 0x1d78u, 0x1000001du, 0x341a001cu },
+    { 0x1d80u, 0x1000001bu, 0x341a001du },
+    { 0x1d88u, 0x10000019u, 0x341a0020u },
+    { 0x1d90u, 0x10000017u, 0x341a0022u },
+    { 0x1d98u, 0x10000015u, 0x341a0026u },
+    { 0x1da0u, 0x10000013u, 0x341a0028u },
+    { 0x1da8u, 0x10000011u, 0x341a002cu },
+    { 0x1db0u, 0x1000000fu, 0x341a002du },
+    { 0x1db8u, 0x1000000du, 0x341a0035u },
+    { 0x1dc0u, 0x1000000bu, 0x341a0036u },
+    { 0x1dc8u, 0x10000009u, 0x341a0037u },
+    { 0x1dd0u, 0x10000007u, 0x341a0038u },
+    { 0x1dd8u, 0x10000005u, 0x341a003du },
+    { 0x1de0u, 0x10000003u, 0x341a003fu },
+    { 0x1de8u, 0x10000001u, 0x341a0040u },
+    { 0x1df0u, 0x1000ffffu, 0x00000000u },
+};
+
 NT4_BOOT_TEXT static int verify_hal8089b(uint32_t hal_base)
 {
-    if (peek_word(hal_base + 0x2d4u) != 0x04110027u ||
-        peek_word(hal_base + 0x2f8u) != 0x240b0030u ||
-        peek_word(hal_base + 0x3f8u) != 0x40086000u ||
-        peek_word(hal_base + 0x4a0u) != 0x1000051eu ||
-        peek_word(hal_base + 0x4a4u) != 0u ||
-        peek_word(hal_base + 0x514u) != 0x3c088000u ||
-        peek_word(hal_base + 0x538u) != 0x3c088000u ||
-        peek_word(hal_base + 0x56cu) != 0x3c088000u ||
-        peek_word(hal_base + 0x590u) != 0x1000ffe0u ||
-        peek_word(hal_base + 0x5a0u) != 0x00064300u ||
-        peek_word(hal_base + 0xb14u) != 0x8fa80010u ||
-        peek_word(hal_base + 0xbfcu) != 0x8fa80010u ||
-        peek_word(hal_base + 0xc70u) != 0x2484ffe0u ||
-        peek_word(hal_base + 0xc7cu) != 0x2484ffe0u ||
-        peek_word(hal_base + 0xd64u) != 0x40086000u ||
-        peek_word(hal_base + 0x1510u) != 0x24030004u ||
-        peek_word(hal_base + 0x1df0u) != 0x1000ffffu)
-        return m0_fail("HALSIG", hal_base, peek_word(hal_base + 0x4a0u));
+    const uint32_t h_pe_off = peek_word(hal_base + 0x3cu);
+    if (h_pe_off < 0x40u || h_pe_off > 0x200u || (h_pe_off & 3u))
+        return m0_fail("HALPE", h_pe_off, hal_base);
+    const uint32_t *hpe = (const uint32_t *)(uintptr_t)(hal_base + h_pe_off);
+    if (hpe[0] != 0x00004550u || (hpe[1] & 0xffffu) != 0x0166u || hpe[10] != 0x000002c4u)
+        return m0_fail("HALHDR", hpe[0], hpe[10]);
+
+    for (unsigned i = 0; i < sizeof(g_hal8089b_sites) / sizeof(g_hal8089b_sites[0]); ++i) {
+        const uint32_t addr = hal_base + g_hal8089b_sites[i].rva;
+        if (peek_word(addr) != g_hal8089b_sites[i].w0 ||
+            peek_word(addr + 4u) != g_hal8089b_sites[i].w1)
+            return m0_fail("HALSIG", addr, peek_word(addr));
+    }
     return 1;
 }
 

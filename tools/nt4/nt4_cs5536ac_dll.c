@@ -870,6 +870,7 @@ typedef struct {
     DWORD           active_frame_pos_q12;
     DWORD           active_byte_credited;
     BOOL            active_hdr_done_conv;
+    DWORD           client_bytes_submitted;
     DWORD           played_client_bytes;
     DWORD           dma_bytes_sent;
     DWORD           dma_played_base_tick;
@@ -908,24 +909,50 @@ static void wod_decode_frame(const BYTE *src, DWORD idx, WORD ch, WORD bits, int
     }
 }
 
-static void wod_update_dma_progress_locked(WOD_INST *st)
+static void wod_recalc_client_pos_locked(WOD_INST *st)
 {
-    DWORD now = GetTickCount();
-    if (st->paused)
+    DWORD bps = (st->bits == 8u) ? 1u : 2u;
+    DWORD fsz = bps * (DWORD)st->channels;
+    DWORD unplayed_dma = (st->dma_bytes_sent > st->dma_played_acc_bytes)
+                         ? (st->dma_bytes_sent - st->dma_played_acc_bytes) : 0u;
+    DWORD unplayed_frames = ((unplayed_dma >> 2) * st->rate + 47999u) / 48000u;
+    DWORD unplayed_client = unplayed_frames * fsz;
+    DWORD cur_client = (st->client_bytes_submitted > unplayed_client)
+                       ? (st->client_bytes_submitted - unplayed_client) : 0u;
+    if (cur_client > st->played_client_bytes)
+        st->played_client_bytes = cur_client;
+}
+
+/* Query authoritative kernel/hardware consumption cursor (caller does NOT hold st->cs) */
+static void wod_poll_kernel_progress(WOD_INST *st)
+{
+    EnterCriticalSection(st->cs);
+    DWORD gen = st->reset_gen;
+    BOOL need_poll = (!st->stop_thread && st->hDev != INVALID_HANDLE_VALUE &&
+                      st->dma_bytes_sent > st->dma_played_acc_bytes);
+    LeaveCriticalSection(st->cs);
+    if (!need_poll)
         return;
-    if (st->dma_bytes_sent > st->dma_played_acc_bytes) {
-        DWORD dt = now - st->dma_played_base_tick;
-        DWORD adv = dt * 192u; /* 48,000 Hz * 4 B = 192 B/ms */
-        DWORD cur = st->dma_played_acc_bytes + adv;
-        if (cur >= st->dma_bytes_sent) {
-            st->dma_played_acc_bytes = st->dma_bytes_sent;
-            st->dma_played_base_tick = now;
-        } else if (dt >= 4u) {
-            st->dma_played_acc_bytes = cur;
-            st->dma_played_base_tick = now;
+
+    DWORD hw[4] = { 0u, 0u, 0u, 0u };
+    DWORD ret = 0u;
+    BOOL ok = FALSE;
+    EnterCriticalSection(st->io_cs);
+    if (!st->stop_thread && st->hDev != INVALID_HANDLE_VALUE)
+        ok = DeviceIoControl(st->hDev, IOCTL_CS5536_GET_HWPOS, 0, 0, hw, sizeof(hw), &ret, 0);
+    LeaveCriticalSection(st->io_cs);
+
+    if (ok && ret >= 16u) {
+        EnterCriticalSection(st->cs);
+        if (gen == st->reset_gen) {
+            DWORD consumed = hw[3];
+            if (consumed > st->dma_bytes_sent)
+                consumed = st->dma_bytes_sent;
+            if (consumed > st->dma_played_acc_bytes)
+                st->dma_played_acc_bytes = consumed;
+            wod_recalc_client_pos_locked(st);
         }
-    } else {
-        st->dma_played_base_tick = now;
+        LeaveCriticalSection(st->cs);
     }
 }
 
@@ -934,13 +961,13 @@ static DWORD wod_worker_thread(PVOID param)
     WOD_INST *st = (WOD_INST *)param;
 
     while (!st->stop_thread) {
+        wod_poll_kernel_progress(st);
+
         EnterCriticalSection(st->cs);
         if (st->stop_thread) {
             LeaveCriticalSection(st->cs);
             break;
         }
-
-        wod_update_dma_progress_locked(st);
         if (st->paused) {
             LeaveCriticalSection(st->cs);
             Sleep(8u);
@@ -949,7 +976,7 @@ static DWORD wod_worker_thread(PVOID param)
 
         DWORD cur_played_dma = st->dma_played_acc_bytes;
 
-        /* Complete active buffer once all frames are converted and (if final buffer) drained */
+        /* Complete active buffer ONLY once all frames were accepted by kernel AND drained */
         if (st->active_hdr && st->active_hdr_done_conv) {
             if (st->q_head != 0 || cur_played_dma >= st->dma_bytes_sent) {
                 WAVEHDR *done_hdr = st->active_hdr;
@@ -988,7 +1015,7 @@ static DWORD wod_worker_thread(PVOID param)
             st->active_hdr_done_conv = FALSE;
         }
 
-        /* Keep at most 20 ms (3840 B) queued ahead of real-time playback cursor */
+        /* Keep at most 20 ms (3840 B) queued ahead of confirmed playback cursor */
         if (st->dma_bytes_sent > cur_played_dma + 3840u) {
             LeaveCriticalSection(st->cs);
             Sleep(5u);
@@ -1001,9 +1028,10 @@ static DWORD wod_worker_thread(PVOID param)
         DWORD in_frames = (in_frame_bytes > 0u) ? (hdr->dwBufferLength / in_frame_bytes) : 0u;
         if (in_frames == 0u || st->rate < 8000u) {
             if (hdr->dwBufferLength > st->active_byte_credited)
-                st->played_client_bytes += (hdr->dwBufferLength - st->active_byte_credited);
+                st->client_bytes_submitted += (hdr->dwBufferLength - st->active_byte_credited);
             st->active_byte_credited = hdr->dwBufferLength;
             st->active_hdr_done_conv = TRUE;
+            wod_recalc_client_pos_locked(st);
             LeaveCriticalSection(st->cs);
             continue;
         }
@@ -1024,31 +1052,27 @@ static DWORD wod_worker_thread(PVOID param)
             wod_decode_frame(src, i1, st->channels, st->bits, &l1, &r1);
             int32_t l = (int32_t)l0 + ((((int32_t)l1 - (int32_t)l0) * (int32_t)frac) >> 12);
             int32_t r = (int32_t)r0 + ((((int32_t)r1 - (int32_t)r0) * (int32_t)frac) >> 12);
-            g_wod_unscaled[out_idx * 2u]     = (int16_t)l;
+            g_wod_unscaled[out_idx * 2u]      = (int16_t)l;
             g_wod_unscaled[out_idx * 2u + 1u] = (int16_t)r;
             out_idx++;
             pos += step;
         }
 
-        st->active_frame_pos_q12 = pos;
+        DWORD next_pos = pos;
         DWORD new_credited = (pos >> 12) * in_frame_bytes;
+        BOOL done_conv = FALSE;
         if (pos >= limit) {
             new_credited = hdr->dwBufferLength;
-            st->active_hdr_done_conv = TRUE;
+            done_conv = TRUE;
         }
-        if (new_credited > st->active_byte_credited) {
-            st->played_client_bytes += (new_credited - st->active_byte_credited);
-            st->active_byte_credited = new_credited;
-        }
-
         DWORD out_bytes = out_idx * 4u;
-        if (st->dma_bytes_sent <= st->dma_played_acc_bytes)
-            st->dma_played_base_tick = GetTickCount();
-        st->dma_bytes_sent += out_bytes;
         DWORD gen = st->reset_gen;
         LeaveCriticalSection(st->cs);
 
         if (out_bytes > 0u) {
+            BOOL wr_ok = FALSE;
+            DWORD kprog[2] = { 0u, 0u };
+            DWORD ret = 0u;
             EnterCriticalSection(st->io_cs);
             if (gen == st->reset_gen && !st->stop_thread) {
                 CS5536_MIXER_STATE ms;
@@ -1062,13 +1086,33 @@ static DWORD wod_worker_thread(PVOID param)
                 int32_t gr = (ms.wave_mute || ms.master_mute) ? 0 : (int32_t)((ms.wave_vol >> 16) & 0xffffu);
                 g_wod_pkt.sid = 0u;
                 for (DWORD i = 0u; i < out_idx; ++i) {
-                    g_wod_pkt.pcm[i * 2u]     = (int16_t)(((int32_t)g_wod_unscaled[i * 2u] * gl) >> 16);
+                    g_wod_pkt.pcm[i * 2u]      = (int16_t)(((int32_t)g_wod_unscaled[i * 2u] * gl) >> 16);
                     g_wod_pkt.pcm[i * 2u + 1u] = (int16_t)(((int32_t)g_wod_unscaled[i * 2u + 1u] * gr) >> 16);
                 }
-                DWORD ret = 0u;
-                DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM, &g_wod_pkt, 4u + out_bytes, 0, 0, &ret, 0);
+                wr_ok = DeviceIoControl(st->hDev, IOCTL_CS5536_WRITE_STREAM,
+                                        &g_wod_pkt, 4u + out_bytes, kprog, sizeof(kprog), &ret, 0);
             }
             LeaveCriticalSection(st->io_cs);
+
+            /* NT4-F09: Credit submitted/played counters ONLY when WRITE_STREAM succeeded! */
+            if (wr_ok) {
+                EnterCriticalSection(st->cs);
+                if (gen == st->reset_gen && !st->stop_thread && st->active_hdr == hdr) {
+                    st->active_frame_pos_q12 = next_pos;
+                    st->active_hdr_done_conv = done_conv;
+                    if (new_credited > st->active_byte_credited) {
+                        st->client_bytes_submitted += (new_credited - st->active_byte_credited);
+                        st->active_byte_credited = new_credited;
+                    }
+                    st->dma_bytes_sent += out_bytes;
+                    if (ret >= 8u && kprog[1] <= st->dma_bytes_sent && kprog[1] > st->dma_played_acc_bytes)
+                        st->dma_played_acc_bytes = kprog[1];
+                    wod_recalc_client_pos_locked(st);
+                }
+                LeaveCriticalSection(st->cs);
+            } else {
+                Sleep(10u);
+            }
         }
     }
     return 0u;
@@ -1196,7 +1240,6 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
 
         EnterCriticalSection(st->cs);
-        wod_update_dma_progress_locked(st);
         hdr->lpNext = 0;
         hdr->dwFlags &= ~WHDR_DONE;
         hdr->dwFlags |= WHDR_INQUEUE;
@@ -1213,11 +1256,9 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
     case WODM_PAUSE: {
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+        wod_poll_kernel_progress(st);
         EnterCriticalSection(st->cs);
-        if (!st->paused) {
-            wod_update_dma_progress_locked(st);
-            st->paused = TRUE;
-        }
+        st->paused = TRUE;
         LeaveCriticalSection(st->cs);
 
         EnterCriticalSection(st->io_cs);
@@ -1225,24 +1266,25 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         DWORD ret = 0u;
         DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
         LeaveCriticalSection(st->io_cs);
+        wod_poll_kernel_progress(st);
         return MMSYSERR_NOERROR;
     }
 
     case WODM_RESTART: {
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         if (!st || !st->in_use) return MMSYSERR_INVALHANDLE;
+        EnterCriticalSection(st->io_cs);
+        ULONG cmd = 2u;
+        DWORD ret = 0u;
+        DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
+        LeaveCriticalSection(st->io_cs);
+
         EnterCriticalSection(st->cs);
         if (st->paused) {
             st->dma_played_base_tick = GetTickCount();
             st->paused = FALSE;
         }
         LeaveCriticalSection(st->cs);
-
-        EnterCriticalSection(st->io_cs);
-        ULONG cmd = 2u;
-        DWORD ret = 0u;
-        DeviceIoControl(st->hDev, IOCTL_CS5536_PLAY_CTRL, &cmd, 4u, 0, 0, &ret, 0);
-        LeaveCriticalSection(st->io_cs);
         return MMSYSERR_NOERROR;
     }
 
@@ -1266,6 +1308,7 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         st->active_frame_pos_q12 = 0u;
         st->active_byte_credited = 0u;
         st->active_hdr_done_conv = FALSE;
+        st->client_bytes_submitted = 0u;
         st->played_client_bytes = 0u;
         st->dma_bytes_sent = 0u;
         st->dma_played_acc_bytes = 0u;
@@ -1300,6 +1343,7 @@ DWORD wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WOD_INST *st = (WOD_INST *)(uintptr_t)dwUser;
         MMTIME *mmt = (MMTIME *)(uintptr_t)dwParam1;
         if (!st || !st->in_use || !mmt || dwParam2 < 8u) return MMSYSERR_INVALPARAM;
+        wod_poll_kernel_progress(st);
         EnterCriticalSection(st->cs);
         DWORD cb = st->played_client_bytes;
         DWORD fsz = ((st->bits == 8u) ? 1u : 2u) * (DWORD)st->channels;
@@ -1363,9 +1407,13 @@ typedef struct {
     WAVEHDR        *q_head;
     WAVEHDR        *q_tail;
     WAVEHDR        *active_hdr;
+    volatile DWORD  capture_gen;
     volatile BOOL   in_use;
     volatile BOOL   capturing;
     volatile BOOL   stop_thread;
+#ifdef NT4_TEST_INJECT
+    volatile DWORD  inject_post_read_delay_ms;
+#endif
     DWORD           cs[8];
 } WID_INST;
 
@@ -1386,17 +1434,29 @@ static DWORD wid_worker_thread(PVOID param)
     if (step == 0u) step = 4096u;
 
     while (!st->stop_thread) {
-        if (!st->capturing) {
+        EnterCriticalSection(st->cs);
+        BOOL cap = st->capturing && !st->stop_thread;
+        DWORD req_gen = st->capture_gen;
+        LeaveCriticalSection(st->cs);
+
+        if (!cap) {
             phase = 0u;
             Sleep(10u);
             continue;
         }
         DWORD got_bytes = 0u;
-        DeviceIoControl(st->hDev, IOCTL_CS5536_REC_READ, 0, 0, g_rec_raw, sizeof(g_rec_raw), &got_bytes, 0);
-        if (got_bytes < 4u) {
+        if (!DeviceIoControl(st->hDev, IOCTL_CS5536_REC_READ, 0, 0, g_rec_raw, sizeof(g_rec_raw), &got_bytes, 0) ||
+            got_bytes < 4u) {
             Sleep(10u);
             continue;
         }
+#ifdef NT4_TEST_INJECT
+        if (st->inject_post_read_delay_ms > 0u) {
+            DWORD dms = st->inject_post_read_delay_ms;
+            st->inject_post_read_delay_ms = 0u;
+            Sleep(dms);
+        }
+#endif
         DWORD in_frames = got_bytes >> 2;
         DWORD in_limit = in_frames << 12;
 
@@ -1404,7 +1464,8 @@ static DWORD wid_worker_thread(PVOID param)
             WAVEHDR *done_hdr = 0;
 
             EnterCriticalSection(st->cs);
-            if (!st->capturing || st->stop_thread) {
+            /* NT4-F12: Discard in-flight chunk if STOP/RESET changed capture_gen! */
+            if (!st->capturing || st->stop_thread || st->capture_gen != req_gen) {
                 LeaveCriticalSection(st->cs);
                 phase = 0u;
                 break;
@@ -1485,6 +1546,13 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
     if (uMsg == DRVM_INIT) return MMSYSERR_NOERROR;
     if (uMsg == WIDM_GETNUMDEVS) return 1u;
     if (uDeviceID != 0u) return MMSYSERR_BADDEVICEID;
+#ifdef NT4_TEST_INJECT
+    if (uMsg == 0x7FF0u) {
+        if (g_wid.in_use)
+            g_wid.inject_post_read_delay_ms = dwParam1;
+        return MMSYSERR_NOERROR;
+    }
+#endif
 
     switch (uMsg) {
     case WIDM_GETDEVCAPS: {
@@ -1558,6 +1626,7 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
             return WAVERR_STILLPLAYING;
         }
         st->capturing = FALSE;
+        st->capture_gen++;
         st->stop_thread = TRUE;
         LeaveCriticalSection(st->cs);
 
@@ -1623,6 +1692,7 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WAVEHDR *done_hdr = 0;
         EnterCriticalSection(st->cs);
         st->capturing = FALSE;
+        st->capture_gen++;
         if (st->active_hdr) {
             WAVEHDR *hdr = st->active_hdr;
             st->active_hdr = 0;
@@ -1656,6 +1726,7 @@ DWORD widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD 
         WAVEHDR *done_head = 0;
         EnterCriticalSection(st->cs);
         st->capturing = FALSE;
+        st->capture_gen++;
         st->bytes_recorded = 0u;
         if (st->active_hdr) {
             done_head = st->active_hdr;

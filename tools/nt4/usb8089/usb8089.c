@@ -415,6 +415,23 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
         return usb_complete_irp(irp, STATUS_SUCCESS, 0u, IO_NO_INCREMENT);
     }
 
+    case IOCTL_USB8089_GET_COUNTERS: {
+        if (!buf || out_len < sizeof(USB8089_COUNTERS_OUT))
+            return usb_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u, IO_NO_INCREMENT);
+        USB8089_COUNTERS_OUT *co = (USB8089_COUNTERS_OUT *)buf;
+        usb_mem_zero(co, sizeof(*co));
+        co->msc_sync_count         = g_usb.msc_sync_count;
+        co->iaa_reclaim_count      = g_usb.iaa_reclaim_count;
+        co->iaa_fallback_count     = g_usb.iaa_fallback_count;
+        co->periodic_reclaim_count = g_usb.periodic_reclaim_count;
+        co->dpc_barrier_count      = g_usb.dpc_barrier_count;
+        co->set_mode_quiesce_count = g_usb.set_mode_quiesce_count;
+        co->dma_pinned_count       = g_usb.dma_pinned_count;
+        co->unit_attn_abort_count  = g_usb.unit_attn_abort_count;
+        return usb_complete_irp(irp, STATUS_SUCCESS, sizeof(USB8089_COUNTERS_OUT), IO_NO_INCREMENT);
+    }
+
+#ifdef NT4_TEST_INJECT
     case IOCTL_USB8089_MSC_INJECT: {
         if (!buf || out_len < sizeof(USB8089_INJECT_IO))
             return usb_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u, IO_NO_INCREMENT);
@@ -422,6 +439,8 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
         usb_mem_zero(&req, sizeof(req));
         if (in_len >= 16u)
             usb_mem_copy(&req, buf, (in_len < sizeof(req)) ? in_len : sizeof(req));
+
+        ULONG pipe_state_out = 0u;
         if (req.cmd == 1u) {
             g_usb.inject_mode  = req.mode;
             g_usb.inject_param = req.param;
@@ -449,14 +468,104 @@ static NTSTATUS usb_ctrl_ioctl(PVOID irp)
                 usb_lock_release(&s->io_lock);
                 usb_msc_sync_symlink(sl);
             }
+        } else if (req.cmd == 4u) {
+            /* Controlled F01 two-generation EHCI/OHCI descriptor state unit check under async_lock */
+            ULONG sub = req.mode;
+            ULONG hidx = req.param & 0x7u;
+            if (hidx < g_usb.hc_count && g_usb.hcs[hidx].present) {
+                USB_HC *hc = &g_usb.hcs[hidx];
+                UCHAR oirql = 0u;
+                KeAcquireSpinLock(&g_usb.async_lock, &oirql);
+                if (sub == 1u && hc->type == HC_TYPE_EHCI) {
+                    /* Unlink slot 10 (gen N) -> arm IAAD -> unlink slot 11 (gen N+1) while IAAD suppressed */
+                    g_usb.inject_mode  = 4u;
+                    g_usb.inject_armed = 1u;
+                    hc->async_pipes[10].is_periodic   = 0u;
+                    hc->async_pipes[10].reclaim_stamp = ++hc->async_reclaim_gen;
+                    hc->async_pipes[10].in_use        = USB_PIPE_RECLAIMING;
+                    usb_ehci_arm_iaa_locked(hc);
+                    hc->async_pipes[11].is_periodic   = 0u;
+                    hc->async_pipes[11].reclaim_stamp = ++hc->async_reclaim_gen;
+                    hc->async_pipes[11].in_use        = USB_PIPE_RECLAIMING;
+                    usb_reclaim_pending_pipes_locked(hc);
+                    pipe_state_out = (hc->async_pipes[10].in_use & 0xfu) |
+                                     ((hc->async_pipes[11].in_use & 0xfu) << 4) |
+                                     ((hc->iaa_armed & 0x1u) << 8);
+                } else if (sub == 2u && hc->type == HC_TYPE_EHCI) {
+                    /* Deliver ONE single IAA completion: slot 10 MUST free, slot 11 MUST stay RECLAIMING! */
+                    if (hc->iaa_armed) {
+                        hc->iaa_armed = 0u;
+                        hc->async_iaa_acked_gen = hc->iaa_target_gen;
+                        g_usb.iaa_reclaim_count++;
+                        if ((LONG)(hc->async_reclaim_gen - hc->async_iaa_acked_gen) > 0)
+                            usb_ehci_arm_iaa_locked(hc);
+                    }
+                    usb_reclaim_pending_pipes_locked(hc);
+                    pipe_state_out = (hc->async_pipes[10].in_use & 0xfu) |
+                                     ((hc->async_pipes[11].in_use & 0xfu) << 4) |
+                                     ((hc->iaa_armed & 0x1u) << 8);
+                } else if (sub == 3u && hc->type == HC_TYPE_EHCI) {
+                    /* Release suppression so second IAA completes slot 11 naturally */
+                    g_usb.inject_mode  = 0u;
+                    g_usb.inject_armed = 0u;
+                    usb_reclaim_pending_pipes_locked(hc);
+                    pipe_state_out = (hc->async_pipes[10].in_use & 0xfu) |
+                                     ((hc->async_pipes[11].in_use & 0xfu) << 4) |
+                                     ((hc->iaa_armed & 0x1u) << 8);
+                } else if (sub == 4u && hc->type == HC_TYPE_OHCI) {
+                    /* Unlink OHCI slot 10 while frame counter frozen (mode 5 or 6) */
+                    g_usb.inject_mode  = (req.count == 6u) ? 6u : 5u;
+                    g_usb.inject_armed = 1u;
+                    hc->ohci_ple_stop_tick = 0u;
+                    hc->async_pipes[10].is_periodic   = 1u;
+                    hc->async_pipes[10].reclaim_stamp = ((OHCI_HCCA *)hc->dma_kseg1)->frame_no;
+                    hc->async_pipes[10].reclaim_tick  = g_usb.reap_ticks;
+                    hc->async_pipes[10].in_use        = USB_PIPE_RECLAIMING;
+                    pipe_state_out = hc->async_pipes[10].in_use & 0xfu;
+                } else if (sub == 5u && hc->type == HC_TYPE_OHCI) {
+                    /* Query OHCI slot 10 state (optionally clearing stuck_ple if req.count==0) */
+                    if (req.count == 0u) {
+                        g_usb.inject_mode  = 0u;
+                        g_usb.inject_armed = 0u;
+                        hc->async_pipes[10].in_use = USB_PIPE_FREE;
+                        hc->ohci_ple_stop_tick = 0u;
+                        hc_write32(hc->mmio, OHCI_CONTROL, hc_read32(hc->mmio, OHCI_CONTROL) | OHCI_CTRL_PLE);
+                    }
+                    pipe_state_out = (hc->async_pipes[10].in_use & 0xfu) |
+                                     ((hc->ohci_ple_stop_tick ? 1u : 0u) << 8);
+                }
+                KeReleaseSpinLock(&g_usb.async_lock, oirql);
+            }
+        } else if (req.cmd == 5u) {
+            volatile ULONG *f02 = (volatile ULONG *)(uintptr_t)0xa02ff310u;
+            if (req.mode != 0u) {
+                f02[0] = req.mode;
+                f02[1] = 0u;
+                f02[2] = 0u;
+            }
+            pipe_state_out = (f02[1] & 0xffffu) | ((f02[2] == 0xFA110402u ? 1u : 0u) << 16);
         }
+
+        /* Zero entire output buffer first so NO uninitialized kernel bytes ever escape! */
         USB8089_INJECT_IO *out_io = (USB8089_INJECT_IO *)buf;
+        usb_mem_zero(out_io, sizeof(*out_io));
+        out_io->cmd                    = req.cmd;
+        out_io->mode                   = g_usb.inject_mode;
+        out_io->param                  = pipe_state_out;
+        out_io->count                  = g_usb.inject_armed;
         out_io->msc_sync_count         = g_usb.msc_sync_count;
         out_io->iaa_reclaim_count      = g_usb.iaa_reclaim_count;
         out_io->iaa_fallback_count     = g_usb.iaa_fallback_count;
         out_io->periodic_reclaim_count = g_usb.periodic_reclaim_count;
+        if (req.cmd == 6u) {
+            volatile ULONG *ql = (volatile ULONG *)(uintptr_t)0xa02ff320u;
+            out_io->mode  = ql[0];
+            out_io->param = (ql[1] << 28) | (ql[3] & 0x0fffffffu);
+            out_io->count = ql[2];
+        }
         return usb_complete_irp(irp, STATUS_SUCCESS, sizeof(USB8089_INJECT_IO), IO_NO_INCREMENT);
     }
+#endif
 
     case IOCTL_USB8089_WAIT_VOL_CHANGE: {
         if (!buf || out_len < sizeof(USB8089_VOL_STATE))
@@ -700,7 +809,10 @@ static void Usb8089Unload(PVOID driver_obj)
     }
     KeCancelTimer(&g_usb.reap_timer);
 
-    /* Drain any in-flight DPCs, async URB callbacks, and IRP/URB callers */
+    /* Drain any queued-but-unentered processor DPCs deterministically via FIFO barrier DPC */
+    usb_flush_queued_dpcs();
+
+    /* Drain any in-flight DPCs that dropped async_lock for callbacks, and active IRP/URB callers */
     for (;;) {
         UCHAR oirql = 0u;
         KeAcquireSpinLock(&g_usb.async_lock, &oirql);
@@ -710,33 +822,38 @@ static void Usb8089Unload(PVOID driver_obj)
             break;
         usb_delay_ms(5u);
     }
-    usb_delay_ms(15u);
 
-    /* Stop HC DMA engines and confirm EHCI HCHalted before freeing DMA pages */
+    /* Stop HC DMA engines and confirm hardware halt BEFORE freeing contiguous DMA pages (NT4-F02) */
+    ULONG pinned_any = 0u;
     for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
         USB_HC *hc = &g_usb.hcs[h];
         if (!hc->present) continue;
         hc->operational = 0u;
-        if (hc->type == HC_TYPE_OHCI && hc->mmio) {
-            hc_write32(hc->mmio, OHCI_CONTROL, OHCI_CTRL_HCFS_RESET);
-            KeStallExecutionProcessor(200u);
-        } else if (hc->type == HC_TYPE_EHCI && hc->op_base) {
-            hc_write32(hc->op_base, EHCI_USBCMD, 0u);
-            for (ULONG k = 0u; k < 200u; ++k) {
-                if (hc_read32(hc->op_base, EHCI_USBSTS) & EHCI_STS_HALT)
-                    break;
-                KeStallExecutionProcessor(50u);
+        BOOLEAN halted = usb_hc_quiesce_hw(hc, TRUE);
+        if (halted && !hc->dma_pinned) {
+            if (hc->dma_va) {
+                MmFreeContiguousMemory(hc->dma_va);
+                hc->dma_va = 0;
             }
-        }
-        if (hc->dma_va) {
-            MmFreeContiguousMemory(hc->dma_va);
-            hc->dma_va = 0;
+        } else {
+            /* Fail-safe: controller did not prove DMA halt — keep 96 KiB DMA region pinned! */
+            hc->dma_pinned = 1u;
+            g_usb.dma_pinned_count++;
+            pinned_any++;
         }
         if (hc->mmio) {
             MmUnmapIoSpace((PVOID)hc->mmio, hc->mmio_size);
             hc->mmio = 0;
         }
     }
+    if (pinned_any && USB_M0_DIAG->magic == M0_DIAG_MAGIC_VAL) {
+        USB_M0_DIAG->usb_last_err = 0xDEAD0402u;
+        USB_M0_DIAG->usb_detail   = pinned_any;
+    }
+#ifdef NT4_TEST_INJECT
+    if (pinned_any)
+        *(volatile ULONG *)(uintptr_t)0xa02ff314u = pinned_any;
+#endif
 
     const WCHAR *syms[3] = { g_disk_sym_0, g_disk_sym_1, g_disk_sym_2 };
     for (ULONG sl = 0u; sl < USB8089_MAX_SLOTS; ++sl) {
@@ -881,15 +998,42 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID reg_path)
         KeSetTimer(&g_usb.reap_timer, due, &g_usb.reap_dpc);
     }
 
-    /* 7. Spawn background hotplug & hub polling kernel thread */
+    /* 7. Spawn background hotplug & hub polling kernel thread (NT4-F02: abort cleanly if unreferenced!) */
     HANDLE th = 0;
     g_usb.poll_thread_obj = 0;
-    if (PsCreateSystemThread(&th, 0x001fffffu, 0, 0, 0,
-                             (PVOID)Usb8089PollThread, 0) == STATUS_SUCCESS && th) {
-        ObReferenceObjectByHandle(th, 0x00100000u /* SYNCHRONIZE */, 0, 0,
-                                  &g_usb.poll_thread_obj, 0);
-        ZwClose(th);
+    NTSTATUS th_st = PsCreateSystemThread(&th, 0x001fffffu, 0, 0, 0,
+                                          (PVOID)Usb8089PollThread, 0);
+    if (th_st != STATUS_SUCCESS || !th) {
+        Usb8089Unload(driver_obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    NTSTATUS ref_st = ObReferenceObjectByHandle(th, 0x00100000u /* SYNCHRONIZE */, 0, 0,
+                                                &g_usb.poll_thread_obj, 0);
+#ifdef NT4_TEST_INJECT
+    /* Test-only hook: resident 0xa02ff310 == 0xF0200001u forces thread ref failure once */
+    if (*(volatile ULONG *)(uintptr_t)0xa02ff310u == 0xF0200001u) {
+        *(volatile ULONG *)(uintptr_t)0xa02ff310u = 0u;
+        if (ref_st == STATUS_SUCCESS && g_usb.poll_thread_obj) {
+            ObfDereferenceObject(g_usb.poll_thread_obj);
+            g_usb.poll_thread_obj = 0;
+        }
+        ref_st = STATUS_INSUFFICIENT_RESOURCES;
+    }
+#endif
+    if (ref_st != STATUS_SUCCESS || !g_usb.poll_thread_obj) {
+        g_usb.stop_thread = 1u;
+        KeSetEvent(&g_usb.rescan_event, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(th, FALSE, 0);
+        ZwClose(th);
+        Usb8089Unload(driver_obj);
+        if (USB_M0_DIAG->magic == M0_DIAG_MAGIC_VAL)
+            USB_M0_DIAG->usb_last_err = 0xFA110402u;
+#ifdef NT4_TEST_INJECT
+        *(volatile ULONG *)(uintptr_t)0xa02ff318u = 0xFA110402u;
+#endif
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ZwClose(th);
 
     return STATUS_SUCCESS;
 }

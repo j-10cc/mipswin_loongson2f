@@ -75,13 +75,21 @@ static DWORD         g_pk_count = 0u;
 static DWORD         g_crc_tbl[256];
 static BOOL          g_crc_inited = 0u;
 
-#define FAIL_NONE           0u
-#define FAIL_STAGE_CREATE   1u
-#define FAIL_STAGE_WRITE    2u
-#define FAIL_STAGE_FLUSH    3u
-#define FAIL_STAGE_REPLACE  4u
-#define FAIL_STAGE_SVC      5u
+static BOOL          g_rollback_failed = 0u;
+static WCHAR         g_unrecovered_bak[260];
+static WCHAR         g_unrecovered_dst[260];
+
+#ifdef NT4_TEST_INJECT
+#define FAIL_NONE            0u
+#define FAIL_STAGE_CREATE    1u
+#define FAIL_STAGE_WRITE     2u
+#define FAIL_STAGE_FLUSH     3u
+#define FAIL_STAGE_REPLACE   4u
+#define FAIL_STAGE_SVC       5u
+#define FAIL_STAGE_MIDRENAME 6u
+#define FAIL_STAGE_ROLLBACK  7u
 static DWORD         g_inject_fail = FAIL_NONE;
+#endif
 
 static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"SM712 Display Driver (1024x600 High Color, 60Hz)",
@@ -519,16 +527,103 @@ static BOOL compute_file_crc(const WCHAR *path, DWORD *out_sz, DWORD *out_crc)
     return 1u;
 }
 
+static BOOL copy_raw_file_w(const WCHAR *src, const WCHAR *dst)
+{
+    HANDLE in_f = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              0, OPEN_EXISTING, 0u, 0);
+    if (in_f == INVALID_HANDLE_VALUE)
+        return 0u;
+    HANDLE out_f = CreateFileW(dst, GENERIC_WRITE, FILE_SHARE_READ,
+                               0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (out_f == INVALID_HANDLE_VALUE) {
+        CloseHandle(in_f);
+        return 0u;
+    }
+    BYTE buf[4096];
+    BOOL ok = 1u;
+    for (;;) {
+        DWORD rd = 0u, wr = 0u;
+        if (!ReadFile(in_f, buf, sizeof(buf), &rd, 0)) { ok = 0u; break; }
+        if (rd == 0u) break;
+        if (!WriteFile(out_f, buf, rd, &wr, 0) || wr != rd) { ok = 0u; break; }
+    }
+    if (ok && !FlushFileBuffers(out_f))
+        ok = 0u;
+    CloseHandle(out_f);
+    CloseHandle(in_f);
+    if (!ok)
+        DeleteFileW(dst);
+    return ok;
+}
+
+static void format_backup_slot(const WCHAR *abs_dst, DWORD slot, WCHAR *bak_out)
+{
+    yl_wcpy(bak_out, abs_dst, 252u);
+    if (slot == 0u) {
+        yl_wcat_ascii(bak_out, ".old", 260u);
+    } else {
+        char sfx[8] = { '.', 'o', 'l', (char)('0' + slot), 0 };
+        yl_wcat_ascii(bak_out, sfx, 260u);
+    }
+}
+
+/* NT4-F10: Self-heal if a prior run crashed between MoveFile(dst -> bak) and MoveFile(.new -> dst) */
+static BOOL recover_interrupted_file(const WCHAR *abs_dst)
+{
+    if (file_exists_w(abs_dst))
+        return 1u;
+    for (INT s = 9; s >= 0; --s) {
+        WCHAR cand[260];
+        format_backup_slot(abs_dst, (DWORD)s, cand);
+        if (file_exists_w(cand)) {
+            clear_readonly_w(cand);
+            if (!MoveFileW(cand, abs_dst))
+                (void)copy_raw_file_w(cand, abs_dst);
+            if (file_exists_w(abs_dst)) {
+                WCHAR tmp_new[260];
+                yl_wcpy(tmp_new, abs_dst, 252u);
+                yl_wcat_ascii(tmp_new, ".new", 260u);
+                clear_readonly_w(tmp_new);
+                DeleteFileW(tmp_new);
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void record_unrecovered_backup(const WCHAR *bak_path, const WCHAR *abs_dst)
+{
+    g_rollback_failed = 1u;
+    yl_wcpy(g_unrecovered_bak, bak_path, 260u);
+    yl_wcpy(g_unrecovered_dst, abs_dst, 260u);
+
+    CreateDirectoryW(u"C:\\DRV8089", 0);
+    HANDLE hf = CreateFileW(u"C:\\DRV8089\\ROLLBACK.TXT", GENERIC_WRITE, FILE_SHARE_READ,
+                            0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (hf != INVALID_HANDLE_VALUE) {
+        char line[600];
+        DWORD p = 0u;
+        const char *pfx = "ROLLBACK_FAILED backup=";
+        for (DWORD i = 0u; pfx[i] && p < 580u; ++i) line[p++] = pfx[i];
+        for (DWORD i = 0u; bak_path[i] && p < 580u; ++i)
+            line[p++] = (bak_path[i] < 128u) ? (char)bak_path[i] : '?';
+        const char *mid = " target=";
+        for (DWORD i = 0u; mid[i] && p < 580u; ++i) line[p++] = mid[i];
+        for (DWORD i = 0u; abs_dst[i] && p < 590u; ++i)
+            line[p++] = (abs_dst[i] < 128u) ? (char)abs_dst[i] : '?';
+        line[p++] = '\r'; line[p++] = '\n';
+        DWORD wr = 0u;
+        WriteFile(hf, line, p, &wr, 0);
+        FlushFileBuffers(hf);
+        CloseHandle(hf);
+    }
+}
+
 static BOOL select_free_backup_path(const WCHAR *abs_dst, WCHAR *bak_out)
 {
     for (DWORD slot = 0u; slot < 10u; ++slot) {
-        yl_wcpy(bak_out, abs_dst, 252u);
-        if (slot == 0u) {
-            yl_wcat_ascii(bak_out, ".old", 260u);
-        } else {
-            char sfx[8] = { '.', 'o', 'l', (char)('0' + slot), 0 };
-            yl_wcat_ascii(bak_out, sfx, 260u);
-        }
+        format_backup_slot(abs_dst, slot, bak_out);
         if (file_exists_w(bak_out)) {
             clear_readonly_w(bak_out);
             DeleteFileW(bak_out);
@@ -539,7 +634,7 @@ static BOOL select_free_backup_path(const WCHAR *abs_dst, WCHAR *bak_out)
     return 0u;
 }
 
-/* Atomically swaps verified `tmp_new` into `abs_dst` with full rollback on failure.
+/* Atomically swaps verified `tmp_new` into `abs_dst` with checked rollback & backup reporting.
  * Never schedules MOVEFILE_DELAY_UNTIL_REBOOT until AFTER `abs_dst` is verified in place. */
 static BOOL commit_staged_file(const WCHAR *tmp_new, const WCHAR *abs_dst,
                                DWORD exp_size, DWORD exp_crc)
@@ -562,7 +657,16 @@ static BOOL commit_staged_file(const WCHAR *tmp_new, const WCHAR *abs_dst,
         }
     }
 
-    BOOL rep_ok = (g_inject_fail == FAIL_STAGE_REPLACE) ? 0u : MoveFileW(tmp_new, abs_dst);
+#ifdef NT4_TEST_INJECT
+    if (g_inject_fail == FAIL_STAGE_MIDRENAME) {
+        /* Simulate hard process termination right between the two renames (NT4-F10) */
+        ExitProcess(3u);
+    }
+    BOOL rep_ok = (g_inject_fail == FAIL_STAGE_REPLACE || g_inject_fail == FAIL_STAGE_ROLLBACK)
+                  ? 0u : MoveFileW(tmp_new, abs_dst);
+#else
+    BOOL rep_ok = MoveFileW(tmp_new, abs_dst);
+#endif
     if (!rep_ok || !file_matches_crc(abs_dst, exp_size, exp_crc)) {
         if (rep_ok) {
             clear_readonly_w(abs_dst);
@@ -571,8 +675,19 @@ static BOOL commit_staged_file(const WCHAR *tmp_new, const WCHAR *abs_dst,
             clear_readonly_w(tmp_new);
             DeleteFileW(tmp_new);
         }
-        if (had_existing)
-            MoveFileW(bak_path, abs_dst);
+        if (had_existing) {
+            BOOL rb_ok = 0u;
+#ifdef NT4_TEST_INJECT
+            if (g_inject_fail != FAIL_STAGE_ROLLBACK)
+#endif
+            {
+                rb_ok = MoveFileW(bak_path, abs_dst);
+                if (!rb_ok)
+                    rb_ok = copy_raw_file_w(bak_path, abs_dst);
+            }
+            if (!rb_ok || !file_exists_w(abs_dst))
+                record_unrecovered_backup(bak_path, abs_dst);
+        }
         return 0u;
     }
 
@@ -586,14 +701,17 @@ static BOOL commit_staged_file(const WCHAR *tmp_new, const WCHAR *abs_dst,
 
 static BOOL write_verified_buf(const WCHAR *abs_dst, const BYTE *buf, DWORD len, DWORD exp_crc)
 {
+    (void)recover_interrupted_file(abs_dst);
     WCHAR tmp_new[260];
     yl_wcpy(tmp_new, abs_dst, 252u);
     yl_wcat_ascii(tmp_new, ".new", 260u);
     clear_readonly_w(tmp_new);
     DeleteFileW(tmp_new);
 
+#ifdef NT4_TEST_INJECT
     if (g_inject_fail == FAIL_STAGE_CREATE)
         return 0u;
+#endif
 
     HANDLE out = CreateFileW(tmp_new, GENERIC_WRITE, FILE_SHARE_READ,
                              0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
@@ -602,16 +720,24 @@ static BOOL write_verified_buf(const WCHAR *abs_dst, const BYTE *buf, DWORD len,
 
     DWORD wr = 0u;
     BOOL wok = 0u;
+#ifdef NT4_TEST_INJECT
     if (g_inject_fail == FAIL_STAGE_WRITE) {
         DWORD half = len >> 1;
         if (half > 0u)
             WriteFile(out, buf, half, &wr, 0);
         wok = 0u;
-    } else {
+    } else
+#endif
+    {
         wok = WriteFile(out, buf, len, &wr, 0) && (wr == len);
     }
     if (wok) {
-        if (g_inject_fail == FAIL_STAGE_FLUSH || !FlushFileBuffers(out))
+#ifdef NT4_TEST_INJECT
+        if (g_inject_fail == FAIL_STAGE_FLUSH)
+            wok = 0u;
+        else
+#endif
+        if (!FlushFileBuffers(out))
             wok = 0u;
     }
     CloseHandle(out);
@@ -626,10 +752,11 @@ static BOOL write_verified_buf(const WCHAR *abs_dst, const BYTE *buf, DWORD len,
 
 static BOOL copy_verified_file(const WCHAR *src_path, const WCHAR *abs_dst)
 {
+    (void)recover_interrupted_file(abs_dst);
     DWORD src_sz = 0u, src_crc = 0u;
     if (!compute_file_crc(src_path, &src_sz, &src_crc))
         return 0u;
-    if (file_matches_crc(abs_dst, src_sz, src_crc) && g_inject_fail == FAIL_NONE)
+    if (file_matches_crc(abs_dst, src_sz, src_crc))
         return 1u;
 
     WCHAR tmp_new[260];
@@ -638,8 +765,10 @@ static BOOL copy_verified_file(const WCHAR *src_path, const WCHAR *abs_dst)
     clear_readonly_w(tmp_new);
     DeleteFileW(tmp_new);
 
+#ifdef NT4_TEST_INJECT
     if (g_inject_fail == FAIL_STAGE_CREATE)
         return 0u;
+#endif
 
     HANDLE in_f = CreateFileW(src_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               0, OPEN_EXISTING, 0u, 0);
@@ -655,9 +784,12 @@ static BOOL copy_verified_file(const WCHAR *src_path, const WCHAR *abs_dst)
     BYTE *chunk = (BYTE *)VirtualAlloc(0, 65536u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     BOOL wok = chunk ? 1u : 0u;
     DWORD rem = src_sz;
+#ifdef NT4_TEST_INJECT
     if (wok && g_inject_fail == FAIL_STAGE_WRITE) {
         wok = 0u;
-    } else if (wok) {
+    } else
+#endif
+    if (wok) {
         while (rem > 0u) {
             DWORD ask = (rem > 65536u) ? 65536u : rem;
             DWORD rd = 0u, wr = 0u;
@@ -672,7 +804,12 @@ static BOOL copy_verified_file(const WCHAR *src_path, const WCHAR *abs_dst)
     if (chunk)
         VirtualFree(chunk, 0u, MEM_RELEASE);
     if (wok) {
-        if (g_inject_fail == FAIL_STAGE_FLUSH || !FlushFileBuffers(out_f))
+#ifdef NT4_TEST_INJECT
+        if (g_inject_fail == FAIL_STAGE_FLUSH)
+            wok = 0u;
+        else
+#endif
+        if (!FlushFileBuffers(out_f))
             wok = 0u;
     }
     CloseHandle(out_f);
@@ -764,6 +901,7 @@ static BOOL ensure_dir_w(const WCHAR *dir)
 
 static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
 {
+    (void)recover_interrupted_file(abs_dst);
     INT idx = find_pkg_entry(key);
     if (idx >= 0) {
         const YLPK_ENTRY_V2 *e = &g_pk_entries[(DWORD)idx];
@@ -804,8 +942,10 @@ static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
                                       const WCHAR *bin_path, const WCHAR *load_group,
                                       BOOL try_start_now)
 {
+#ifdef NT4_TEST_INJECT
     if (g_inject_fail == FAIL_STAGE_SVC)
         return 0u;
+#endif
 
     BOOL scm_ok = 0u;
     SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
@@ -1334,6 +1474,16 @@ static BOOL run_installation_core(BOOL gui_mode)
     if (all_ok) {
         set_ui_status(u"Setup complete! Please reboot Windows NT 4.0 to activate all changes.",
                       u"All selected components installed. Click 'Network Setup...' to add NICs.", 24u);
+    } else if (g_rollback_failed) {
+        WCHAR msg_bak[260];
+        yl_wcpy(msg_bak, u"Rollback failed! Original backup preserved at: ", 260u);
+        yl_wcat(msg_bak, g_unrecovered_bak, 260u);
+        set_ui_status(u"CRITICAL: Replacement AND rollback failed! Backup file was preserved.",
+                      msg_bak, 24u);
+        if (gui_mode) {
+            MessageBoxW(g_hwnd, msg_bak,
+                        u"Yeeloong 8089B Setup - Manual Recovery Path", MB_OK | MB_ICONWARNING);
+        }
     } else {
         set_ui_status(u"Installation incomplete: one or more files, services, or settings failed.",
                       u"Existing files were preserved. Verify disk space and Administrator rights.", 24u);
@@ -1628,14 +1778,41 @@ static void init_paths(void)
         yl_wcpy(g_win_dir, u"C:\\WINNT", 260u);
 }
 
+static void recover_all_interrupted_targets(void)
+{
+    static const WCHAR * const rel_targets[] = {
+        u"System32\\SM712FB.DLL",
+        u"System32\\drivers\\sm712.sys",
+        u"System32\\drivers\\cs5536ac.sys",
+        u"System32\\cs5536ac.dll",
+        u"System32\\drivers\\ylpower.sys",
+        u"System32\\drivers\\usb8089.sys",
+        u"System32\\usbmon.exe",
+        u"System32\\drivers\\rtl8187b.sys",
+        u"System32\\drivers\\rtl8139.sys",
+        u"System32\\c_936.nls",
+        u"Fonts\\YLCHS01.TTF",
+        u"Fonts\\YLCHS02.TTF",
+        u"System32\\ylpanel.exe"
+    };
+    for (DWORD i = 0u; i < sizeof(rel_targets) / sizeof(rel_targets[0]); ++i) {
+        WCHAR p[260];
+        build_path2(p, g_win_dir, rel_targets[i]);
+        (void)recover_interrupted_file(p);
+    }
+}
+
 void mainCRTStartup(void)
 {
     SetErrorMode(0x0001u /* SEM_FAILCRITICALERRORS */);
     g_inst = GetModuleHandleW(0);
     init_paths();
+    recover_all_interrupted_targets();
     ylpk_init();
 
     const WCHAR *cmd = GetCommandLineW();
+    if (yl_whas_flag_ci(cmd, "recover"))
+        ExitProcess(0u);
     if (yl_whas_flag_ci(cmd, "nozh"))
         g_checked[5] = 0u;
     if (yl_whas_flag_ci(cmd, "only:audio")) {
@@ -1645,15 +1822,19 @@ void mainCRTStartup(void)
         for (DWORD i = 0u; i < ITEM_COUNT; ++i) g_checked[i] = 0u;
         g_checked[2] = 1u;
     }
-    if (yl_whas_flag_ci(cmd, "fail:create"))       g_inject_fail = FAIL_STAGE_CREATE;
-    else if (yl_whas_flag_ci(cmd, "fail:write"))   g_inject_fail = FAIL_STAGE_WRITE;
-    else if (yl_whas_flag_ci(cmd, "fail:flush"))   g_inject_fail = FAIL_STAGE_FLUSH;
-    else if (yl_whas_flag_ci(cmd, "fail:replace")) g_inject_fail = FAIL_STAGE_REPLACE;
-    else if (yl_whas_flag_ci(cmd, "fail:svc"))     g_inject_fail = FAIL_STAGE_SVC;
+#ifdef NT4_TEST_INJECT
+    if (yl_whas_flag_ci(cmd, "fail:create"))          g_inject_fail = FAIL_STAGE_CREATE;
+    else if (yl_whas_flag_ci(cmd, "fail:write"))      g_inject_fail = FAIL_STAGE_WRITE;
+    else if (yl_whas_flag_ci(cmd, "fail:flush"))      g_inject_fail = FAIL_STAGE_FLUSH;
+    else if (yl_whas_flag_ci(cmd, "fail:replace"))    g_inject_fail = FAIL_STAGE_REPLACE;
+    else if (yl_whas_flag_ci(cmd, "fail:svc"))        g_inject_fail = FAIL_STAGE_SVC;
+    else if (yl_whas_flag_ci(cmd, "fail:midrename"))  g_inject_fail = FAIL_STAGE_MIDRENAME;
+    else if (yl_whas_flag_ci(cmd, "fail:rollback"))   g_inject_fail = FAIL_STAGE_ROLLBACK;
+#endif
 
     if (yl_whas_flag_ci(cmd, "silent")) {
         BOOL ok = run_installation_core(0u);
-        ExitProcess(ok ? 0u : 1u);
+        ExitProcess(ok ? 0u : (g_rollback_failed ? 2u : 1u));
     }
 
     InitCommonControls();

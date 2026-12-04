@@ -163,7 +163,7 @@ static NTSTATUS PwrIoctl(PVOID dev_obj, PVOID irp)
     case IOCTL_YLPWR_GET_INFO: {
         if (!buf || out_len < 64u)
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
-        buf[0]  = (d->ec_present || NT4_EC_DIAG->sim_enable) ? 1u : 0u;
+        buf[0]  = (d->ec_present || NT4_EC_IS_SIM_ACTIVE()) ? 1u : 0u;
         buf[1]  = ec_read(d, EC_REG_BRIGHTNESS);
         buf[2]  = ec_read(d, EC_REG_BACKLIGHT);
         buf[3]  = ec_read(d, EC_REG_TEMP);
@@ -223,39 +223,52 @@ static NTSTATUS PwrIoctl(PVOID dev_obj, PVOID irp)
     case IOCTL_YLPWR_EC_DIAG: {
         if (!buf || out_len < sizeof(YLPWR_EC_DIAG_IO))
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0u);
+        ULONG cmd = (in_len >= 4u) ? buf[0] : 0u;
+#ifndef NT4_TEST_INJECT
+        if (cmd != 0u)
+            return complete_irp(irp, STATUS_INVALID_DEVICE_REQUEST, 0u);
+#else
+        ULONG stall = (in_len >= 8u) ? buf[1] : 0u;
+        ULONG arm_cnt = (in_len >= 8u) ? buf[1] : 1u; /* captured BEFORE output buffer is zeroed */
+        if (stall > 50u) stall = 50u;
+#endif
         nt4_ec_ensure_init();
         NT4_EC_SHARED_DIAG *diag = NT4_EC_DIAG;
-        ULONG cmd = (in_len >= 4u) ? buf[0] : 0u;
-        ULONG stall = (in_len >= 8u) ? buf[1] : 0u;
-        if (stall > 50u) stall = 50u;
+        for (ULONG z = 0u; z < sizeof(YLPWR_EC_DIAG_IO); ++z)
+            ((UCHAR *)buf)[z] = 0u;
 
         uint8_t oirql = 0u;
         KeAcquireSpinLock(NT4_EC_SPINLOCK, &oirql);
+#ifdef NT4_TEST_INJECT
         if (cmd == 1u) {
-            for (ULONG k = 0u; k < sizeof(diag->sim_regs); ++k)
-                diag->sim_regs[k] = 0u;
+            for (ULONG k = 0u; k < sizeof(NT4_EC_SIM->sim_regs); ++k)
+                NT4_EC_SIM->sim_regs[k] = 0u;
             /* Seed realistic KB3310B defaults: temp=44C, bright=6, backlight=1, AC=1, WLAN=1, 12.1V */
-            diag->sim_regs[EC_REG_TEMP - 0xF400u]          = 44u;
-            diag->sim_regs[EC_REG_BAT_POWER - 0xF400u]     = 1u;
-            diag->sim_regs[EC_REG_BACKLIGHT - 0xF400u]     = 1u;
-            diag->sim_regs[EC_REG_BRIGHTNESS - 0xF400u]    = 6u;
-            diag->sim_regs[EC_REG_WLAN - 0xF400u]          = 1u;
-            diag->sim_regs[EC_REG_BAT_VOLT_HI - 0xF400u]   = 0x2Fu;
-            diag->sim_regs[EC_REG_BAT_VOLT_HI + 1u - 0xF400u] = 0x44u;
+            NT4_EC_SIM->sim_regs[EC_REG_TEMP - 0xF400u]            = 44u;
+            NT4_EC_SIM->sim_regs[EC_REG_BAT_POWER - 0xF400u]       = 1u;
+            NT4_EC_SIM->sim_regs[EC_REG_BACKLIGHT - 0xF400u]       = 1u;
+            NT4_EC_SIM->sim_regs[EC_REG_BRIGHTNESS - 0xF400u]      = 6u;
+            NT4_EC_SIM->sim_regs[EC_REG_WLAN - 0xF400u]            = 1u;
+            NT4_EC_SIM->sim_regs[EC_REG_BAT_VOLT_HI - 0xF400u]     = 0x2Fu;
+            NT4_EC_SIM->sim_regs[EC_REG_BAT_VOLT_HI + 1u - 0xF400u] = 0x44u;
             diag->ylpwr_tx_count        = 0u;
             diag->wifi_tx_count         = 0u;
             diag->reentrancy_violations = 0u;
             diag->pair_mismatch_count   = 0u;
             diag->irql_reject_count     = 0u;
-            diag->test_stall_us         = stall;
-            diag->sim_enable            = 1u;
+            NT4_EC_SIM->test_stall_us   = stall;
+            NT4_EC_SIM->sim_enable      = 1u;
         } else if (cmd == 2u) {
-            diag->sim_enable    = 0u;
-            diag->test_stall_us = 0u;
+            NT4_EC_SIM->sim_enable    = 0u;
+            NT4_EC_SIM->test_stall_us = 0u;
+            NT4_EC_SIM->pad[1]        = 0u;
+        } else if (cmd == 3u) {
+            /* Arm 1-shot EAPOL TX failure count for F11 verification */
+            NT4_EC_SIM->pad[1] = arm_cnt;
         }
+#endif
         YLPWR_EC_DIAG_IO *out_d = (YLPWR_EC_DIAG_IO *)buf;
         out_d->cmd                   = cmd;
-        out_d->stall_us              = diag->test_stall_us;
         out_d->ylpwr_tx_count        = diag->ylpwr_tx_count;
         out_d->wifi_tx_count         = diag->wifi_tx_count;
         out_d->reentrancy_violations = diag->reentrancy_violations;
@@ -263,7 +276,10 @@ static NTSTATUS PwrIoctl(PVOID dev_obj, PVOID irp)
         out_d->irql_reject_count     = diag->irql_reject_count;
         out_d->last_addr             = diag->last_addr;
         out_d->last_val              = diag->last_val;
-        out_d->sim_enable            = diag->sim_enable;
+#ifdef NT4_TEST_INJECT
+        out_d->stall_us              = NT4_EC_SIM->test_stall_us;
+        out_d->sim_enable            = NT4_EC_SIM->sim_enable;
+#endif
         KeReleaseSpinLock(NT4_EC_SPINLOCK, oirql);
         return complete_irp(irp, STATUS_SUCCESS, sizeof(YLPWR_EC_DIAG_IO));
     }

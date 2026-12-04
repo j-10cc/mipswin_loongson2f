@@ -13,6 +13,7 @@
       "KeInitializeSpinLock",
       "KeAcquireSpinLock",
       "KeReleaseSpinLock",
+      "KeQuerySystemTime",
       "MmAllocateContiguousMemory",
       "MmFreeContiguousMemory",
       "MmGetPhysicalAddress",

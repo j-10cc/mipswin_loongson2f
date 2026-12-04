@@ -29,6 +29,10 @@ typedef struct __attribute__((packed)) {
     UCHAR bCSWStatus;
 } USB_MSC_CSW; /* 13 bytes */
 
+#define MSC_WCE_UNKNOWN  0u
+#define MSC_WCE_DISABLED 1u
+#define MSC_WCE_ENABLED  2u
+
 typedef struct {
     ULONG      dev_present;
     ULONG      dev_idx;
@@ -50,7 +54,7 @@ typedef struct {
     UCHAR      part_type;
     UCHAR      sync_unsupported;
     UCHAR      dirty_writes;
-    UCHAR      pad_msc;
+    UCHAR      wce_state; /* MSC_WCE_UNKNOWN / MSC_WCE_DISABLED / MSC_WCE_ENABLED */
     ULONG      media_id;
     PVOID      exclusive_owner_fo;
     ULONG      exclusive_media_id;
@@ -146,6 +150,7 @@ static void usb_msc_invalidate_media_locked(USB_MSC_SLOT *s, PVOID disk_dev)
     s->media_id           = 0u;
     s->dirty_writes       = 0u;
     s->sync_unsupported   = 0u;
+    s->wce_state          = MSC_WCE_UNKNOWN;
     s->total_sectors      = 0u;
     s->part_sectors       = 0u;
     s->exclusive_media_id = 0u;
@@ -171,25 +176,61 @@ static NTSTATUS usb_msc_exec_scsi_ex(USB_MSC_SLOT *s, const UCHAR *cdb, UCHAR cd
     if (!dev->active)
         return STATUS_DEVICE_NOT_CONNECTED;
 
-    /* Controlled R05 SYNCHRONIZE CACHE(10) fault injection */
-    if (cdb_len >= 1u && cdb[0] == 0x35u && g_usb.inject_armed > 0u &&
-        (g_usb.inject_mode == 20u || g_usb.inject_mode == 21u)) {
-        if (csw_status_out) *csw_status_out = 1u;
-        return STATUS_UNSUCCESSFUL;
+#ifdef NT4_TEST_INJECT
+    /* Controlled R05 / F05 / F06 SCSI fault injections (test build ONLY) */
+    if (cdb_len >= 1u && g_usb.inject_armed > 0u) {
+        if (cdb[0] == 0x35u && (g_usb.inject_mode == 20u || g_usb.inject_mode == 21u)) {
+            if (csw_status_out) *csw_status_out = 1u;
+            return STATUS_UNSUCCESSFUL;
+        }
+        if (cdb[0] == 0x2Au && g_usb.inject_mode == 25u) {
+            /* F05: simulate SD card swapped in reader without USB unplug (WRITE fails with CHECK CONDITION) */
+            if (csw_status_out) *csw_status_out = 1u;
+            return STATUS_UNSUCCESSFUL;
+        }
+        if (cdb[0] == 0x1Au && (cdb[2] & 0x3fu) == 0x08u && g_usb.inject_mode == 26u) {
+            /* F06: simulate MODE SENSE(6) Caching Mode Page (0=unsupported, 1=WCE=0, 2=WCE=1) */
+            if (g_usb.inject_param == 0u) {
+                if (csw_status_out) *csw_status_out = 1u;
+                return STATUS_UNSUCCESSFUL;
+            }
+            if (data_buf && data_len >= 16u) {
+                UCHAR *mb = (UCHAR *)data_buf;
+                usb_mem_zero(mb, data_len);
+                mb[0] = 15u; /* Mode data length */
+                mb[4] = 0x08u;
+                mb[5] = 0x0Au;
+                mb[6] = (g_usb.inject_param == 2u) ? 0x04u /* WCE=1 */ : 0x00u /* WCE=0 */;
+                g_usb.inject_armed--;
+                if (xfer_out) *xfer_out = 16u;
+                if (csw_status_out) *csw_status_out = 0u;
+                return STATUS_SUCCESS;
+            }
+        }
+        if (cdb[0] == 0x03u && data_buf && data_len >= 14u &&
+            (g_usb.inject_mode == 20u || g_usb.inject_mode == 21u ||
+             g_usb.inject_mode == 25u || (g_usb.inject_mode == 26u && g_usb.inject_param == 0u))) {
+            UCHAR *sb = (UCHAR *)data_buf;
+            usb_mem_zero(sb, data_len);
+            sb[0] = 0x70u;
+            sb[7] = 0x0Au;
+            if (g_usb.inject_mode == 25u) {
+                sb[2] = 0x06u; /* UNIT ATTENTION */
+                sb[12] = 0x28u; /* Not-ready-to-ready change, medium may have changed */
+            } else if (g_usb.inject_mode == 21u) {
+                sb[2] = 0x03u;
+                sb[12] = 0x11u;
+            } else {
+                sb[2] = 0x05u; /* ILLEGAL REQUEST */
+                sb[12] = (g_usb.inject_mode == 26u) ? 0x24u : 0x20u;
+            }
+            g_usb.inject_armed--;
+            if (xfer_out) *xfer_out = (18u < data_len) ? 18u : data_len;
+            if (csw_status_out) *csw_status_out = 0u;
+            return STATUS_SUCCESS;
+        }
     }
-    if (cdb_len >= 1u && cdb[0] == 0x03u && g_usb.inject_armed > 0u &&
-        (g_usb.inject_mode == 20u || g_usb.inject_mode == 21u) && data_buf && data_len >= 14u) {
-        UCHAR *sb = (UCHAR *)data_buf;
-        usb_mem_zero(sb, data_len);
-        sb[0] = 0x70u;
-        sb[2] = (g_usb.inject_mode == 20u) ? 0x05u : 0x03u;
-        sb[7] = 0x0Au;
-        sb[12] = (g_usb.inject_mode == 20u) ? 0x20u : 0x11u;
-        g_usb.inject_armed--;
-        if (xfer_out) *xfer_out = (18u < data_len) ? 18u : data_len;
-        if (csw_status_out) *csw_status_out = 0u;
-        return STATUS_SUCCESS;
-    }
+#endif
 
     UCHAR cbw[31];
     usb_mem_zero(cbw, sizeof(cbw));
@@ -225,6 +266,7 @@ static NTSTATUS usb_msc_exec_scsi_ex(USB_MSC_SLOT *s, const UCHAR *cdb, UCHAR cd
         UCHAR ep = is_in ? s->ep_in : s->ep_out;
         data_st = usb_hc_bulk_msg(dev, ep, data_buf, data_len, &data_act, timeout_ms);
 
+#ifdef NT4_TEST_INJECT
         /* Controlled R04 fault injections on data stage */
         if (g_usb.inject_armed > 0u && cdb_len >= 1u && cdb[0] != 0x03u) {
             if (g_usb.inject_mode == 10u && is_in && data_st == STATUS_SUCCESS && data_act >= 2u) {
@@ -240,6 +282,7 @@ static NTSTATUS usb_msc_exec_scsi_ex(USB_MSC_SLOT *s, const UCHAR *cdb, UCHAR cd
                 g_usb.inject_armed--;
             }
         }
+#endif
 
         if (data_st == STATUS_DELETE_PENDING)
             return STATUS_DELETE_PENDING;
@@ -273,6 +316,7 @@ static NTSTATUS usb_msc_exec_scsi_ex(USB_MSC_SLOT *s, const UCHAR *cdb, UCHAR cd
     ULONG residue = (ULONG)csw[8] | ((ULONG)csw[9] << 8) | ((ULONG)csw[10] << 16) | ((ULONG)csw[11] << 24);
     UCHAR csw_sts = csw[12];
 
+#ifdef NT4_TEST_INJECT
     if (g_usb.inject_armed > 0u && cdb_len >= 1u && cdb[0] != 0x03u) {
         if (g_usb.inject_mode == 11u && data_len >= 512u) {
             residue = 512u;
@@ -285,6 +329,7 @@ static NTSTATUS usb_msc_exec_scsi_ex(USB_MSC_SLOT *s, const UCHAR *cdb, UCHAR cd
             g_usb.inject_armed--;
         }
     }
+#endif
 
     if (csw_sig != MSC_CSW_SIG || csw_tag != tag || csw_sts >= 2u || residue > data_len) {
         usb_msc_bot_reset(s);
@@ -358,14 +403,24 @@ static NTSTATUS usb_msc_sync_cache_locked(USB_MSC_SLOT *s)
     if (st == STATUS_UNSUCCESSFUL) {
         UCHAR sk = 0xffu, asc = 0xffu;
         usb_msc_request_sense(s, &sk, &asc);
+        if (sk == 0x06u || sk == 0xffu) {
+            usb_msc_invalidate_media_locked(s, g_usb.disk_devs[s - &g_msc[0]]);
+            g_usb.unit_attn_abort_count++;
+            return (sk == 0x06u) ? STATUS_WRONG_VOLUME : STATUS_IO_DEVICE_ERROR;
+        }
+        if (sk == 0x02u) {
+            usb_msc_invalidate_media_locked(s, g_usb.disk_devs[s - &g_msc[0]]);
+            return (asc == 0x3Au) ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_WRONG_VOLUME;
+        }
         if (sk == 0x05u && (asc == 0x20u || asc == 0x24u)) {
             s->sync_unsupported = 1u;
-            s->dirty_writes = 0u;
-            return STATUS_SUCCESS;
-        }
-        if (sk == 0x02u && asc == 0x3Au) {
-            usb_msc_invalidate_media_locked(s, g_usb.disk_devs[s - &g_msc[0]]);
-            return STATUS_NO_MEDIA_IN_DEVICE;
+            /* NT4-F06: Command unsupported does NOT prove volatile cache is flushed unless
+             * zero writes occurred OR Caching Mode Page (0x08) positively proved WCE==0! */
+            if (!s->dirty_writes || s->wce_state == MSC_WCE_DISABLED) {
+                s->dirty_writes = 0u;
+                return STATUS_SUCCESS;
+            }
+            return STATUS_INVALID_DEVICE_REQUEST;
         }
     }
     return (st == STATUS_DELETE_PENDING) ? STATUS_DELETE_PENDING : STATUS_IO_DEVICE_ERROR;
@@ -403,16 +458,28 @@ static NTSTATUS usb_msc_rw_blocks_locked(USB_MSC_SLOT *s, ULONG phys_lba, ULONG 
                 break;
             if (st == STATUS_SUCCESS)
                 st = STATUS_IO_DEVICE_ERROR;
+#ifdef NT4_TEST_INJECT
             if (g_usb.inject_mode >= 10u && g_usb.inject_mode <= 16u)
                 break; /* Do not mask injected R04 faults with silent retry */
-            UCHAR sk = 0u, asc = 0u;
+#endif
+            UCHAR sk = 0xffu, asc = 0xffu;
             usb_msc_request_sense(s, &sk, &asc);
-            if (sk == 0x02u && asc == 0x3Au) { /* Medium not present */
+            /* NT4-F05: If reader reports UNIT ATTENTION (SK=06, card swapped without USB unplug),
+             * NOT READY (SK=02), or unreadable sense (0xff), immediately invalidate media_id and
+             * abort WITHOUT retrying so old transactions NEVER touch the new card! */
+            if (sk == 0x06u) {
                 usb_msc_invalidate_media_locked(s, g_usb.disk_devs[s - &g_msc[0]]);
-                return STATUS_NO_MEDIA_IN_DEVICE;
+                g_usb.unit_attn_abort_count++;
+                return STATUS_WRONG_VOLUME;
             }
-            if (sk == 0x07u) /* Data protect */
+            if (sk == 0x02u || sk == 0xffu) {
+                usb_msc_invalidate_media_locked(s, g_usb.disk_devs[s - &g_msc[0]]);
+                return (sk == 0x02u && asc == 0x3Au) ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_IO_DEVICE_ERROR;
+            }
+            if (sk == 0x07u)
                 return STATUS_MEDIA_WRITE_PROTECTED;
+            if (sk == 0x03u || sk == 0x04u || sk == 0x05u)
+                return STATUS_IO_DEVICE_ERROR;
         }
         if (st != STATUS_SUCCESS)
             return st;
@@ -560,8 +627,9 @@ static NTSTATUS usb_msc_refresh_media_locked(ULONG slot_idx)
             return STATUS_UNRECOGNIZED_MEDIA;
         }
 
-        /* Optional MODE_SENSE(6): variable-length response (>= 4-byte header) */
+        /* Query write-protect header & Caching Mode Page (0x08) for WCE state (NT4-F06) */
         s->write_protected = 0u;
+        s->wce_state = MSC_WCE_UNKNOWN;
         UCHAR ms_cdb[6] = { 0x1Au, 0u, 0x3Fu, 0u, 4u, 0u };
         UCHAR ms_buf[4] = { 0, 0, 0, 0 };
         ULONG ms_xfer = 0u;
@@ -569,6 +637,23 @@ static NTSTATUS usb_msc_refresh_media_locked(ULONG slot_idx)
             ms_xfer >= 4u) {
             if (ms_buf[2] & 0x80u)
                 s->write_protected = 1u;
+        } else {
+            UCHAR sk = 0u, asc = 0u;
+            usb_msc_request_sense(s, &sk, &asc);
+        }
+
+        UCHAR cp_cdb[6] = { 0x1Au, 0x08u /* DBD=1 */, 0x08u /* Caching Page */, 0u, 32u, 0u };
+        UCHAR cp_buf[32];
+        ULONG cp_xfer = 0u;
+        usb_mem_zero(cp_buf, sizeof(cp_buf));
+        if (usb_msc_exec_scsi_ex(s, cp_cdb, 6u, 1u, cp_buf, sizeof(cp_buf), 0u, &cp_xfer, &cst, 500u) == STATUS_SUCCESS &&
+            cp_xfer >= 7u) {
+            ULONG bd_len = cp_buf[3];
+            if (4u + bd_len + 3u <= cp_xfer) {
+                const UCHAR *pg = &cp_buf[4u + bd_len];
+                if ((pg[0] & 0x3fu) == 0x08u && pg[1] >= 1u)
+                    s->wce_state = (pg[2] & 0x04u) ? MSC_WCE_ENABLED : MSC_WCE_DISABLED;
+            }
         } else {
             UCHAR sk = 0u, asc = 0u;
             usb_msc_request_sense(s, &sk, &asc);

@@ -52,6 +52,7 @@ typedef struct {
 } OBJECT_ATTRIBUTES;
 
 typedef struct __attribute__((aligned(8))) { ULONG Opaque[8];    } KEVENT;
+typedef struct __attribute__((aligned(8))) { ULONG Opaque[16];   } KDPC_WIFI;
 typedef struct __attribute__((aligned(8))) { ULONG Reserved[28]; } NDIS_MINIPORT_TIMER;
 
 typedef struct {
@@ -125,6 +126,9 @@ extern void     IofCompleteRequest(PVOID Irp, char PriorityBoost);
 extern void     KeInitializeSpinLock(KSPIN_LOCK *SpinLock);
 extern void     KeAcquireSpinLock(KSPIN_LOCK *SpinLock, UCHAR *OldIrql);
 extern void     KeReleaseSpinLock(KSPIN_LOCK *SpinLock, UCHAR NewIrql);
+extern void     KeInitializeDpc(PVOID Dpc, PVOID DeferredRoutine, PVOID DeferredContext);
+extern BOOLEAN  KeInsertQueueDpc(PVOID Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
+extern void     KeSetTargetProcessorDpc(PVOID Dpc, char Number);
 extern void     KeInitializeEvent(KEVENT *Event, ULONG Type, BOOLEAN State);
 extern LONG     KeSetEvent(KEVENT *Event, LONG Increment, BOOLEAN Wait);
 extern void     KeClearEvent(KEVENT *Event);
@@ -140,6 +144,7 @@ extern NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 extern NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, PVOID ObjectType,
                                           char AccessMode, PVOID *Object, PVOID HandleInformation);
 extern void     ObfDereferenceObject(PVOID Object);
+extern NTSTATUS ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, LARGE_INTEGER *Timeout);
 
 extern NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES *ObjectAttributes);
 extern NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
@@ -363,6 +368,7 @@ typedef struct __attribute__((aligned(16))) {
     ULONG               rx_mic_err;
     ULONG               eapol_replay_drop;
     ULONG               eapol_rekey_cnt;
+    ULONG               eapol_tx_fail_cnt;
     ULONG               ptk_install_cnt;
     ULONG               gtk_install_cnt;
     UCHAR              *cur_rx_frame;
@@ -848,6 +854,21 @@ static NTSTATUS wifi_send_data_llc(const u8 da[6], u16 ethertype_be, const u8 *p
 
     if (plen > 1500u) return STATUS_INVALID_PARAMETER;
 
+#ifdef NT4_TEST_INJECT
+    /* Test-only F11 transient EAPOL reply TX failure (armed via NT4_EC_SIM->pad[1]), checked on the
+     * PLAINTEXT payload so it also covers CCMP-protected Group Msg 2/2. Targets Msg 4/4 (pairwise,
+     * empty Key Data) and Group Msg 2/2 (Secure, group) only -- never Msg 2/4 (carries RSN IE). */
+    if (ethertype_be == 0x888Eu && plen >= 99u && payload[1] == 0x03u && NT4_EC_SIM->pad[1] > 0u) {
+        u16 ki = (u16)(((u16)payload[5] << 8) | payload[6]);
+        u16 kd_len = (u16)(((u16)payload[97] << 8) | payload[98]);
+        if ((!(ki & 0x0008u) && (ki & 0x0200u)) || ((ki & 0x0008u) && kd_len == 0u)) {
+            NT4_EC_SIM->pad[1]--;
+            g_w.tx_err++;
+            return STATUS_IO_DEVICE_ERROR;
+        }
+    }
+#endif
+
     plain_llc[0] = 0xAAu; plain_llc[1] = 0xAAu; plain_llc[2] = 0x03u;
     plain_llc[3] = 0x00u; plain_llc[4] = 0x00u; plain_llc[5] = 0x00u;
     plain_llc[6] = (u8)(ethertype_be >> 8);
@@ -963,11 +984,11 @@ static void wifi_commit_gtk(u8 new_idx, const u8 *new_key, u32 key_bytes, const 
     }
 }
 
-static int wifi_extract_gtk_kde(const u8 *plain, u32 plen, const u8 key_rsc[8])
+static int wifi_parse_gtk_kde(const u8 *plain, u32 plen, u8 *out_idx, const u8 **out_gtk, u32 *out_len)
 {
     u32 need_len = (g_w.target_grp_cipher == WIFI_CIPHER_TKIP) ? 32u : 16u;
     u32 pos = 0u;
-    int installed = 0;
+    int found = 0;
     while (pos + 2u <= plen) {
         u8 id = plain[pos];
         if (id == 0x00u) { pos++; continue; }
@@ -979,13 +1000,15 @@ static int wifi_extract_gtk_kde(const u8 *plain, u32 plen, const u8 key_rsc[8])
             plain[pos + 4u] == 0xACu && plain[pos + 5u] == 0x01u) {
             u32 gbytes = (u32)elen - 6u; /* elen = 4B OUI+Type + 2B KeyID/Flags + GTK */
             if (gbytes >= need_len) {
-                wifi_commit_gtk(plain[pos + 6u] & 0x03u, plain + pos + 8u, gbytes, key_rsc);
-                installed = 1;
+                *out_idx = plain[pos + 6u] & 0x03u;
+                *out_gtk = plain + pos + 8u;
+                *out_len = gbytes;
+                found = 1;
             }
         }
         pos += 2u + elen;
     }
-    return installed;
+    return found;
 }
 
 static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_protected)
@@ -1057,7 +1080,10 @@ static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_p
         wifi_build_rsn_ie(reply + 99u, g_w.target_grp_cipher);
 
         wifi_compute_eapol_mic(key_ver, g_w.pending_ptk /* KCK */, reply, 99u + 22u, reply + 81u);
-        (void)wifi_send_data_llc(sa, 0x888Eu, reply, 99u + 22u, was_protected, 0u);
+        if (wifi_send_data_llc(sa, 0x888Eu, reply, 99u + 22u, was_protected, 0u) != STATUS_SUCCESS) {
+            g_w.eapol_tx_fail_cnt++;
+            return;
+        }
         if (!g_w.ptk_installed) {
             g_w.eapol_step  = 2u;
             g_w.state_ticks = 0u;
@@ -1095,14 +1121,14 @@ static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_p
             return;
         if (aes128_key_unwrap(cand_ptk + 16u /* KEK */, eapol + 99u, kd_len, unwrapped) != 0)
             return;
-        if (!wifi_extract_gtk_kde(unwrapped, (u32)kd_len - 8u, eapol + 73u))
+        u8 parsed_gtk_idx = 0u;
+        const u8 *parsed_gtk = 0;
+        u32 parsed_gtk_len = 0u;
+        if (!wifi_parse_gtk_kde(unwrapped, (u32)kd_len - 8u, &parsed_gtk_idx, &parsed_gtk, &parsed_gtk_len))
             return;
 
-        /* Commit verified EAPOL Replay Counter */
-        g_w.eapol_rc_valid = 1u;
-        g_w.eapol_rc_hi    = rc_hi;
-        g_w.eapol_rc_lo    = rc_lo;
-
+        /* NT4-F11: Transmit Msg 4/4 FIRST and verify success BEFORE committing eapol_rc,
+         * GTK, PTK, or WIFI_STATE_CONNECTED so a failed TX allows clean AP retransmission! */
         c_mem_zero(reply, 128u);
         u16 r_ki = (u16)(key_ver | 0x0008u | 0x0100u | (key_info & 0x0200u));
         reply[0] = 0x01u;
@@ -1113,7 +1139,16 @@ static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_p
         c_mem_copy(reply + 9u, eapol + 9u, 8u);
 
         wifi_compute_eapol_mic(key_ver, cand_ptk /* KCK */, reply, 99u, reply + 81u);
-        (void)wifi_send_data_llc(sa, 0x888Eu, reply, 99u, was_protected, 0u);
+        if (wifi_send_data_llc(sa, 0x888Eu, reply, 99u, was_protected, 0u) != STATUS_SUCCESS) {
+            g_w.eapol_tx_fail_cnt++;
+            return;
+        }
+
+        /* Msg 4/4 submitted to hardware: commit Replay Counter, GTK, and (once per ANonce) PTK */
+        g_w.eapol_rc_valid = 1u;
+        g_w.eapol_rc_hi    = rc_hi;
+        g_w.eapol_rc_lo    = rc_lo;
+        wifi_commit_gtk(parsed_gtk_idx, parsed_gtk, parsed_gtk_len, eapol + 73u);
 
         /* KRACK defense: install PTK & reset TX/RX PNs ONLY when a genuinely new PTK was negotiated! */
         if (install_new_ptk) {
@@ -1157,18 +1192,20 @@ static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_p
             return;
         u32 ulen = (u32)kd_len - 8u;
         u32 need_len = (g_w.target_grp_cipher == WIFI_CIPHER_TKIP) ? 32u : 16u;
-        if (!wifi_extract_gtk_kde(unwrapped, ulen, eapol + 73u)) {
-            if (ulen >= need_len)
-                wifi_commit_gtk((u8)((key_info >> 4) & 3u), unwrapped, ulen, eapol + 73u);
-            else
+        u8 parsed_gtk_idx = 0u;
+        const u8 *parsed_gtk = 0;
+        u32 parsed_gtk_len = 0u;
+        if (!wifi_parse_gtk_kde(unwrapped, ulen, &parsed_gtk_idx, &parsed_gtk, &parsed_gtk_len)) {
+            if (ulen >= need_len) {
+                parsed_gtk_idx = (u8)((key_info >> 4) & 3u);
+                parsed_gtk     = unwrapped;
+                parsed_gtk_len = ulen;
+            } else {
                 return;
+            }
         }
 
-        g_w.eapol_rc_valid = 1u;
-        g_w.eapol_rc_hi    = rc_hi;
-        g_w.eapol_rc_lo    = rc_lo;
-        g_w.eapol_rekey_cnt++;
-
+        /* NT4-F11: Transmit Group Msg 2/2 FIRST before committing new GTK or advancing eapol_rc */
         c_mem_zero(reply, 128u);
         u16 r_ki = (u16)(key_ver | 0x0100u | 0x0200u);
         reply[0] = 0x01u;
@@ -1178,7 +1215,16 @@ static void wifi_handle_eapol(const u8 sa[6], const u8 *eapol, u32 len, u8 was_p
         reply[5] = (u8)(r_ki >> 8); reply[6] = (u8)(r_ki & 0xffu);
         c_mem_copy(reply + 9u, eapol + 9u, 8u);
         wifi_compute_eapol_mic(key_ver, g_w.ptk /* KCK */, reply, 99u, reply + 81u);
-        (void)wifi_send_data_llc(sa, 0x888Eu, reply, 99u, 1u, 0u);
+        if (wifi_send_data_llc(sa, 0x888Eu, reply, 99u, 1u, 0u) != STATUS_SUCCESS) {
+            g_w.eapol_tx_fail_cnt++;
+            return;
+        }
+
+        wifi_commit_gtk(parsed_gtk_idx, parsed_gtk, parsed_gtk_len, eapol + 73u);
+        g_w.eapol_rc_valid = 1u;
+        g_w.eapol_rc_hi    = rc_hi;
+        g_w.eapol_rc_lo    = rc_lo;
+        g_w.eapol_rekey_cnt++;
     }
 }
 
@@ -2060,6 +2106,28 @@ static NDIS_STATUS Rtl8187Reset(BOOLEAN *addr_reset, NDIS_HANDLE ctx)
     return NDIS_STATUS_SUCCESS;
 }
 
+static void Rtl8187DrainBarrierDpc(PVOID dpc, PVOID ctx, PVOID arg1, PVOID arg2)
+{
+    (void)dpc; (void)ctx; (void)arg2;
+    if (arg1)
+        KeSetEvent((KEVENT *)arg1, IO_NO_INCREMENT, FALSE);
+}
+
+static void wifi_flush_queued_dpcs(void)
+{
+    for (char cpu = 0; cpu < 1; ++cpu) {
+        KEVENT done_ev;
+        KDPC_WIFI drain_dpc;
+        c_mem_zero(&done_ev, sizeof(done_ev));
+        c_mem_zero(&drain_dpc, sizeof(drain_dpc));
+        KeInitializeEvent(&done_ev, 0u /* NotificationEvent */, FALSE);
+        KeInitializeDpc(&drain_dpc, (PVOID)Rtl8187DrainBarrierDpc, 0);
+        KeSetTargetProcessorDpc(&drain_dpc, cpu);
+        if (KeInsertQueueDpc(&drain_dpc, &done_ev, 0))
+            KeWaitForSingleObject(&done_ev, 0u, 0, FALSE, 0);
+    }
+}
+
 static void Rtl8187Halt(NDIS_HANDLE ctx)
 {
     (void)ctx;
@@ -2083,7 +2151,8 @@ static void Rtl8187Halt(NDIS_HANDLE ctx)
         g_w.worker_thread_obj = 0;
     }
 
-    /* Drain any in-flight NDIS timer DPC, USB URB callback, or sideband IOCTL */
+    /* Deterministic FIFO queued-DPC barrier + active callback drain (NT4-F02) */
+    wifi_flush_queued_dpcs();
     for (;;) {
         UCHAR oirql = 0u;
         KeAcquireSpinLock(&g_w.ring_lock, &oirql);
@@ -2093,7 +2162,6 @@ static void Rtl8187Halt(NDIS_HANDLE ctx)
             break;
         hw_msleep(5u);
     }
-    hw_msleep(15u);
 
     if (g_w.hw_started) {
         r8187_hw_stop(&g_w.hw);
@@ -2167,12 +2235,24 @@ static NDIS_STATUS Rtl8187Initialize(NDIS_STATUS *open_err, UINT *selected_mediu
 
     HANDLE th = 0;
     g_w.worker_thread_obj = 0;
-    if (PsCreateSystemThread(&th, 0x001fffffu, 0, 0, 0,
-                             (PVOID)Rtl8187WorkerThread, 0) == STATUS_SUCCESS && th) {
-        ObReferenceObjectByHandle(th, 0x00100000u /* SYNCHRONIZE */, 0, 0,
-                                  &g_w.worker_thread_obj, 0);
-        ZwClose(th);
+    NTSTATUS th_st = PsCreateSystemThread(&th, 0x001fffffu, 0, 0, 0,
+                                          (PVOID)Rtl8187WorkerThread, 0);
+    if (th_st != STATUS_SUCCESS || !th) {
+        Rtl8187Halt(&g_w);
+        return NDIS_STATUS_RESOURCES;
     }
+    NTSTATUS ref_st = ObReferenceObjectByHandle(th, 0x00100000u /* SYNCHRONIZE */, 0, 0,
+                                                &g_w.worker_thread_obj, 0);
+    if (ref_st != STATUS_SUCCESS || !g_w.worker_thread_obj) {
+        g_w.stop_worker = 1u;
+        KeSetEvent(&g_w.work_event, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&g_w.scan_done_event, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(th, FALSE, 0);
+        ZwClose(th);
+        Rtl8187Halt(&g_w);
+        return NDIS_STATUS_RESOURCES;
+    }
+    ZwClose(th);
     if (g_w.conn_req_pending)
         KeSetEvent(&g_w.work_event, IO_NO_INCREMENT, FALSE);
 
@@ -2227,6 +2307,7 @@ static void WifiDriverUnload(PVOID drv_obj)
         ObfDereferenceObject(g_w.worker_thread_obj);
         g_w.worker_thread_obj = 0;
     }
+    wifi_flush_queued_dpcs();
     for (;;) {
         UCHAR oirql = 0u;
         KeAcquireSpinLock(&g_w.ring_lock, &oirql);
@@ -2289,7 +2370,7 @@ static NTSTATUS WifiDispatchIoctl(PVOID dev_obj, PVOID irp)
         o->version        = 0x00010000u;
         o->usb_present    = g_w.hw_started ? 1u : 0u;
         o->is_sim         = g_w.hw.is_sim;
-        ULONG ec_active   = (g_w.ec_present || (g_w.ec_io && NT4_EC_DIAG->sim_enable)) ? 1u : 0u;
+        ULONG ec_active   = (g_w.ec_present || (g_w.ec_io && NT4_EC_IS_SIM_ACTIVE())) ? 1u : 0u;
         o->ec_present     = ec_active;
         o->rf_on          = ec_active ? (ec_raw_read(g_w.ec_io, EC_REG_WLAN) ? 1u : 0u) : g_w.rf_on;
         o->state          = g_w.state;
@@ -2364,7 +2445,7 @@ static NTSTATUS WifiDispatchIoctl(PVOID dev_obj, PVOID irp)
         if (!buf || in_len < 4u)
             return wifi_finish_ioctl(irp, STATUS_INVALID_PARAMETER, 0u);
         ULONG cmd = rd_le32((const u8 *)buf);
-        ULONG ec_active = (g_w.ec_present || (g_w.ec_io && NT4_EC_DIAG->sim_enable)) ? 1u : 0u;
+        ULONG ec_active = (g_w.ec_present || (g_w.ec_io && NT4_EC_IS_SIM_ACTIVE())) ? 1u : 0u;
         if (cmd == 0u || cmd == 1u) {
             g_w.rf_on = (u8)cmd;
             if (ec_active)
@@ -2395,6 +2476,7 @@ static NTSTATUS WifiDispatchIoctl(PVOID dev_obj, PVOID irp)
         if (!buf || out_len < sizeof(WIFI_SEC_DIAG))
             return wifi_finish_ioctl(irp, STATUS_BUFFER_TOO_SMALL, 0u);
         WIFI_SEC_DIAG *sd = (WIFI_SEC_DIAG *)buf;
+        c_mem_zero(sd, sizeof(*sd));
         sd->rx_ccmp_ok        = g_w.rx_ccmp_ok;
         sd->rx_tkip_grp_ok    = g_w.rx_tkip_grp_ok;
         sd->rx_replay_drop    = g_w.rx_replay_drop;
@@ -2405,6 +2487,10 @@ static NTSTATUS WifiDispatchIoctl(PVOID dev_obj, PVOID irp)
         sd->gtk_install_cnt   = g_w.gtk_install_cnt;
         sd->tx_pn_lo          = g_w.tx_pn_lo;
         sd->tx_pn_hi          = g_w.tx_pn_hi;
+#ifdef NT4_TEST_INJECT
+        /* Expose eapol_tx_fail_cnt in upper 16 bits of tx_pn_hi ONLY when testing F11 */
+        sd->tx_pn_hi |= (g_w.eapol_tx_fail_cnt << 16);
+#endif
         return wifi_finish_ioctl(irp, STATUS_SUCCESS, sizeof(WIFI_SEC_DIAG));
     }
 

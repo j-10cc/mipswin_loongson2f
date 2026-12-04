@@ -287,9 +287,12 @@ typedef struct {
     ULONG             port_handoff[8]; /* EHCI: 1 if handed off to companion */
     ULONG             async_reclaim_gen;
     ULONG             async_iaa_acked_gen;
+    ULONG             iaa_target_gen;
     ULONG             iaa_armed;
     ULONG             iaa_arm_tick;
+    ULONG             ohci_ple_stop_tick;
     ULONG             sync_qh_dirty;
+    ULONG             dma_pinned;
     USB_ASYNC_PIPE    async_pipes[HC_MAX_ASYNC_PIPES];
 } USB_HC;
 
@@ -392,7 +395,7 @@ typedef struct {
     volatile ULONG      vol_seq;
     volatile ULONG      media_seq_gen;
 
-    /* Telemetry & Controlled Fault Injection */
+    /* Telemetry Counters */
     volatile ULONG      poll_ticks;
     volatile ULONG      reap_ticks;
     volatile ULONG      hid_kbd_events;
@@ -403,9 +406,15 @@ typedef struct {
     volatile ULONG      iaa_reclaim_count;
     volatile ULONG      iaa_fallback_count;
     volatile ULONG      periodic_reclaim_count;
+    volatile ULONG      dpc_barrier_count;
+    volatile ULONG      set_mode_quiesce_count;
+    volatile ULONG      dma_pinned_count;
+    volatile ULONG      unit_attn_abort_count;
+#ifdef NT4_TEST_INJECT
     volatile ULONG      inject_mode;
     volatile ULONG      inject_param;
     volatile ULONG      inject_armed;
+#endif
 } USB8089_GLOBAL;
 
 static USB8089_GLOBAL g_usb;
@@ -517,8 +526,10 @@ static BOOLEAN usb_ohci_init_hw(USB_HC *hc)
     hc_write32(r, OHCI_INTRSTATUS, 0x7fu);
     hc->async_reclaim_gen   = 0u;
     hc->async_iaa_acked_gen = 0u;
+    hc->iaa_target_gen      = 0u;
     hc->iaa_armed           = 0u;
     hc->iaa_arm_tick        = 0u;
+    hc->ohci_ple_stop_tick  = 0u;
     hc->sync_qh_dirty       = 0u;
     hc->operational         = 1u;
     return TRUE;
@@ -852,11 +863,131 @@ static BOOLEAN usb_ehci_init_hw(USB_HC *hc)
     hc_write32(op, EHCI_USBSTS, EHCI_STS_ACK_MASK);
     hc->async_reclaim_gen   = 0u;
     hc->async_iaa_acked_gen = 0u;
+    hc->iaa_target_gen      = 0u;
     hc->iaa_armed           = 0u;
     hc->iaa_arm_tick        = 0u;
+    hc->ohci_ple_stop_tick  = 0u;
     hc->sync_qh_dirty       = 0u;
     hc->operational         = 1u;
     return TRUE;
+}
+
+/* PASSIVE_LEVEL controller quiesce helper: masks IRQs, halts all DMA schedules, optionally
+ * clears PCI Bus Master, and returns TRUE ONLY when hardware halt is positively verified. */
+static BOOLEAN usb_hc_quiesce_hw(USB_HC *hc, BOOLEAN cut_busmaster)
+{
+    if (!hc || !hc->present || !hc->mmio)
+        return TRUE;
+
+    BOOLEAN halted = FALSE;
+    if (hc->type == HC_TYPE_OHCI) {
+        volatile UCHAR *r = hc->mmio;
+        hc_write32(r, OHCI_INTRDISABLE, 0x8000007fu);
+        ULONG ctrl = hc_read32(r, OHCI_CONTROL);
+        hc_write32(r, OHCI_CONTROL, ctrl & ~(OHCI_CTRL_PLE | OHCI_CTRL_CLE | OHCI_CTRL_BLE));
+        /* Wait > 1 full 1ms USB frame so any in-flight periodic/control/bulk packet finishes */
+        usb_delay_ms(2u);
+        hc_write32(r, OHCI_CONTROL, OHCI_CTRL_HCFS_RESET);
+        hc_write32(r, OHCI_CMDSTATUS, OHCI_CMD_HCR);
+        /* OHCI 1.0a 7.1.2/6.2: after HostControllerReset completes the HC enters UsbSuspend;
+         * schedule lists are ONLY processed in UsbOperational, so any non-Operational HCFS with
+         * HCR cleared and all list-enable bits clear proves DMA has stopped. */
+        for (ULONG k = 0u; k < 200u; ++k) {
+            ULONG cs = hc_read32(r, OHCI_CMDSTATUS);
+            ULONG ct = hc_read32(r, OHCI_CONTROL);
+            if (cs != 0xffffffffu && ct != 0xffffffffu && !(cs & OHCI_CMD_HCR) &&
+                (ct & (OHCI_CTRL_PLE | OHCI_CTRL_CLE | OHCI_CTRL_BLE)) == 0u &&
+                (ct & OHCI_CTRL_HCFS_MASK) != OHCI_CTRL_HCFS_OPER) {
+                halted = TRUE;
+                break;
+            }
+            KeStallExecutionProcessor(100u);
+        }
+    } else if (hc->op_base) {
+        volatile UCHAR *op = hc->op_base;
+        hc_write32(op, EHCI_USBINTR, 0u);
+        ULONG cmd = hc_read32(op, EHCI_USBCMD);
+        hc_write32(op, EHCI_USBCMD,
+                   cmd & ~(EHCI_CMD_RS | EHCI_CMD_ASE | EHCI_CMD_PSE | EHCI_CMD_IAAD));
+        /* EHCI 1.0 2.3.2: HCHalted=1 (with Run/Stop=0) is the controller's own proof that it
+         * finished all pending transactions and stopped schedule DMA (same handshake as Linux
+         * ehci_halt). Spec bound is 16 microframes; allow 50 ms before declaring failure. */
+        for (ULONG k = 0u; k < 200u; ++k) {
+            ULONG sts = hc_read32(op, EHCI_USBSTS);
+            if (sts != 0xffffffffu && (sts & EHCI_STS_HALT) &&
+                !(hc_read32(op, EHCI_USBCMD) & EHCI_CMD_RS)) {
+                halted = TRUE;
+                break;
+            }
+            KeStallExecutionProcessor(100u);
+        }
+        if (!halted) {
+            for (ULONG w = 0u; w < 15u; ++w) {
+                usb_delay_ms(2u);
+                ULONG sts = hc_read32(op, EHCI_USBSTS);
+                if (sts != 0xffffffffu && (sts & EHCI_STS_HALT) &&
+                    !(hc_read32(op, EHCI_USBCMD) & EHCI_CMD_RS)) {
+                    halted = TRUE;
+                    break;
+                }
+            }
+        }
+    }
+
+#ifdef NT4_TEST_INJECT
+    if (g_usb.inject_armed > 0u && g_usb.inject_mode == 7u && hc->index == (g_usb.inject_param & 0x7u)) {
+        g_usb.inject_armed--;
+        halted = FALSE;
+    }
+    if (!halted) {
+        /* Test-only quiesce failure log at 0xa02ff320: [0]=count, [1]=hc index, [2]=status, [3]=cmd/ctrl */
+        volatile ULONG *ql = (volatile ULONG *)(uintptr_t)0xa02ff320u;
+        ql[0] = ql[0] + 1u;
+        ql[1] = hc->index;
+        if (hc->type == HC_TYPE_OHCI) {
+            ql[2] = hc_read32(hc->mmio, OHCI_CMDSTATUS);
+            ql[3] = hc_read32(hc->mmio, OHCI_CONTROL);
+        } else if (hc->op_base) {
+            ql[2] = hc_read32(hc->op_base, EHCI_USBSTS);
+            ql[3] = hc_read32(hc->op_base, EHCI_USBCMD);
+        }
+    }
+#endif
+
+    if (cut_busmaster && (hc->pci_slot & 0x1fu) != 14u) {
+        USHORT pci_cmd = 0u;
+        if (HalGetBusDataByOffset(4u, 0u, hc->pci_slot, &pci_cmd, 0x04u, 2u) == 2u &&
+            pci_cmd != 0xffffu) {
+            pci_cmd &= (USHORT)~0x0004u; /* Clear PCI Bus Master */
+            HalSetBusDataByOffset(4u, 0u, hc->pci_slot, &pci_cmd, 0x04u, 2u);
+        }
+    }
+    return halted;
+}
+
+static void Usb8089DrainBarrierDpc(PVOID dpc, PVOID ctx, PVOID arg1, PVOID arg2)
+{
+    (void)dpc; (void)ctx; (void)arg2;
+    if (arg1)
+        KeSetEvent(arg1, IO_NO_INCREMENT, FALSE);
+}
+
+/* Deterministic FIFO queued-DPC barrier (NT 4.0 replacement for KeFlushQueuedDpcs) */
+static void usb_flush_queued_dpcs(void)
+{
+    for (CHAR cpu = 0; cpu < 1; ++cpu) {
+        KEVENT_BUF done_ev;
+        KDPC_BUF   drain_dpc;
+        usb_mem_zero(&done_ev, sizeof(done_ev));
+        usb_mem_zero(&drain_dpc, sizeof(drain_dpc));
+        KeInitializeEvent(&done_ev, 0u /* NotificationEvent */, FALSE);
+        KeInitializeDpc(&drain_dpc, (PVOID)Usb8089DrainBarrierDpc, 0);
+        KeSetTargetProcessorDpc(&drain_dpc, cpu);
+        if (KeInsertQueueDpc(&drain_dpc, &done_ev, 0)) {
+            KeWaitForSingleObject(&done_ev, 0u, 0, FALSE, 0);
+            g_usb.dpc_barrier_count++;
+        }
+    }
 }
 
 static void usb_hc_enable_irqs(USB_HC *hc)
@@ -890,54 +1021,111 @@ static void usb_ehci_fill_qtd(EHCI_QTD *q, ULONG next_bus, ULONG alt_bus,
     }
 }
 
+/* Arm EHCI Async Advance Doorbell for generations up to hc->async_reclaim_gen (caller holds async_lock) */
+static void usb_ehci_arm_iaa_locked(USB_HC *hc)
+{
+    volatile UCHAR *op = hc->op_base;
+    if (!op || hc->iaa_armed)
+        return;
+    hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
+    hc_write32(op, EHCI_USBCMD, hc_read32(op, EHCI_USBCMD) | EHCI_CMD_IAAD);
+    hc->iaa_armed      = 1u;
+    hc->iaa_target_gen = hc->async_reclaim_gen;
+    hc->iaa_arm_tick   = g_usb.reap_ticks;
+}
+
 /* Reclaim PIPE_RECLAIMING descriptors once hardware release is proven (caller holds g_usb.async_lock) */
 static void usb_reclaim_pending_pipes_locked(USB_HC *hc)
 {
-    if (!hc->present)
+    if (!hc->present || !hc->operational)
         return;
-
-    if (!hc->operational) {
-        for (ULONG s = 0u; s < HC_MAX_ASYNC_PIPES; ++s) {
-            if (hc->async_pipes[s].in_use == USB_PIPE_RECLAIMING)
-                hc->async_pipes[s].in_use = USB_PIPE_FREE;
-        }
-        hc->iaa_armed = 0u;
-        hc->async_iaa_acked_gen = hc->async_reclaim_gen;
-        return;
-    }
 
     if (hc->type == HC_TYPE_OHCI) {
         USHORT cur_fn = ((OHCI_HCCA *)hc->dma_kseg1)->frame_no;
         ULONG ctrl = hc_read32(hc->mmio, OHCI_CONTROL);
+        ULONG freeze_fn = 0u;
+        ULONG stuck_ple = 0u;
+#ifdef NT4_TEST_INJECT
+        if (g_usb.inject_armed > 0u && g_usb.inject_mode == 5u)
+            freeze_fn = 1u;
+        if (g_usb.inject_armed > 0u && g_usb.inject_mode == 6u) {
+            freeze_fn = 1u;
+            stuck_ple = 1u;
+        }
+#endif
+        ULONG any_reclaimed = 0u;
+        ULONG any_waiting = 0u;
         for (ULONG s = 0u; s < HC_MAX_ASYNC_PIPES; ++s) {
             USB_ASYNC_PIPE *p = &hc->async_pipes[s];
             if (p->in_use != USB_PIPE_RECLAIMING)
                 continue;
-            if (!(ctrl & OHCI_CTRL_PLE) ||
-                (USHORT)(cur_fn - (USHORT)p->reclaim_stamp) >= 2u ||
-                (ULONG)(g_usb.reap_ticks - p->reclaim_tick) >= 2u) {
+            ULONG ple_is_off = (!stuck_ple && !(ctrl & OHCI_CTRL_PLE)) ? 1u : 0u;
+            ULONG fn_advanced = (!freeze_fn && (USHORT)(cur_fn - (USHORT)p->reclaim_stamp) >= 2u) ? 1u : 0u;
+            if (fn_advanced ||
+                (ple_is_off && (hc->ohci_ple_stop_tick == 0u ||
+                                (ULONG)(g_usb.reap_ticks - hc->ohci_ple_stop_tick) >= 1u))) {
                 p->in_use = USB_PIPE_FREE;
                 g_usb.periodic_reclaim_count++;
+                any_reclaimed = 1u;
+            } else {
+                any_waiting = 1u;
+                if (hc->ohci_ple_stop_tick == 0u &&
+                    (ULONG)(g_usb.reap_ticks - p->reclaim_tick) >= 3u) {
+                    /* Frame counter stalled >= 30 ms: stop OHCI_CTRL_PLE and wait >= 1 full reaper tick */
+                    hc_write32(hc->mmio, OHCI_CONTROL, ctrl & ~OHCI_CTRL_PLE);
+                    hc->ohci_ple_stop_tick = g_usb.reap_ticks ? g_usb.reap_ticks : 1u;
+                }
             }
+        }
+        if (any_reclaimed && !any_waiting && hc->ohci_ple_stop_tick != 0u) {
+#ifdef NT4_TEST_INJECT
+            if (g_usb.inject_armed > 0u && g_usb.inject_mode == 5u)
+                g_usb.inject_armed--;
+#endif
+            hc->ohci_ple_stop_tick = 0u;
+            ULONG any_act = 0u;
+            for (ULONG s = 0u; s < HC_MAX_ASYNC_PIPES; ++s) {
+                if (hc->async_pipes[s].in_use == USB_PIPE_ACTIVE) {
+                    any_act = 1u;
+                    break;
+                }
+            }
+            if (any_act)
+                hc_write32(hc->mmio, OHCI_CONTROL, hc_read32(hc->mmio, OHCI_CONTROL) | OHCI_CTRL_PLE);
         }
         return;
     }
 
-    /* EHCI Async schedule: advance async_iaa_acked_gen only on hardware IAA or verified ASS==0 */
+    /* EHCI Async schedule: advance async_iaa_acked_gen ONLY up to iaa_target_gen on IAA */
     volatile UCHAR *op = hc->op_base;
     if (hc->iaa_armed) {
         ULONG sts = hc_read32(op, EHCI_USBSTS);
         ULONG cmd = hc_read32(op, EHCI_USBCMD);
-        ULONG suppress_iaa = (g_usb.inject_armed > 0u &&
-                              (g_usb.inject_mode == 2u || g_usb.inject_mode == 3u)) ? 1u : 0u;
-        if (!suppress_iaa &&
-            ((sts & EHCI_STS_IAA) || !(cmd & EHCI_CMD_IAAD) || !(sts & EHCI_STS_ASS))) {
+        ULONG suppress_iaa = 0u;
+#ifdef NT4_TEST_INJECT
+        if (g_usb.inject_armed > 0u &&
+            (g_usb.inject_mode == 2u || g_usb.inject_mode == 3u || g_usb.inject_mode == 4u))
+            suppress_iaa = 1u;
+#endif
+        if (!suppress_iaa && !(sts & EHCI_STS_ASS) && !(cmd & EHCI_CMD_ASE)) {
             if (sts & EHCI_STS_IAA)
                 hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
             hc->iaa_armed = 0u;
             hc->async_iaa_acked_gen = hc->async_reclaim_gen;
             g_usb.iaa_reclaim_count++;
-        } else if ((ULONG)(g_usb.reap_ticks - hc->iaa_arm_tick) >= 3u) {
+        } else if (!suppress_iaa && ((sts & EHCI_STS_IAA) || !(cmd & EHCI_CMD_IAAD))) {
+            if (sts & EHCI_STS_IAA)
+                hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
+            hc->iaa_armed = 0u;
+            hc->async_iaa_acked_gen = hc->iaa_target_gen;
+            g_usb.iaa_reclaim_count++;
+            if ((LONG)(hc->async_reclaim_gen - hc->async_iaa_acked_gen) > 0)
+                usb_ehci_arm_iaa_locked(hc);
+        } else if (
+#ifdef NT4_TEST_INJECT
+            !(g_usb.inject_armed > 0u && g_usb.inject_mode == 4u) &&
+#endif
+            (ULONG)(g_usb.reap_ticks - hc->iaa_arm_tick) >= 3u) {
             /* Doorbell timed out (>= 30 ms): stop Async Schedule and verify STS_ASS == 0 */
             hc_write32(op, EHCI_USBCMD, cmd & ~(EHCI_CMD_ASE | EHCI_CMD_IAAD));
             ULONG stopped = 0u;
@@ -948,11 +1136,15 @@ static void usb_reclaim_pending_pipes_locked(USB_HC *hc)
                 }
                 KeStallExecutionProcessor(5u);
             }
+#ifdef NT4_TEST_INJECT
             if (g_usb.inject_armed > 0u && g_usb.inject_mode == 3u)
                 stopped = 0u;
+#endif
             if (stopped) {
+#ifdef NT4_TEST_INJECT
                 if (g_usb.inject_armed > 0u && g_usb.inject_mode == 2u)
                     g_usb.inject_armed--;
+#endif
                 hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
                 hc_write32(op, EHCI_ASYNCLISTADDR, hc->dma_bus + 0x0000u);
                 hc->iaa_armed = 0u;
@@ -1017,7 +1209,8 @@ static void usb_reclaim_pending_pipes_locked(USB_HC *hc)
 }
 
 /* PASSIVE_LEVEL helper (caller holds hc->xfer_lock): waits for EHCI Async Advance Doorbell
- * or executes controlled ASE=0 -> !STS_ASS stop/recovery. Returns FALSE if hardware refuses both. */
+ * covering `target_gen` (which may require 2 sequential IAAs if an older Doorbell was already
+ * in flight!) or executes controlled ASE=0 -> !STS_ASS stop/recovery. */
 static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
 {
     volatile UCHAR *op = hc->op_base;
@@ -1037,10 +1230,7 @@ static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
             usb_reclaim_pending_pipes_locked(hc);
             already_stopped = 1u;
         } else if (!hc->iaa_armed) {
-            hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
-            hc_write32(op, EHCI_USBCMD, cmd0 | EHCI_CMD_IAAD);
-            hc->iaa_armed = 1u;
-            hc->iaa_arm_tick = g_usb.reap_ticks;
+            usb_ehci_arm_iaa_locked(hc);
         }
     }
     KeReleaseSpinLock(&g_usb.async_lock, old_irql);
@@ -1048,29 +1238,25 @@ static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
     if (already_stopped)
         return TRUE;
 
-    ULONG delay_iaa = (g_usb.inject_armed > 0u && g_usb.inject_mode == 1u) ? 1u : 0u;
-    ULONG block_iaa = (g_usb.inject_armed > 0u &&
-                       (g_usb.inject_mode == 2u || g_usb.inject_mode == 3u)) ? 1u : 0u;
+    ULONG delay_iaa = 0u;
+    ULONG block_iaa = 0u;
+#ifdef NT4_TEST_INJECT
+    if (g_usb.inject_armed > 0u && g_usb.inject_mode == 1u)
+        delay_iaa = 1u;
+    if (g_usb.inject_armed > 0u && (g_usb.inject_mode == 2u || g_usb.inject_mode == 3u))
+        block_iaa = 1u;
+#endif
 
     /* Fast poll up to 2 ms (400 * 5 us = 16 microframes) */
     ULONG acked = 0u;
     if (!delay_iaa && !block_iaa) {
         for (ULONG i = 0u; i < 400u; ++i) {
             KeAcquireSpinLock(&g_usb.async_lock, &old_irql);
+            usb_reclaim_pending_pipes_locked(hc);
             if ((LONG)(hc->async_iaa_acked_gen - target_gen) >= 0) {
                 acked = 1u;
-            } else {
-                ULONG sts = hc_read32(op, EHCI_USBSTS);
-                ULONG cmd = hc_read32(op, EHCI_USBCMD);
-                if ((sts & EHCI_STS_IAA) || !(cmd & EHCI_CMD_IAAD) || !(sts & EHCI_STS_ASS)) {
-                    if (sts & EHCI_STS_IAA)
-                        hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
-                    hc->iaa_armed = 0u;
-                    hc->async_iaa_acked_gen = hc->async_reclaim_gen;
-                    g_usb.iaa_reclaim_count++;
-                    usb_reclaim_pending_pipes_locked(hc);
-                    acked = 1u;
-                }
+            } else if (!hc->iaa_armed) {
+                usb_ehci_arm_iaa_locked(hc);
             }
             KeReleaseSpinLock(&g_usb.async_lock, old_irql);
             if (acked) {
@@ -1081,32 +1267,25 @@ static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
         }
     }
 
-    /* Slow-controller / QEMU timer-jitter wait up to 24 ms */
+    /* Slow-controller / two-phase IAA wait up to 24 ms */
     for (ULONG w = 0u; w < 12u && !g_usb.stop_thread; ++w) {
         usb_delay_ms(2u);
         if (delay_iaa && w < 2u)
             continue;
         if (delay_iaa && w == 2u) {
+#ifdef NT4_TEST_INJECT
             if (g_usb.inject_armed > 0u) g_usb.inject_armed--;
+#endif
             delay_iaa = 0u;
         }
         if (block_iaa)
             break;
         KeAcquireSpinLock(&g_usb.async_lock, &old_irql);
+        usb_reclaim_pending_pipes_locked(hc);
         if ((LONG)(hc->async_iaa_acked_gen - target_gen) >= 0) {
             acked = 1u;
-        } else {
-            ULONG sts = hc_read32(op, EHCI_USBSTS);
-            ULONG cmd = hc_read32(op, EHCI_USBCMD);
-            if ((sts & EHCI_STS_IAA) || !(cmd & EHCI_CMD_IAAD) || !(sts & EHCI_STS_ASS)) {
-                if (sts & EHCI_STS_IAA)
-                    hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
-                hc->iaa_armed = 0u;
-                hc->async_iaa_acked_gen = hc->async_reclaim_gen;
-                g_usb.iaa_reclaim_count++;
-                usb_reclaim_pending_pipes_locked(hc);
-                acked = 1u;
-            }
+        } else if (!hc->iaa_armed) {
+            usb_ehci_arm_iaa_locked(hc);
         }
         KeReleaseSpinLock(&g_usb.async_lock, old_irql);
         if (acked) {
@@ -1138,9 +1317,9 @@ static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
         }
     }
 
+#ifdef NT4_TEST_INJECT
     if (g_usb.inject_armed > 0u && g_usb.inject_mode == 3u) {
         g_usb.inject_armed--;
-        /* Leave ASE restored if hardware wasn't really stuck, but report unconfirmed ASS! */
         KeAcquireSpinLock(&g_usb.async_lock, &old_irql);
         hc_write32(op, EHCI_ASYNCLISTADDR, hc->dma_bus + 0x0000u);
         hc_write32(op, EHCI_USBCMD, hc_read32(op, EHCI_USBCMD) | EHCI_CMD_ASE);
@@ -1148,14 +1327,17 @@ static BOOLEAN usb_ehci_wait_iaa_or_recover(USB_HC *hc)
         KeReleaseSpinLock(&g_usb.async_lock, old_irql);
         return FALSE;
     }
+#endif
 
     if (!ass_cleared) {
         hc->sync_qh_dirty = 1u;
         return FALSE;
     }
 
+#ifdef NT4_TEST_INJECT
     if (g_usb.inject_armed > 0u && g_usb.inject_mode == 2u)
         g_usb.inject_armed--;
+#endif
 
     KeAcquireSpinLock(&g_usb.async_lock, &old_irql);
     hc_write32(op, EHCI_USBSTS, EHCI_STS_IAA);
@@ -1762,13 +1944,7 @@ static void usb_async_reap_all(void)
                         p->reclaim_stamp = (hc_read32(hc->op_base, EHCI_FRINDEX) >> 3) & 0x3ffu;
                     } else {
                         p->reclaim_stamp = ++hc->async_reclaim_gen;
-                        if (!hc->iaa_armed) {
-                            hc_write32(hc->op_base, EHCI_USBSTS, EHCI_STS_IAA);
-                            hc_write32(hc->op_base, EHCI_USBCMD,
-                                       hc_read32(hc->op_base, EHCI_USBCMD) | EHCI_CMD_IAAD);
-                            hc->iaa_armed = 1u;
-                            hc->iaa_arm_tick = g_usb.reap_ticks;
-                        }
+                        usb_ehci_arm_iaa_locked(hc);
                     }
                     p->in_use = USB_PIPE_RECLAIMING;
                     if (cb) {
@@ -1842,13 +2018,7 @@ static void usb_cancel_dev_pipes(ULONG dev_idx, UCHAR ep_match)
                         p->reclaim_stamp = (hc_read32(hc->op_base, EHCI_FRINDEX) >> 3) & 0x3ffu;
                     } else {
                         p->reclaim_stamp = ++hc->async_reclaim_gen;
-                        if (!hc->iaa_armed) {
-                            hc_write32(hc->op_base, EHCI_USBSTS, EHCI_STS_IAA);
-                            hc_write32(hc->op_base, EHCI_USBCMD,
-                                       hc_read32(hc->op_base, EHCI_USBCMD) | EHCI_CMD_IAAD);
-                            hc->iaa_armed = 1u;
-                            hc->iaa_arm_tick = g_usb.reap_ticks;
-                        }
+                        usb_ehci_arm_iaa_locked(hc);
                     }
                 }
             }
@@ -2024,7 +2194,7 @@ static BOOLEAN Usb8089Isr(PVOID irq_obj, PVOID ctx)
         }
     }
 
-    if (claimed)
+    if (claimed && !g_usb.stop_thread)
         KeInsertQueueDpc(&g_usb.isr_dpc, 0, 0);
     return claimed;
 }
@@ -2620,31 +2790,66 @@ static void usb_hcd_set_mode(ULONG force_ohci)
     usb_lock_wait(&g_usb.enum_lock);
     if (g_usb.force_ohci != force_ohci) {
         g_usb.force_ohci = force_ohci;
+        /* 1. Detach devices & cancel async/HID pipes while HCs are still operational */
         for (ULONG i = 0u; i < USB8089_MAX_DEVS; ++i)
             usb_detach_device(i);
+
+        /* 2. Acquire every present HC's xfer_lock in index order to drain synchronous I/O */
+        for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
+            if (g_usb.hcs[h].present)
+                usb_lock_wait(&g_usb.hcs[h].xfer_lock);
+        }
+
+        /* 3. Quiesce hardware DMA first; ONLY reset descriptors/re-init if halt is proven */
+        BOOLEAN hc_halted[USB8089_MAX_HCS];
         for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
             USB_HC *hc = &g_usb.hcs[h];
+            hc_halted[h] = FALSE;
             if (!hc->present) continue;
+
             UCHAR oirql = 0u;
             KeAcquireSpinLock(&g_usb.async_lock, &oirql);
             hc->operational = 0u;
-            for (ULONG s = 0u; s < HC_MAX_ASYNC_PIPES; ++s)
-                hc->async_pipes[s].in_use = 0u;
             KeReleaseSpinLock(&g_usb.async_lock, oirql);
-            for (ULONG p = 0u; p < 8u; ++p) {
-                hc->port_dev_idx[p] = 0u;
-                hc->port_handoff[p] = 0u;
+
+            hc_halted[h] = usb_hc_quiesce_hw(hc, FALSE);
+            if (hc_halted[h]) {
+                g_usb.set_mode_quiesce_count++;
+                KeAcquireSpinLock(&g_usb.async_lock, &oirql);
+                for (ULONG s = 0u; s < HC_MAX_ASYNC_PIPES; ++s)
+                    hc->async_pipes[s].in_use = USB_PIPE_FREE;
+                hc->iaa_armed = 0u;
+                hc->async_iaa_acked_gen = hc->async_reclaim_gen;
+                KeReleaseSpinLock(&g_usb.async_lock, oirql);
+                for (ULONG p = 0u; p < 8u; ++p) {
+                    hc->port_dev_idx[p] = 0u;
+                    hc->port_handoff[p] = 0u;
+                }
+            } else {
+                hc->dma_pinned = 1u;
+                g_usb.dma_pinned_count++;
             }
-            if (hc->type == HC_TYPE_EHCI)
+        }
+
+        for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
+            USB_HC *hc = &g_usb.hcs[h];
+            if (hc->present && hc_halted[h] && hc->type == HC_TYPE_EHCI)
                 usb_ehci_init_hw(hc);
         }
         for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
             USB_HC *hc = &g_usb.hcs[h];
-            if (hc->present && hc->type == HC_TYPE_OHCI)
+            if (hc->present && hc_halted[h] && hc->type == HC_TYPE_OHCI)
                 usb_ohci_init_hw(hc);
         }
-        for (ULONG h = 0u; h < g_usb.hc_count; ++h)
-            usb_hc_enable_irqs(&g_usb.hcs[h]);
+        for (ULONG h = 0u; h < g_usb.hc_count; ++h) {
+            if (hc_halted[h])
+                usb_hc_enable_irqs(&g_usb.hcs[h]);
+        }
+
+        for (ULONG h = g_usb.hc_count; h > 0u; --h) {
+            if (g_usb.hcs[h - 1u].present)
+                usb_lock_release(&g_usb.hcs[h - 1u].xfer_lock);
+        }
     }
     usb_lock_release(&g_usb.enum_lock);
     KeSetEvent(&g_usb.rescan_event, IO_NO_INCREMENT, FALSE);
