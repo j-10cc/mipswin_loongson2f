@@ -8,11 +8,11 @@
 | --- | --- |
 | **原审查基线提交** | `7a43a62a049aae224e8f946997e985a9a5ad917e`（保留完整历史，未做 `amend` 覆盖） |
 | **本次整改代码提交** | `504c7ba7e0061e736b5af6b6e70971fa34a1c0d4`（`fix(nt4): remediate all 16 pre-release code review findings (R01-R15, V01)`） |
-| **真机回归介质与发布包** | `release/Yeeloong8089B-NT4.zip` (`5,346,926` B, SHA-256 `1375ca483eaca63d52b7e991a0928ce03f8a8d768614495c798888a93a97ec0d`)<br>`media/nt4/nt4-8089b-regression-usb.img` (`32 MiB` MBR+FAT16 U 盘镜像, SHA-256 `f145a064fe1ec4847eb328c9f0caec41c2c531e32e1f08fc3ae58ed439c95edb`)<br>`media/nt4/nt4-8089b-setup.img` (`640 MiB` 全新安装双分区镜像, SHA-256 `4703d8b6df9d77251c0af51ee6c8b376909440f28838485042f28dc5b42dc5f7`) |
+| **真机回归介质与发布包** | `release/Yeeloong8089B-NT4.zip` (`5,352,117` B, SHA-256 `3626a0a717b3dc72c86c993fe8a53a723910f08b36d533f5c63de698c0b0215b`)<br>`media/nt4/nt4-8089b-regression-usb.img` (`32 MiB` MBR+FAT16 U 盘镜像, SHA-256 `e86bdb74902b5394aec42ad83a887c7677968f044896c0aa88b4cd7380986fed`)<br>`media/nt4/nt4-8089b-setup.img` (`640 MiB` 全新安装双分区镜像, SHA-256 `962e0bc24094d10cbc7cd57386d9215b95dad0450d969440df917beba2277dee`)（二轮 `NT4-F01`~`F12` 整改后重新生成） |
 | **NT 3.51 隔离边界** | `git diff 9b11383 -- nt-toolchain arc/Makefile 'arc/pmon-*' build-all.sh release/Yeeloong8089B-NT351 PROJECT_HANDOFF.md` 输出 **0 行**；所有修改严格限定在 NT 4.0 专用路径 |
 | **交叉编译与门禁环境** | Lima `nt351-r14`（`mipsel-linux-gnu-gcc` `-mips3 -mabi=32 -mfp32 -mno-abicalls -fno-pic -mno-unaligned-access -Wa,-mfix-loongson2f-nop`），`./build-nt4.sh` 全量重编译 1 个 ELF + 16 个 MIPS PE，通过 `.reloc` 三基址比对、`.pdata` 异常展开校验、零字/64 位/非对齐指令门禁及新增 CP0 `$22`（低两位 `0x3`）机器码门禁 |
 | **系统与仿真验证环境** | QEMU `fuloong2e` / `Loongson-2F` 8089B 平台仿真（含 SM712、RTL8139、CS5536 PCI/ISA/IDE/ACC/OHCI/EHCI、NEC uPD720102、KB3310B EC 端口仿真、USB HID/BOT 与 RTL8187B 受控虚拟 AP 注入器）；目标镜像为 Windows NT Workstation 4.0 MIPS 英文原版 RTM（Build 1381.1，`NTOSKRNL.EXE` `0x32559B0A` / `NTKRNLMP.EXE` `0x32559FC9`） |
-| **核心重编译产物哈希** | `NT4-8089B.ELF` / `NT48089B.ELF`: `17f2e708545477a209bcbc10ceffb114ced06ead3e7f0963adf13a3c4588ea8a`<br>`YLSETUP.EXE` (`5,093,088` B): `968d2567a095a3b6472c75293651888f71bd791677c4f8e22da0ab2c4c8e1a3e`<br>`YLPANEL.EXE` (`767,488` B): `694f9f73284c195d26af058e900c68faecd60ba2764f8a666410262712461a4b`<br>`USB/USB8089.SYS`: `8f9792b3fc1a684d770459bf35e2d6b2db418c155ba746179b7ee9f96833161e`<br>`WIFI/RTL8187B.SYS`: `fa51d412cbdb72eb3942f983320297f1ce8a41eb060354f34dc9db76a8fdbdfe`<br>`AUDIO/CS5536AC.SYS`: `d509520a911f8b3bf78002188f37b16c878fec83ea3060ccb41cd87b2588dff6`<br>`AUDIO/CS5536AC.DLL`: `14b4f18a3139e8da174772d51b944691552a1c2bc0e5d2045be7ba6ddefcdb96`<br>`POWER/YLPOWER.SYS`: `bbd93229090c31823064f71ebb09879d54a1e509d64354a557ea869b331c2f74`<br>（完整 31 项清单见 `release/Yeeloong8089B-NT4/SHA256SUMS`，校验 31/31 `OK`） |
+| **核心重编译产物哈希** | `NT4-8089B.ELF` / `NT48089B.ELF`: `898d06dea9de133762d329df0e8907c45239c21f031f1749a1c33daa89752f9b`<br>`YLSETUP.EXE` (`5,097,476` B): `4c59028bbcf8058e057bd7e3359ce9270d193d469de4368ab5d1e7a301b1ef69`<br>`YLPANEL.EXE` (`767,488` B): `694f9f73284c195d26af058e900c68faecd60ba2764f8a666410262712461a4b`<br>`USB/USB8089.SYS`: `7916f6cdde910707450c83ab6d548d5218c1e78d703407c71702c5757eeeb799`<br>`WIFI/RTL8187B.SYS`: `c9bc8a3eb24ada442415edc9314f731196d0a6efd57a2eceefabc4aa60584b68`<br>`AUDIO/CS5536AC.SYS`: `47234cb1ff176397cf31f73ec0ea0ff7eeb692241380229cab607597c71ff41d`<br>`AUDIO/CS5536AC.DLL`: `a257e3d163a320ac5728a51600486f8296980b56ebb6955d46aa8da024599d2c`<br>`POWER/YLPOWER.SYS`: `c38562589374c9c6f4250a602eb17a553fdea46d978479ee1daa04049df92f79`<br>（完整 31 项清单见 `release/Yeeloong8089B-NT4/SHA256SUMS`，校验 31/31 `OK`） |
 | **自动化验证原始日志** | 归档于会话 `scratch/` 目录：`batch1_verify/batch1_results.json`（含故障注入截图 `01..06_*.png`）、`batch2_verify/batch2_results.json`、`batch3_verify/batch3_results.json`、`batch4_verify/batch4_results.json`（四批均为 `ALL_PASS=1`） |
 | **UI 与功能约束核对** | `YLSETUP.EXE` 保持 100% 纯英文界面与 `Subsystem 4.0` 原生 Win32 样式；简体中文显示支持保持为可选安装项且不修改系统英文 `ACP=1252`；`YLPANEL.EXE` 默认英文并在检测到 CP936+SimSun 后支持在 `Advanced` 页签切换中文 |
 
@@ -28,7 +28,7 @@
 | 复核结论 | **确认**。`tools/nt4/usb8089/usb8089_msc.h:530` 原先向 CP0 `$22` 写入 `4`（仅 `ITLB_CLEAR`），清除 bit 0（`RAS_DISABLE`）；同时 `arc/nt4-entry.S` 通过 `#include "pmon-uncached-r9-entry.S"` 带入了未调用的 NT 3.51 旧例程（含 `li $k0, 4; mtc0 $k0, $22`）。 |
 | 修改提交 | `504c7ba`（`504c7ba7e0061e736b5af6b6e70971fa34a1c0d4`）；涉及 `tools/nt4/usb8089/usb8089_msc.h`、`arc/nt4-entry.S`、`arc/Makefile.nt4`、`build-nt4.sh` 及重编译产物。 |
 | 修复说明 | 1) `usb_msc_sync_read_caches` 改为写入 `7u`（`ITLB_CLEAR (4) \| BTB_CLEAR (2) \| RAS_DISABLE (1)`）；<br>2) `arc/nt4-entry.S` 内联仅属于 NT 4.0 的启动栈与异常向量，移除对 `arc/pmon-uncached-r9-entry.S` 的包含（保持 NT 3.51 原文件零改动）；<br>3) `build-nt4.sh` 新增针对全部 16 个 PE 与 `NT4-8089B.ELF` 的 `mtc0 rt, $22`（掩码 `0xFFE0FFFF == 0x4080B000`）机器码门禁，强制要求前序立即数低两位 `(imm & 0x3) == 0x3`。不影响 NT 3.51 边界。 |
-| 测试证据 | 1) `./build-nt4.sh` 全量重编译与 CP0 `$22` 门禁通过：反汇编确认 `release/Yeeloong8089B-NT4/USB/USB8089.SYS` RVA `0x2eb4` 指令序列为 `0x24020007`（`li $v0, 7`）+ `0x4082b000`（`mtc0 $v0, $22`）；<br>2) QEMU `Loongson-2F-8089B` 实跑 `V01TEST.EXE` 完成 64 轮连续无缓冲 USB 直读（每轮触发 `usb_msc_sync_read_caches` 写 CP0 `$22` 并穿插跨 DLL 调用与线程让出），`USB_READ_ITERS=64, USB_ERRS=0`（日志：`batch1_verify/batch1_results.json`）。 |
+| 测试证据 | 1) `./build-nt4.sh` 全量重编译与 CP0 `$22` 门禁通过：反汇编确认 `release/Yeeloong8089B-NT4/USB/USB8089.SYS` RVA `0x2eb4` 指令序列为 `0x24020007`（`li $v0, 7`）+ `0x4082b000`（`mtc0 $v0, $22`）（注：RVA 会随代码增删漂移，二轮整改后的当前发布版为 RVA `0x2fcc`，指令对不变；以 `build-nt4.sh` CP0 `$22` 门禁为准）；<br>2) QEMU `Loongson-2F-8089B` 实跑 `V01TEST.EXE` 完成 64 轮连续无缓冲 USB 直读（每轮触发 `usb_msc_sync_read_caches` 写 CP0 `$22` 并穿插跨 DLL 调用与线程让出），`USB_READ_ITERS=64, USB_ERRS=0`（日志：`batch1_verify/batch1_results.json`）。 |
 | 产物一致性 | 外置 `release/Yeeloong8089B-NT4/USB/USB8089.SYS`、`tools/nt4/refs/usb8089_ref.sys`、`YLSETUP.EXE` 内嵌载荷（21 项）、`NT4-8089B.ELF` / `NT48089B.ELF` 与 `SHA256SUMS`（31 项）100% 同步校验通过。 |
 | 遗留限制 | QEMU 不模拟龙芯 2F 硬件分支目标缓冲（BTB）与返回地址栈（RAS）微架构竞争；最终关闭 P1 仍需在 8089B 真机上结合大文件 USB 连续读取与桌面进程切换实测确认。 |
 
@@ -287,3 +287,175 @@
 5. **跨驱动 EC 并发访问（`NT4-R15`）**：打开 `YLPANEL.EXE` 在电池/温度实时轮询期间连续拖动背光滑块（`0~8`）并切换 Wi-Fi 硬件射频开关，确认背光档位、射频状态与电池读数准确无跳变。
 6. **全双工音频录音、暂停重置与多进程互斥（`NT4-R08` / `NT4-R13` / `NT4-R14`）**：使用系统自带 `SNDREC32.EXE` 反复点击录音/停止/新建，使用媒体播放器或 `YLPANEL.EXE` 测试 WAV 播放中途暂停/继续/停止，并在播放 WAV 期间再开第二个播放器（应友好提示设备忙而不打断原播放）或同时播放 `.MID` 音乐。
 
+
+---
+
+## 二轮复核问题闭环记录（`NT4-F01` ~ `NT4-F12`，代码提交 `69bf630`）
+
+> 依据：`PROJECT_REVIEW_NT4.md`「整改复核」章节。验证方式：**单轮增量验证**（不重跑 N0~D4 与 Batch 1~4），测试程序与原始证据全部入库，审查方可直接复核：
+> - 来宾测试程序：[`tools/nt4/f_delta_test.c`](tools/nt4/f_delta_test.c)（导入表 `tools/nt4/specs/f_delta_test.json`）
+> - 宿主编排脚本：[`tools/nt4/verify_f01_f12_nt4.py`](tools/nt4/verify_f01_f12_nt4.py)（`--build-test` 在隔离目录以 `-DNT4_TEST_INJECT=1` 构建测试版；`--run-qemu` 执行 F07/F08 预检 + 单次桌面启动）
+> - 本轮证据：[`docs/nt4-f01-f12-results.json`](docs/nt4-f01-f12-results.json)（`ALL_PASS=1`）；前四批证据归档：[`docs/nt4-batch1-4-results.json`](docs/nt4-batch1-4-results.json)
+> - QEMU 拓扑：`pci-ohci@06.0`（USB 鼠标 + `YL8187SIM` Wi-Fi 模拟管道）、`usb-ehci@09.0`（16 MiB FAT16 + 16 MiB FAT32 U 盘）
+> - 正式版：`./build-nt4.sh` 不定义 `NT4_TEST_INJECT`，新增「Production Purity Gate」断言 `YLSETUP.EXE` 无 `fail:*` 令牌、`USB8089.SYS` 控制 IOCTL 分发中无 `0x2438`（`IOCTL_USB8089_MSC_INJECT`）立即数；`SHA256SUMS` 31/31 `OK`。
+
+### `NT4-F01`（P1）：EHCI IAA 跨代过早回收、OHCI 软件计时释放、模式切换与同步 I/O 竞争
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | 单次 IAA 将 `async_iaa_acked_gen` 直接推进到最新 `async_reclaim_gen`，门铃在途时新增的回收代被提前释放；OHCI 以 2 个回收 tick 软件计时释放 ED；`SET_MODE` 未与同步传输串行即重置描述符。 |
+| 根因 | 缺少「门铃覆盖的目标代」；OHCI 未以硬件帧号推进 / `PLE` 停止为依据；模式切换未持有 `xfer_lock` 也未证明硬件停机。 |
+| 修复 | `usb8089_hcd.h`：新增 `iaa_target_gen` 与 `usb_ehci_arm_iaa_locked()`，IAA 仅确认到目标代，剩余代立即补发门铃；OHCI 仅在帧号前进 ≥2 或 `PLE=0` 停止后满一个 tick 才释放，否则保持 `RECLAIMING`；`usb_hcd_set_mode()` 依序持有全部 `xfer_lock` 后调用 `usb_hc_quiesce_hw()`，仅在停机被证明时才重置描述符并重新初始化，否则钉住 DMA。停机判定按规范对齐：EHCI 以 `HCHalted=1 且 RS=0` 为准（与 Linux `ehci_halt` 一致），OHCI 在 `HCR` 完成后进入 UsbSuspend 亦视为停机（OHCI 1.0a 7.1.2，列表仅在 Operational 处理）。 |
+| 测试证据 | `F01_AFTER_IAA1=288`（slot10=FREE，slot11=RECLAIMING，门铃已补发）→ `F01_AFTER_IAA2=0`；`F01_OHCI_AT_22MS=2`（冻结帧号下 2 tick 不释放）、`F01_OHCI_AFTER_PLE_STOP=0`、`F01_OHCI_STUCK_PINNED=2`；并发同步读 + `SET_MODE 1→0`：`F01_QUIESCE_CNT=4`、`F01_PINNED_CNT=0`，切换后 U:/V: 全部恢复（`F01_POST_SLOT_MASK=102`），`F01_ERRS=0`。 |
+| 产物一致性 | 正式版 `USB8089.SYS` 与 `tools/nt4/refs/usb8089_ref.sys`、`YLSETUP.EXE` 内嵌载荷一致（`build-nt4.sh` 同步更新 ref）。 |
+| 残余风险 | QEMU 不模拟门铃真实时延，真机需验证 Wi-Fi + HID + U 盘并发热插拔。 |
+| 真机复核建议 | `YLPANEL` 切换「兼容 OHCI 模式」往返数次后读写 U 盘与使用 Wi-Fi。 |
+
+### `NT4-F02`（P1）：卸载停机失败仍释放 DMA、线程对象引用失败未处理、DPC 排空依赖固定延时
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `Usb8089Unload` 未证明 HC 停机即 `MmFreeContiguousMemory`；`ObReferenceObjectByHandle` 失败被忽略；以 `15 ms` 睡眠代替 DPC 排空。 |
+| 根因 | 缺少停机证明与失败钉住策略；线程引用失败路径缺失；NT 4.0 无 `KeFlushQueuedDpcs`。 |
+| 修复 | 卸载时 `usb_hc_quiesce_hw(hc, TRUE)` 关闭 PCI Bus Master 并校验停机，失败则钉住 `dma_va` 不释放；`DriverEntry`/`Rtl8187Initialize` 检查线程引用，失败时置停止标志 → 唤醒 → `ZwWaitForSingleObject` → `ZwClose` → 完整拆除并返回错误；新增 `usb_flush_queued_dpcs()` / `wifi_flush_queued_dpcs()`，以 `KeSetTargetProcessorDpc` 定向 FIFO 屏障 DPC 替代睡眠（`usb8089.json`/`rtl8187b.json` 补齐导入，已核对 Build 1381 `NTOSKRNL.EXE` 导出）。 |
+| 测试证据 | 注入 EHCI 停机失败后 `STOP`：`F02_PINNED_DET=1`；注入线程引用失败后 `START` 被拒且驱动完整拆除：`F02_THREAD_REF_ABORT=1`；随后正常 `START` 成功、两块 U 盘均枚举（`F02_SLOT_MASK=102`），`F02_ERRS=0`。 |
+| 产物一致性 | 注入通道仅存在于 `NT4_TEST_INJECT` 构建（测试专用驻留字 `0xa02ff310..`），正式版纯净门禁通过。 |
+| 残余风险 | 停机失败时会泄漏一段 96 KiB 连续内存（有意为之，优先保证不 DMA 写入已释放页）。 |
+| 真机复核建议 | `net stop usb8089` / `net start usb8089` 往返。 |
+
+### `NT4-F03`（P1）：EC 共享诊断页与 M0 诊断块、测试 shadow、自旋锁布局重叠
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `0x002ff000` 物理页上 EC 共享块与 M0 诊断块/测试寄存器 shadow 重叠，自旋锁与 KSEG1 数据共享缓存行。 |
+| 根因 | 页内未分区，缺少编译期边界断言。 |
+| 修复 | `nt4_ec_lock.h` 分区：`[0x000,0x200)` M0 诊断；`[0x200,0x240)` 64 B 只读 EC 遥测；`[0x300,0x740)` 仅测试版 sim 块；`[0x800,0x840)` 独占 64 B 缓存行自旋锁且只经 KSEG0 访问；4 条编译期断言；`m0_diag_early_init` 分别以 KSEG1/KSEG0 清零；正式版不再包含 `sim_regs`，`ec_present` 判断改用 `NT4_EC_IS_SIM_ACTIVE()`（正式版恒 0）。 |
+| 测试证据 | `YLPOWER` × `RTL8187B` 跨驱动并发 EC 事务（15 µs 中途停顿）：`F03_REENT_ERRS=0`、`F03_PAIR_ERRS=0`；宿主 HMP `xp` 读取 `0x002ff200` 魔数 `0x45434c4b` 与 `0x002ff800` 锁字（见 JSON `host_memory_and_disk_proof`）。 |
+| 产物一致性 | `NT4-8089B.ELF`、`YLPOWER.SYS`、`RTL8187B.SYS` 共用同一头文件重编译。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | `YLPANEL` 轮询电池期间拖动背光并切换射频开关。 |
+
+### `NT4-F04`（P1）：测试注入入口进入正式版、输出缓冲区未清零
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `IOCTL_USB8089_MSC_INJECT`、`YLSETUP /fail:*`、`YLPWR_EC_DIAG` 写命令存在于正式版；短输入时输出残留内核数据。 |
+| 根因 | 测试钩子未做编译期隔离。 |
+| 修复 | 所有注入代码收拢到 `#ifdef NT4_TEST_INJECT`；输出结构先整体清零；新增只读 `IOCTL_USB8089_GET_COUNTERS`（`0x8000243C`）；`YLPWR_EC_DIAG` 正式版拒绝 `cmd≠0`；`build-nt4.sh` 增加 Production Purity Gate。 |
+| 测试证据 | 4 字节短输入注入 IOCTL，输出 `cmd/mode/param/count` 全 0；`GET_COUNTERS` 返回完整长度：`F04_ERRS=0`；正式版构建日志 `[Gate] Production Purity (NT4-F04): 0 fault-injection hooks/tokens in release binaries.` |
+| 产物一致性 | 测试版仅在 `/dev/shm` 隔离目录与 `/tmp/nt4-fdelta-dist` 生成，用后即删，不进入 `release/`。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | 无需额外操作。 |
+
+### `NT4-F05`（P1）：读卡器换卡（`UNIT ATTENTION`）后旧事务重试写入新卡
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `READ/WRITE(10)` 收到 `SK=06` 后仍重试，可能把旧卷数据写入新卡。 |
+| 根因 | 未将 `UNIT ATTENTION`/`NOT READY` 视为介质身份变化。 |
+| 修复 | `usb8089_msc.h`：`SK=06/02/0xff` 立即 `usb_msc_invalidate_media_locked()`（清 `media_id`/`exclusive_media_id`，置 `DO_VERIFY_VOLUME`）并**不重试**，返回 `STATUS_WRONG_VOLUME`/`STATUS_NO_MEDIA_IN_DEVICE`；同步缓存路径同样处理。 |
+| 测试证据 | 持卷锁写 LBA 200 时注入一次 `SK=06`：首次写与旧 `media_id` 回滚写均得 `ERROR_WRONG_DISK`，`F05_UNIT_ATTN_ABORTS=1`，来宾回读与宿主镜像物理 LBA 264 哨兵 512 字节完全不变（`f05_host_lba264_untouched=true`），`F05_ERRS=0`。 |
+| 产物一致性 | 同 `F01`。 |
+| 残余风险 | 部分读卡器上电后会连续报多次 UA，首个 I/O 将失败并触发重新挂载（预期行为）。 |
+| 真机复核建议 | 不拔读卡器直接换 SD 卡后读写。 |
+
+### `NT4-F06`（P1）：`SYNCHRONIZE CACHE` 不支持时一律视为成功
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `SK=05/ASC=20` 时无条件放行弹出，写缓存开启的介质可能丢数据。 |
+| 根因 | 未查询 Caching Mode Page。 |
+| 修复 | 介质刷新时以 `MODE SENSE(6)` 查询 Page `0x08` 记录 `WCE`（未知/关/开）；刷盘被拒时仅在「无脏写」或「WCE=0」时成功，否则返回 `STATUS_INVALID_DEVICE_REQUEST` 阻止安全弹出并保持挂载。 |
+| 测试证据 | 脏写后注入刷盘拒绝：`F06_WCE0_OK=1`（允许弹出）、`F06_WCE1_BLOCKED=1`、`F06_WCEUNK_BLOCKED=1`（拒绝弹出且仍挂载），`F06_ERRS=0`。 |
+| 产物一致性 | 同 `F01`。 |
+| 残余风险 | 不支持 Page 8 且不支持刷盘的廉价 U 盘有脏写时将无法「安全弹出」，需用户确认后直接拔出（保守策略）。 |
+| 真机复核建议 | 不同品牌 U 盘写入后安全弹出。 |
+
+### `NT4-F07`（P2）：`HAL8089B.DLL` 指纹表仅覆盖 17 个字
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | 引导器只校验部分将被改写的 HAL 指令，其余改写点可能落在非预期版本上。 |
+| 根因 | 指纹表未与全部 hook 点一一对应。 |
+| 修复 | `arc/nt4-boot.c`：完整 PE 头校验 + 49 项双字表（98 个字），覆盖 `hook_common_hal`、JTLB 扩展 `+0x02f8`、IRQ 续接 `+0x191c` 全部改写点（取自 `nt-toolchain/ref/hal.dll`）。 |
+| 测试证据 | 翻转旧表未覆盖的 `+0x18e4`（`HalSetBusData` 第 2 字）1 bit：引导器停机于 `PC=0x80200100`、`hal_breadcrumb=0xfa110000`，零写入（见 JSON `preflight_f07_f08`）。 |
+| 产物一致性 | `NT4-8089B.ELF` = `NT48089B.ELF`。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | 正常引导即可。 |
+
+### `NT4-F08`（P2）：`SM712FB.DLL` 不可用时回退到微软 `framebuf.dll`
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | 回退值 `framebuf` 会把含非对齐访存的原版驱动绑定到 SM712 PCI 显存。 |
+| 根因 | 二态判断无法区分「缺失/损坏」与「暂不可读」。 |
+| 修复 | 四态 `nt4_probe_sm712fb_state()`（1024 字节头读取）；彻底删除 `framebuf` 回退，`!fb_ready` 时改为重定向至 `VgaSave`（若存在）。（取代 `NT4-R10` 中「回退 `framebuf`」的描述。） |
+| 测试证据 | 测试版 ELF 中 `REG_MULTI_SZ` 形式 `L"framebuf\0\0"` 零命中（`f08_zero_framebuf_fallback=true`）；全程桌面启动正常。 |
+| 产物一致性 | 同 `F07`。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | 删除 `SM712FB.DLL` 后重启，应由引导器自动修复。 |
+
+### `NT4-F09`（P2）：WaveOut 写入失败仍推进位置、`PAUSE/RESET` 未清除共享环中的未播样本
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `WRITE_STREAM` 失败时仍累计 `client_bytes_submitted`；硬件停滞时位置继续前进；重置后未播 PCM 留在与 MIDI 共享的 DMA 环。 |
+| 根因 | 先记账后提交；位置不跟随硬件游标；缺少按流 shadow。 |
+| 修复 | `nt4_cs5536ac.c`：`ac_update_wave_progress_locked()` 跟随 `ACC_BM0_PNTR`（QEMU 无硬件时按系统时钟）；每流 shadow 缓冲 + `ac_rebuild_ring_from_shadows_locked()` 在 `PAUSE/RESET` 时仅清除 WaveOut 样本、保留 MIDI；`nt4_cs5536ac_dll.c`：仅在写入成功后记账，位置/排空轮询 `GET_HWPOS`。 |
+| 测试证据 | 写失败期间位置 `F09_POS_ON_WRITE_ERR=0`、无 `WOM_DONE`；硬件游标冻结时 `F09_STALL_FREEZE_OK=1`；恢复后精确完成 17640 字节；MIDI 并发下重置前环峰值 `23999`、重置后 `0`，`F09_F12_ERRS=0`。 |
+| 产物一致性 | `CS5536AC.SYS` 因 128 KiB shadow 增至约 147 KiB（压缩后对 `YLSETUP.EXE` 影响 <5 KB）。 |
+| 残余风险 | 真机 AC'97 游标抖动需实测。 |
+| 真机复核建议 | 播放 WAV 时暂停/继续/停止并同时播放 MIDI。 |
+
+### `NT4-F10`（P2）：安装器在两次改名之间中断、回滚改名失败未报告
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | `dst→.old` 后进程中断会导致目标文件缺失；回滚 `MoveFile` 失败被忽略。 |
+| 根因 | 无启动自愈；回滚结果未检查。 |
+| 修复 | `ylsetup.c`：启动时 `recover_all_interrupted_targets()` 与 `/recover` 自愈；回滚失败时 `copy_raw_file_w` 兜底，仍失败则保留备份、写 `C:\DRV8089\ROLLBACK.TXT`、GUI 弹窗提示路径、`/silent` 退出码 `2`；`/fail:*` 仅测试版存在。 |
+| 测试证据 | 中途崩溃 `F10_MIDRENAME_EXIT=3` → `/recover` 还原哨兵内容 `F10_RECOVER_OK=1`；替换与回滚双失败 `F10_ROLLBACK_FAIL_EXIT=2`、备份完整且报告文件生成、无 `PendingFileRenameOperations` 残留 `F10_BACKUP_REPORTED_OK=1`；随后正常安装完成升级，`F10_ERRS=0`。 |
+| 产物一致性 | 正式版 `YLSETUP.EXE` 无 `fail:` 令牌（纯净门禁）。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | 重复覆盖运行 `YLSETUP.EXE`。 |
+
+### `NT4-F11`（P2）：EAPOL 应答发送失败前已提交密钥与状态
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | Msg 4/4、Group Msg 2/2 发送失败时已提交 `eapol_rc`、PTK/GTK 并进入 `CONNECTED`，AP 以相同 Replay Counter 重发时被当作重放丢弃。 |
+| 根因 | 先提交后发送。 |
+| 修复 | `rtl8187b.c` `wifi_handle_eapol`：解析/解包到局部变量 → 先 `wifi_send_data_llc` → 仅在成功后提交 `eapol_rc`、GTK、PTK（每个 ANonce 仅安装一次）与 `WIFI_STATE_CONNECTED`。 |
+| 测试证据 | 模拟 AP（`F11VirtualAp`）：Msg 4/4 一次发送失败后驱动保持未连接且未装 PTK（`F11_HOLD_BEFORE_RETRY_OK=1`）；AP 同 RC 重发 Msg 3/4 后连接且 PTK 仅安装 1 次（`F11_SAME_RC_MSG3_RECOVER_OK=1`）；Group 2/2 一次失败后 AP 同 RC 重发即完成换钥（`F11_SAME_RC_GRP_RECOVER_OK=1`）；AP 统计 `msg3_same_rc_retries=1, grp1_same_rc_retries=1`。 |
+| 产物一致性 | 注入钩子仅测试版存在，作用于加密前明文且只匹配 Msg 4/4（成对、Key Data 为空）与 Group 2/2。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | 弱信号环境下连接 WPA2 路由器并观察组密钥更新。 |
+
+### `NT4-F12`（P2）：WaveIn `RESET` 后旧会话数据混入新会话
+
+| 字段 | 内容 |
+| --- | --- |
+| 问题 | 工作线程在 `REC_READ` 之后、写入缓冲区之前跨越 `RESET→START`，旧数据写进新缓冲。 |
+| 根因 | 缺少会话代号。 |
+| 修复 | `WID_INST.capture_gen` 在 `STOP/RESET/CLOSE` 时递增，工作线程写入前比对代号，不一致即丢弃。 |
+| 测试证据 | 注入 90 ms 读后延迟跨越 `RESET+START`：新会话缓冲中旧幅值样本数 `F12_OLD_SESSION_BLEED=0`。 |
+| 产物一致性 | 同 `F09`。 |
+| 残余风险 | 无。 |
+| 真机复核建议 | `SNDREC32.EXE` 快速录音/停止/新建。 |
+
+### 二轮整改总览
+
+| 编号 | 级别 | 状态 | QEMU 增量验证 |
+| --- | --- | --- | --- |
+| `NT4-F01` | P1 | 已修复并验证 | 通过（`F01_ERRS=0`） |
+| `NT4-F02` | P1 | 已修复并验证 | 通过（`F02_ERRS=0`） |
+| `NT4-F03` | P1 | 已修复并验证 | 通过（零重入/零错配 + 宿主内存核对） |
+| `NT4-F04` | P1 | 已修复并验证 | 通过（`F04_ERRS=0` + 正式版纯净门禁） |
+| `NT4-F05` | P1 | 已修复并验证 | 通过（`F05_ERRS=0` + 宿主扇区未改动） |
+| `NT4-F06` | P1 | 已修复并验证 | 通过（`F06_ERRS=0`） |
+| `NT4-F07` | P2 | 已修复并验证 | 通过（篡改拒绝停机） |
+| `NT4-F08` | P2 | 已修复并验证 | 通过（零 `framebuf` 回退） |
+| `NT4-F09` | P2 | 已修复并验证 | 通过（`F09_F12_ERRS=0`） |
+| `NT4-F10` | P2 | 已修复并验证 | 通过（`F10_ERRS=0`） |
+| `NT4-F11` | P2 | 已修复并验证 | 通过（`F03_F11_ERRS=0`） |
+| `NT4-F12` | P2 | 已修复并验证 | 通过（`F09_F12_ERRS=0`） |

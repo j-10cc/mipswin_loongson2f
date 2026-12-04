@@ -50,7 +50,7 @@
 | **D2** | `USB/USBMON.EXE` | Win32 后台守护 | `tools/nt4/usb8089/usbmon.c` | `tools/nt4/specs/usbmon.json` | 阻塞等待 `IOCTL_USB8089_WAIT_VOL_CHANGE`，U 盘插拔瞬间动态调用 `DefineDosDeviceA` 并广播 `WM_DEVICECHANGE` 刷新 Explorer 盘符图标 |
 | **D3** | `WIFI/RTL8187B.SYS` | NDIS 无线微端口 | `tools/nt4/wifi/rtl8187b.c`, `rtl8187b_hw.h`, `rtl8187b_crypto.h` | `tools/nt4/specs/rtl8187b.json` | 板载 `0bda:8189` 802.11b/g 无线驱动（适配 NT 4.0 `EthDB=+0xD8`、Open/WEP/WPA2-PSK AES-CCMP + Group-TKIP Michael MIC、48-bit 重放防护、EC 射频联动、冷启动自动重连） |
 | **D3** | `WIFI/WIFICTL.EXE` | Win32 CLI | `tools/nt4/wifi/wifictl.c` | `tools/nt4/specs/wifictl.json` | 无线扫描、PBKDF2 派生连接（含隐藏 SSID）、EC 射频开关与开机自动重连 Profile 管理 |
-| **D4** | `YLSETUP.EXE` | Win32 原生 GUI 安装器 | `tools/nt4/gui/ylsetup.c` + `pack_nt4_ylsetup.py` | `tools/nt4/specs/ylsetup.json` | 纯英文 NT 4.0 原生 `Subsystem 4.0` 单文件自解压安装器（内嵌 21 个经 CRC32 校验载荷，`.new` 校验暂存 + 可恢复替换，`5,093,088` 字节） |
+| **D4** | `YLSETUP.EXE` | Win32 原生 GUI 安装器 | `tools/nt4/gui/ylsetup.c` + `pack_nt4_ylsetup.py` | `tools/nt4/specs/ylsetup.json` | 纯英文 NT 4.0 原生 `Subsystem 4.0` 单文件自解压安装器（内嵌 21 个经 CRC32 校验载荷，`.new` 校验暂存 + 可恢复替换，`5,097,476` 字节） |
 | **D4** | `YLPANEL.EXE` | Win32 原生双语控制中心 | `tools/nt4/gui/ylpanel.c`, `ylpanel_backend.h`, `yl_win32_gui.h` | `tools/nt4/specs/ylpanel.json` | 默认英文、检测到中文包后可在 `Advanced` 页签实时切换简体中文的五页签原生 `SysTabControl32` 控制中心（`767,488` 字节） |
 
 ---
@@ -81,7 +81,7 @@
 2. **精确匹配的 Build 1381.1 内核与 HAL 补丁 (`arc/nt4-boot.c`, `nt4-m2-hal.c`, `nt4-kernel-offsets-generated.h`)**：
    - 由 `tools/nt4/scan_nt4_kernel.py` 对 `OSLOADER.EXE`、`SETUPLDR`、`NTOSKRNL.EXE` (UP) 与 `NTKRNLMP.EXE` (MP) 静态扫描生成精确指令指纹校验表，任何补丁位点在写入前均校验原始机器码字，杜绝盲打偏移；
    - **PCI 配置桥与双中断路由**：注入 Bonito64 Type-0/Type-1 `HalGetBusData`/`HalSetBusData`、CS5536 `00:0e.4/5` 隐藏 USB 配置头交接页（`0xa02ff000`）、CPU `IP6` Bonito PCI 中断（含 ~2 ms 中断风暴自动屏蔽）与 CPU `IP2` CS5536 8259A PIC（显式编程 `ELCR` 电平触发）；
-   - **Phase-1 显示驱动按需原子就位 (`NT4_UP_PHASE1_SM712_RVA`)**：若系统尚未安装有效 `SM712FB.DLL`（或文件截断损坏），引导器在 Phase-1 I/O 初始化阶段先写入 `\SystemRoot\System32\SM712FB.TMP`、严格核验写盘字节数后原子重命名为 `SM712FB.DLL`（写盘失败则清理残余并回退 `framebuf`），对磁盘已有的完整/新版/只读 `SM712FB.DLL` 零写入跳过，且**绝不覆盖原版 `\SystemRoot\System32\framebuf.dll`**。
+   - **Phase-1 显示驱动按需原子就位 (`NT4_UP_PHASE1_SM712_RVA`)**：若系统尚未安装有效 `SM712FB.DLL`（或文件截断损坏），引导器在 Phase-1 I/O 初始化阶段先写入 `\SystemRoot\System32\SM712FB.TMP`、严格核验写盘字节数后原子重命名为 `SM712FB.DLL`（写盘失败则清理残余并重定向至 `VgaSave`，绝不回退 `framebuf`（`NT4-F08`）），对磁盘已有的完整/新版/只读 `SM712FB.DLL` 零写入跳过，且**绝不覆盖原版 `\SystemRoot\System32\framebuf.dll`**。
 3. **M3.2 龙芯 2F 同色感知 L1 + L2 Write-Back 缓存 (`arc/nt4-entry.S`, `nt4-boot.c`)**：
    - 启用 64 KiB 4-way L1 I/D 与 512 KiB L2 缓存（`Config.K0 = 3`），拦截 NT 4.0 内核全部 TLB 写入位点（`NT4_UP_TLB_SITES` 与快慢速路径模板）：对 `(VA ^ PA) & 0x3000 == 0` 的同色页保持 `CCA=3` 全速缓存；对异色页先执行整页 `KSEG0` L1 (`cache 0x15`) + L2 (`cache 0x17`) Hit-WriteBack-Invalidate + `sync` 再降级为 `CCA=2`；并完整接管 `HAL.DLL` 全部 9 个缓存维护函数（严格遵守先 L1 后 L2 顺序）；
    - **静默后台看门狗 (`arc/nt4-diag.c`)**：CPU `IP7` (`IRQL 28`) 实时采样 `KTRAP_FRAME + 0x24C` (`OldIrql`) 并排除 `KiIdleLoop` (`0x0AAF88..0x0AB044`)；桌面正常运行时默认完全静默（无右上角心跳字符），仅在发生真实高 IRQL 死锁（>3.5s）、`KeBugCheckEx` 蓝屏、连按 3 次 `ScrollLock` 或在控制中心手动开启时绘制 5 行顶部红底诊断横幅。
@@ -137,7 +137,7 @@
 
 1. **`YLSETUP.EXE` 与 `pack_nt4_ylsetup.py`（`YLPK8089` v2 自解压架构）**：
    - **纯英文界面**：安装器自身所有窗口标题、复选框、分组框、状态栏与安装日志 100% 使用英文 ASCII 字符串与 `MS Sans Serif` 字体，在未装任何中文字体与代码页的全新英文 NT 4.0 上零乱码；
-   - **TTF 表级差分 + DEFLATE 压缩**：`NSIMSUN.TTF`（10.5 MB）与 `SIMSUN.TTF`（10.5 MB）共享 99.9% 的 `glyf`/`EBDT` 字形表；`pack_nt4_ylsetup.py` 通过 `NSIMSUN.TTF@SIMSUN.TTF` 语法提取字节级 `YLPATCH1` 差分（仅数 KB）再做 zlib DEFLATE 压缩，使包含 **全部驱动 + 控制中心 + 21 MB 宋体/新宋体 + `C_936.NLS`** 共 21 个组件的单一 `YLSETUP.EXE` 体积压缩至 **`5,093,088` 字节（约 4.86 MB）**，每个文件均带独立 CRC32 校验，并在安装时采用 `.new` 落盘回读 CRC32 + 在用旧文件安全改名备份与失败即时回滚机制；
+   - **TTF 表级差分 + DEFLATE 压缩**：`NSIMSUN.TTF`（10.5 MB）与 `SIMSUN.TTF`（10.5 MB）共享 99.9% 的 `glyf`/`EBDT` 字形表；`pack_nt4_ylsetup.py` 通过 `NSIMSUN.TTF@SIMSUN.TTF` 语法提取字节级 `YLPATCH1` 差分（仅数 KB）再做 zlib DEFLATE 压缩，使包含 **全部驱动 + 控制中心 + 21 MB 宋体/新宋体 + `C_936.NLS`** 共 21 个组件的单一 `YLSETUP.EXE` 体积压缩至 **`5,097,476` 字节（约 4.86 MB）**，每个文件均带独立 CRC32 校验，并在安装时采用 `.new` 落盘回读 CRC32 + 在用旧文件安全改名备份与失败即时回滚机制；
    - **非侵入式简体中文显示支持（第 6 勾选框）**：勾选 `Simplified Chinese Display Support (SimSun + CP936)` 后，释放 `C_936.NLS` 与 `YLCHS01.TTF`/`YLCHS02.TTF`（使用短 8.3 新文件名规避 GDI 重装锁文件冲突），配置 `CodePage\936`、`FontLink\SystemLink` 与 `FontSubstitutes`，但**严格保持系统 `ACP = 1252`、`OEMCP = 437` 与英文系统菜单不变**。
 2. **`YLPANEL.EXE` 双语五页签控制中心**：
    - **语言策略**：首次启动默认英文（`Power` / `Wi-Fi` / `USB` / `Audio` / `Advanced`）；自动检测 `IsValidCodePage(936)` 及 `SimSun` 字体族，仅当系统已安装简体中文显示支持时，启用 `Advanced` 页签底部的 `UI Language / 界面语言` 下拉框，支持免重启实时切换为简体中文，并将偏好保存至 `HKCU\Software\Yeeloong8089B\ControlCenter\Language`；

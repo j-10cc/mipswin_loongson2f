@@ -1,5 +1,7 @@
 # NT4 发布前代码检查报告
 
+**2026 年 12 月 3 日整改复核：仍有发布阻断项。** 以下原始审查对应 `7a43a62`。当前发布候选的结论、原问题状态与新增问题见文末[整改复核](#整改复核)。
+
 当前版本建议暂缓正式发布。审查发现 15 项代码问题，其中 9 项列为 P1、6 项列为 P2；另有 1 项缓存设计风险需要专项验证。问题覆盖龙芯 2F 防护、USB DMA 与存储、无线安全、引导兼容性、安装恢复和音频并发。
 
 本报告供后续 Agent 对照源码复核、制定修复方案和记录验收结果。报告中的修复方向不是已经实施的修改，也不替代逐项复核。
@@ -309,3 +311,143 @@ git status --short
 | 遗留限制 | 尚未通过的真机项目、设备兼容限制及不能承诺的行为 |
 
 关闭 P1 需要针对触发条件的证据。QEMU 可以验证协议、状态机和故障路径，但不能单独排除 2F 缓存、分支预测和真实 DMA 时序问题。所有修改还应重新核对英文界面保留、中文显示支持范围、NT4 API 兼容和原有 NT3.51 隔离约束。
+
+## 整改复核
+
+**结论：继续暂缓正式发布。** 整改覆盖了原报告的 16 个编号，但代码仍存在提前复用或释放 USB DMA、真实换卡后继续按旧介质写入、EC 共享锁与仿真缓存重叠，以及正式驱动保留故障注入等问题。QEMU 台账中的通过结果按其记录保留，不能覆盖下列不同的失败路径。
+
+| 项目 | 复核基线 |
+| --- | --- |
+| 日期 | 2026 年 12 月 3 日，Asia/Shanghai |
+| 分支与版本 | `NT4`，HEAD `717ccafe2f08e5d358b91cfef99a4a12dc0e363b`，整改提交 `504c7ba7e0061e736b5af6b6e70971fa34a1c0d4` |
+| 整改台账 | [PROJECT_REMEDIATION_NT4.md](/Users/chengyiqun/Documents/Project/loongson_support/PROJECT_REMEDIATION_NT4.md) |
+| 证据范围 | 对照源码与发布文件进行独立静态复核。四批 QEMU 数据来自台账。当前可访问的工作区未找到对应的原始 JSON 和测试程序，本轮未重跑 QEMU 或真机测试。 |
+
+### 原问题复核结果
+
+| 编号 | 复核结果 | 当前证据与遗留项 |
+| --- | --- | --- |
+| R01 | 已核对源码及机器码，待真机 | USB 读后写入值为 `7`。新版 SYS 的实际 RVA 为 `0x2F24`，台账写的是旧位置 `0x2EB4`。独立扫描也确认 ELF 中的 57 处 Diagnostic 写入设有低两位。 |
+| R02 | 部分修复，仍阻断 | 有回收状态和硬件握手，但握手代次与实际覆盖范围不一致，OHCI 仍有按软件时间放行路径。见 F01。 |
+| R03 | 部分修复，仍阻断 | 正常路径引用并等待系统线程。控制器停机超时、线程引用失败及已排队 DPC 未闭合。见 F02。 |
+| R04 | 原短传输问题已核对修复 | BLOCK 读写要求数据阶段成功、实际长度完整、residue 为零。允许短响应的查询按有效长度消费。真实换卡和重试属于 R09，见 F05。 |
+| R05 | 部分修复，仍阻断 | 已实际下发 `SYNCHRONIZE CACHE(10)`。不支持命令的设备仍会被直接承诺已安全落盘。见 F06。原版已有 FLUSH/SHUTDOWN 分发表项，但实现为空操作。 |
+| R06 | 核心修复已核对，AP 互通待补 | CCMP/TKIP 接收计数只在认证后更新。EAPOL 有单调检查和现役／暂存 PTK。台账测试覆盖递增 Replay Counter 的 Msg 3 重传。真实 AP 的重连、密钥轮换和响应发送失败仍需测试。见 F11。 |
+| R07 | 原 MIC 缺失已核对修复，待真机 | 已要求 32 字节 TKIP 组密钥，并在上送前验证 Michael MIC。实际混合模式 AP 与长时间组播仍待复验。 |
+| R08 | 原缓冲区归还竞态已核对修复 | 工作线程在同一锁内填充并摘除活动缓冲，停止／重置也以该锁管理所有权。真机录音待验，快速重启录音的会话边界见 F12。 |
+| R09 | 部分修复，仍阻断 | 文件操作持有按 FILE_OBJECT 绑定的租约，驱动验证已知介质代次。真实换卡的错误处理仍可让旧请求跨代重试。见 F05。 |
+| R10 | 部分修复 | 正常有效文件不再被覆盖，有临时文件和完整写入检查。检测失败与损坏仍混在一起，SM712 回退路径待真机验证。见 F08。 |
+| R11 | 原 UP 挂钩静默跳过已修复，预检仍有缺口 | PRE_IOINIT 和 PHASE1 失配现在会拒绝引导。HAL 查验偏移仍小于硬编码覆盖范围。见 F07。 |
+| R12 | 部分修复 | 有暂存、CRC 与延后清理。替换回滚失败未处理，多步改名存在断电窗口。见 F10。 |
+| R13 | 部分修复 | 已有暂停、继续和重置命令。位置统计仍是软件估算，写入错误及 WaveOut 与 MIDI 共存时的重置仍有缺口。见 F09。 |
+| R14 | 原多进程共用槽位问题已核对修复 | 驱动按 FILE_OBJECT 校验播放／录音归属，CLEANUP 只释放所属流。并行混音的控制语义属于 R13。 |
+| R15 | 部分修复，仍阻断 | 两个驱动改用同一个锁，NT3.51 共享源未改动。锁的物理地址与仿真缓冲重叠。见 F03。 |
+| V01 | 已加固，仍待真机证明 | 已确认 UP／MP 对锁页及 HyperSpace 的快捷路径改走 PTE，并为单页内核池增加 PFN 回收挂钩。仍须证明真实缓存的双向一致性及回收时旧别名已失效。F03 已确认存在一处新的缓存／无缓存物理重叠。 |
+
+### 待处理问题
+
+#### NT4-F01 P1 USB 描述符仍可能提前复用
+
+EHCI 在已有 Doorbell 未确认时允许继续摘链并递增 `async_reclaim_gen`，收到旧 IAA 后却将 **当时最新** 的代次整批视为已确认。这会释放发出该 Doorbell 后才摘链的 QH，包括另一个完成或取消的异步管道。同步等待也接收同一个全局代次，不能补上这层保证。OHCI 另有仅凭两个软件 reaper tick 放行的分支，即使控制器帧号未推进且周期调度仍开着。模式切换也会清空槽位状态，并且没有获取各控制器的 `xfer_lock` 来串行化剩余同步 I/O。
+
+记录发 Doorbell 当下覆盖的最高代次，确认后只释放这一批，剩余代次另发 Doorbell。控制器停滞时必须确认硬件已停，再重新初始化或复用。验收应覆盖两次交错摘链、OHCI 帧号冻结以及同步传输途中切换模式，检查相应 DMA 地址仍被保留。
+
+[EHCI 回收确认](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_hcd.h:928) · [异步摘链](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_hcd.h:1764) · [OHCI 回收](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_hcd.h:909) · [模式切换](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_hcd.h:2618) · [EHCI 规范 4.8.2](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/ehci-specification-for-usb.pdf#page=83)
+
+#### NT4-F02 P1 卸载没有保证硬件和所有后台执行活动停止
+
+USB 卸载等待 EHCI `HCHalted` 约 10 ms 后，无论是否观察到停机位均释放 DMA 内存。OHCI 只发 RESET 并固定等 200 μs。对未停的控制器，内存归还后仍可能被 DMA 使用。另有两条软件收尾缺口：USB 和 Wi-Fi 均忽略线程对象引用失败并关闭最后一个线程句柄。USB 的计数只覆盖已经进入的 DPC，停机仍用 15 ms 延时跨过已排队但尚未进入的回调。
+
+验收应包含永久停机超时、线程引用失败和 ISR/DPC 排队边界，确认控制器无法证明停机时仍保留 DMA，且驱动映像卸载前没有后续执行入口。
+
+[USB 卸载](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089.c:701) · [USB 线程创建](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089.c:884) · [Wi-Fi 线程创建](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/wifi/rtl8187b.c:2169) · [驱动资源释放要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/releasing-driver-allocated-resources)
+
+#### NT4-F03 P1 EC 共享锁与仿真缓冲占用同一物理地址
+
+`NT4_EC_SHARED_DIAG` 从无缓存地址 `0xa02ff200` 开始。前 64 字节之后的 `sim_regs[0x400]` 占物理区间 `[0x002ff240, 0x002ff640)`。通过 KSEG0 访问的自旋锁位于物理地址 `0x002ff400`，正落在 `sim_regs[0x1c0..0x1c3]` 内。启用诊断方式会在持锁时清整个数组，向同一物理锁字使用无缓存写入。CCA=2 下直接覆盖锁存储，CCA=3 下则形成缓存与无缓存别名的同步风险。这是固定布局错误，具体真机表现仍需验证。
+
+分离物理区间，集中定义常驻页布局并检查区间与缓存行边界。发布驱动中应移除能写仿真区的测试入口，见 F04。重新核对 KSEG0 与 KSEG1 的访问清单，并在两种缓存模式验证共享锁。
+
+[地址与结构定义](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_ec_lock.h:22) · [持锁清零](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_ylpower.c:232) · [引导初始化](/Users/chengyiqun/Documents/Project/loongson_support/arc/nt4-diag.c:271)
+
+#### NT4-F04 P1 正式驱动保留可改变设备状态的故障注入
+
+USB 管理设备提供可修改全局故障规则及介质代次的 IOCTL，YLPOWER 的诊断 IOCTL 可切换 EC 仿真值和改变事务延时。两处 IOCTL 的访问字段均为 `FILE_ANY_ACCESS`，分发前未见测试构建或固件环境检查。具备设备句柄的调用者即可改变正常设备路径。USB 测试回复另有输出初始化缺口：本地 `req` 被清零，但返回的共享缓冲只填写后四个计数器，却报告整个结构；短输入时首部可能返回未初始化的内核缓冲内容。实际非管理员可访问性未在 NT4 上验证。
+
+将会改变设备状态的注入入口限于独立测试构建，生产镜像保留只读遥测时应清零完整输出并核对接口访问控制。验收检查正式二进制的分发路径无状态注入，并验证所有成功输出字段已初始化。
+
+[USB 注入分发](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089.c:418) · [USB 输出结构](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_defs.h:421) · [电源诊断分发](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_ylpower.c:223)
+
+#### NT4-F05 P1 读卡器报告换卡后旧写请求可能重试
+
+RAW_WRITE 只核对内存中的 `media_id`。物理读卡器保持连接时，更换 SD 卡不会必然触发 USB 热拔出。块读写在失败后读取 sense，如果新卡报告 `UNIT ATTENTION`（sense key `0x06`），这里既不作废介质身份也不终止，而是用旧的 LBA 重试。一旦该报告被消费，下一条 WRITE 可以作用于新卡。台账的测试直接改变软件代次，覆盖的是另一条路径。
+
+发生介质变更或介质身份不确定时，先使旧代次失效，再终止在途的旧事务。应在读卡器仍然连接、无主动 RESCAN、目标报告换卡的情况下，验证旧写入和回滚都不会触及第二张卡。
+
+[RAW_WRITE 检查](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089.c:510) · [块 I/O 重试](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_msc.h:396) · [主动探测时的 Unit Attention 处理](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_msc.h:510)
+
+#### NT4-F06 P1 不支持同步命令不能证明已落盘
+
+设备拒绝 `SYNCHRONIZE CACHE(10)` 并返回 `ILLEGAL REQUEST`，驱动便清除 `dirty_writes` 并返回成功。命令不支持或字段不接受并不证明设备无易失缓存。若桥接器吞掉同步命令，曾经写入的扇区仍可能没落盘，而界面已允许安全拔盘。
+
+只有在确知设备没有易失写缓存、采用可验证的其他持久化方式，或同步成功时才可作出安全弹出承诺。用具有写缓存且拒绝该命令的介质或桥接器验证失败传播。台账把不支持视为成功的用例应改为覆盖缓存能力已知和未知两种情况。
+
+[同步结果处理](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/usb8089/usb8089_msc.h:342) · [SCSI 同步命令说明](https://www.seagate.com/files/staticfiles/support/docs/manual/Interface%20manuals/100293068h.pdf#page=178)
+
+#### NT4-F07 P2 HAL 指纹没有覆盖全部固定写入
+
+`verify_hal8089b` 校验一组抽样偏移，而 `hook_common_hal` 会覆盖更多位置。例子包括缓存入口 `+0x55c/+0x564`、PCI 入口 `+0x16c8/+0x18e0` 和多个 `+0x1dxx` 入口。大多数已列项也只校验首字，而替换写两个字。对偏移相同、抽样字一致但其他位置不同的定制 HAL，现有预检仍可能误通过。台账的两次单指令失配测试只验证了选取的内核站点。
+
+从同一受信任的补丁清单生成校验和写入，覆盖所有必要站点及实际覆盖字，或校验支持镜像的强指纹。增加 HAL 站点失配后无补丁写入的测试，继续保留已知 RTM 限定。
+
+[HAL 写入函数](/Users/chengyiqun/Documents/Project/loongson_support/arc/nt4-boot.c:818) · [HAL 预检](/Users/chengyiqun/Documents/Project/loongson_support/arc/nt4-boot.c:965)
+
+#### NT4-F08 P2 显示回退保留了未经真机确认的帧缓冲路径
+
+存在性检查把共享冲突、读取失败、超出固定 PE 头读取窗口和明确截断都归为同一种 `false`。对前三类结果也会尝试部署内嵌版本。回退时只改 SM712 的 `InstalledDisplayDrivers` 为原版 `framebuf`。如果 SM712 已在 IoInit 阶段加载，这不会自动改用 VGA 设备，可能使原版 GDI 直接访问 SM712 PCI 显存，避开项目为 2F 设计的影子表面。台账的 QEMU 满盘启动无法排除这条路径在真机上的显示和总线风险。
+
+区分缺失、确认损坏和无法判断，明确回退时选择的实际视频设备。在已装 SM712 的 8089B 上触发满盘或文件不可读并冷启动，确认实际使用的设备、驱动和显存访问路径。
+
+[文件有效性判定](/Users/chengyiqun/Documents/Project/loongson_support/arc/nt4-boot.c:333) · [回退注册表写入](/Users/chengyiqun/Documents/Project/loongson_support/arc/nt4-boot.c:590)
+
+#### NT4-F09 P2 WaveOut 的位置与完成状态仍可能超前
+
+工作线程在驱动写入前增加 `played_client_bytes` 与 `dma_bytes_sent`，而后忽略写入返回值。所谓 DMA 进度由 `GetTickCount` 推算。因此写失败或真实硬件停顿时，位置仍会前进，最终可以报告完成。有 MIDI 同时运行时，RESET 只调整游标，已混入共享环的旧 Wave 样本没有被移除。
+
+让回报以确认写入的样本和硬件消费位置为依据，明确共同混音时的暂停和重置行为。验收涉及写失败、硬件停顿和 MIDI 与 WaveOut 并行重置。
+
+[位置估算](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_cs5536ac_dll.c:911) · [写入与计数](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_cs5536ac_dll.c:1033) · [混音时的 RESET](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_cs5536ac.c:836)
+
+#### NT4-F10 P2 安装器回滚失败时没有恢复正式路径的机制
+
+文件替换分两次改名。第一步移走正式路径后，如果进程异常退出，系统上只有旧备份与暂存文件。若第二步失败，`MoveFileW(bak_path, abs_dst)` 的结果也被忽略。当前故障注入只模拟替换失败且回滚成功，不能证明任一步失败后正式路径必然有完整文件。备份仍可能存在，但调用者没有得到恢复路径。
+
+至少需要检查回滚并报告备份位置，提供下一次运行时的恢复逻辑。验收应覆盖两次改名间中断和恢复改名失败，并检查运行中的旧版本与重启后的文件状态。
+
+[暂存替换及回滚](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/gui/ylsetup.c:544)
+
+#### NT4-F11 P2 WPA2 握手未处理响应发送失败
+
+Msg 3 通过认证后，代码先更新 EAPOL Replay Counter，再发送 Msg 4；发送失败也继续安装 PTK 并报告 CONNECTED。Group Msg 1 的响应也未检查发送结果。AP 若未收到响应，双方的连接状态可能不一致；相同计数的重送仍会在最初的单调检查处被拒绝。台账覆盖的是计数递增且确认回复成功的重传。
+
+把响应失败纳入状态机，分别验证短暂发送失败、合法重传和恢复后的连接状态，同时保留同一密钥不能再次安装或重置 PN 的约束。
+
+[Msg 4 提交与连接状态](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/wifi/rtl8187b.c:1101) · [组密钥回复路径](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/wifi/rtl8187b.c:1167)
+
+#### NT4-F12 P2 快速重置再启动可能混入上一轮录音
+
+工作线程在锁外执行 `REC_READ`，随后只凭当前 `capturing` 状态决定是否填充。若线程取得旧样本后被调度出去，应用可以先 RESET 再 START，恢复为 `capturing=TRUE`。旧样本随后会被填入新队列。此处是会话边界问题，原报告的缓冲区归还后写入窗口已由锁保护。
+
+给在途读采样绑定录音代次，停止及重置使上一代失效。测试应在采样读取与落入用户缓冲之间插入暂停，执行 RESET、提交新缓冲和 START，确认新缓冲只含新会话样本。
+
+[录音读取和写入边界](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_cs5536ac_dll.c:1388) · [录音重置](/Users/chengyiqun/Documents/Project/loongson_support/tools/nt4/nt4_cs5536ac_dll.c:1652)
+
+### 本轮独立验证
+
+- 发布目录 31 项 SHA256 全部通过，ZIP 的 32 个文件（含清单）逐字节等于发布目录。ZIP、回归 USB 镜像及安装镜像的 SHA256 与整改台账一致。
+- 两份镜像中的 `NT48089B.ELF` 和 `YLSETUP.EXE` 均与发布目录对应文件逐字节一致。镜像核对只读。
+- 安装器 21 个载荷经解压／重建、长度及 CRC 校验后，逐字节匹配外置发布文件或中文支持文件。USB 导出参考 SYS 与发布 SYS 相同，显示 DLL 的生成头、实际 ELF 内嵌内容和外置文件相同。
+- 独立解析 16 个 PE 的 `.pdata` 函数范围，禁止的零字及访存指令均未发现。ELF 中扫描 14,323 个可执行指令字，未发现零字，57 处 `mtc0 $22` 均通过前序立即数检查。该检查核对的是发布二进制与已知编码形式。
+- NT3.51 保留目录与 `9b11383` 的边界比较无差异。复核未执行全量重编译。
+
+发布前优先关闭 F01–F06，并用对应场景补齐测试。其后在真实 8089B 上执行 R01 和 V01 的缓存压力用例、USB 热插拔与落盘、SM712 回退以及音频和 EC 并发回归。整改台账可以保留原 QEMU 结果，并新增本次未覆盖的用例与对应构建版本。
