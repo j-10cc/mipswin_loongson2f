@@ -4,7 +4,7 @@
 
 - **终端用户完整安装与使用手册**：[`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（含从原装未修改 NT 4.0 MIPS 安装介质出发的分步指南、控制中心实机截图与 FAQ）
 - **真机发布包**：[`release/nt4/Yeeloong8089B-NT4.zip`](release/nt4/Yeeloong8089B-NT4.zip)（解压即用）
-- **硬件寄存器基线**：[`docs/8089b-hardware.md`](docs/8089b-hardware.md)
+- **硬件寄存器基线与龙芯 2F 机型适配技能**：[`docs/8089b-hardware.md`](docs/8089b-hardware.md) · [`docs/skill/`](docs/skill/)
 
 ---
 
@@ -35,7 +35,8 @@
 ├── docs/
 │   ├── USER_MANUAL.md               # 终端用户完整安装、驱动部署与控制中心图文使用手册
 │   ├── images/                      # 用户手册配套实机界面截图
-│   └── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
+│   ├── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
+│   └── skill/                       # 面向其他龙芯 2F 机器复用的 NT 4.0 双适配 Skill（内核引导 + 驱动程序）
 ├── release/
 │   └── nt4/
 │       ├── Yeeloong8089B-NT4/       # 最终用户发布目录（NT48089B.ELF、HAL/显示安装组件、YLSETUP、DESKTEXT 等 9 个文件）
