@@ -1,2 +1,0 @@
-Pending removal: C:\WINNT\System32\c_936.nls (Win32 5)
-Close applications, restart Windows, then run ZHSETUP remove again.

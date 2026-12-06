@@ -1,6 +1,0 @@
-Installed NT4 Chinese Display 0.1. Restart Windows before acceptance testing.
-Run ZHTEST.EXE for Unicode/GBK rendering. System UI remains English.
-SimSun data/registration: OK
-NSimSun data/registration: OK
-CP936 data/registration: OK
-Default ANSI code page: 1252 (not changed by this package)

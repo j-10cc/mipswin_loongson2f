@@ -1,6 +1,0 @@
-NT4 Chinese Display 0.1 / native MIPS
-ACP=1252
-CP936 roundtrip: PASS
-SimSun/NSimSun selected: PASS
-TextOutW calls: PASS
-Inspect the displayed Chinese glyphs visually; API success alone is insufficient.

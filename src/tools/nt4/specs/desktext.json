@@ -1,0 +1,21 @@
+[
+  [
+    "KERNEL32.dll",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    ["ExitProcess", "GetCommandLineW", "GetTickCount", "Sleep"]
+  ],
+  [
+    "USER32.dll",
+    "../tools/nt4/refs/user32_ref.dll",
+    [
+      "FindWindowExW",
+      "GetPropW",
+      "GetSysColor",
+      "MessageBoxW",
+      "RedrawWindow",
+      "RemovePropW",
+      "SendMessageTimeoutW",
+      "SetPropW"
+    ]
+  ]
+]
