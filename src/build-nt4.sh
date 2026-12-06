@@ -294,6 +294,8 @@ rm -rf "$REPO_ROOT/release/nt4/nt4-8089b-debug.elf" \
        "$REL/DISPLAY" "$REL/RTL8139" "$REL/AUDIO" "$REL/POWER" "$REL/USB" "$REL/WIFI"
 
 cp "$DIST_TMP/NT4-8089B.ELF"          "$REL/NT48089B.ELF"
+cp "$SRC_DIR/assets/pkg/boot.cfg"      "$REL/boot.cfg"
+cp "$SRC_DIR/assets/pkg/README.txt"    "$REL/README.txt"
 cp "$SRC_DIR/nt-toolchain/ref/hal.dll" "$REL/HAL8089B.DLL"
 cp "$DIST_TMP/SM712.SYS"              "$REL/SM712.SYS"
 cp "$DIST_TMP/SM712FB.DLL"            "$REL/SM712FB.DLL"

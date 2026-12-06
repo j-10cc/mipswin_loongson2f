@@ -3,7 +3,7 @@
 本项目实现了 **Windows NT Workstation 4.0 (MIPS, Build 1381.1)** 在 **龙梦逸珑 8089B**（`Loongson-2F` + `Bonito64` + `CS5536` + `SM712` + `ENE KB3310B EC`）笔记本真机上的完整原生移植，提供统一 ARC 引导固件、全套板载硬件驱动、龙芯 2F L1/L2 同色感知缓存加速、内核态 GDI 影子显存加速、USB 1.1/2.0 滚轮键鼠与动态热插拔存储、板载 802.11b/g WPA2-PSK 无线网卡驱动，以及原生 Win32 4.0 风格的单文件图形安装程序与中英双语控制中心。
 
 - **终端用户完整安装与使用手册**：[`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（含从原装未修改 NT 4.0 MIPS 安装介质出发的分步指南、控制中心实机截图与 FAQ）
-- **真机发布包**：[`release/nt4/Yeeloong8089B-NT4.zip`](release/nt4/Yeeloong8089B-NT4.zip)（解压即用）
+- **发布包下载**：[GitHub Releases](https://github.com/j-10cc/mipswin_loongson2f/releases)（下载 `Yeeloong8089B-NT4.zip`）
 - **硬件寄存器基线与龙芯 2F 机型适配技能**：[`docs/8089b-hardware.md`](docs/8089b-hardware.md) · [`docs/skill/`](docs/skill/)
 
 ---
@@ -37,10 +37,6 @@
 │   ├── images/                      # 用户手册配套实机界面截图
 │   ├── 8089b-hardware.md            # 逸珑 8089B 硬件寄存器与总线实测基线
 │   └── skill/                       # 面向其他龙芯 2F 机器复用的 NT 4.0 双适配 Skill（内核引导 + 驱动程序）
-├── release/
-│   └── nt4/
-│       ├── Yeeloong8089B-NT4/       # 最终用户发布目录（NT48089B.ELF、HAL/显示安装组件、YLSETUP、DESKTEXT 等 9 个文件）
-│       └── Yeeloong8089B-NT4.zip    # 面向真机分发的完整打包压缩包
 ├── src/
 │   ├── build-nt4.sh                 # 唯一顶层可复现构建、机器码门禁审计与发布包生成脚本
 │   ├── arc/                         # NT 4.0 ARC 引导固件、内核/HAL 补丁、龙芯 2F 同色缓存与看门狗源码

@@ -10,6 +10,7 @@ __pycache__/
 /src/tools/nt4/__pycache__/
 /src/tools/nt4/build/
 /tools/qemu-8089b/bin/
+/release/
 /media/*.qcow2
 /media/*.img
 /media/*.img.gz

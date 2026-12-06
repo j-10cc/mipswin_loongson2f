@@ -22,7 +22,7 @@
 
 - **目标设备**：龙梦逸珑 8089B 笔记本（`Loongson-2F` + `Bonito64` + `CS5536` + `SM712` + `ENE KB3310B EC`），内置 2.5 英寸 SATA 硬盘（建议先通过 USB-SATA 转接线/硬盘盒连接到另一台电脑完成分区与安装源拷贝）。
 - **原装操作系统介质**：一份**原装未修改的英文版 Windows NT Workstation 4.0 (MIPS, Build 1381.1) 安装光盘或 ISO 镜像**（光盘根目录须包含 `CDROM_W.40` 文件与 `MIPS/` 目录）。
-- **本项目发布包**：解压 `release/nt4/Yeeloong8089B-NT4.zip`（或直接使用 `release/nt4/Yeeloong8089B-NT4/` 目录），内含以下 **9 个文件**：
+- **本项目发布包**：从 [GitHub Releases](https://github.com/j-10cc/mipswin_loongson2f/releases) 下载并解压 `Yeeloong8089B-NT4.zip`，内含以下 **9 个文件**：
 
 | 文件 | 用途说明 |
 |---|---|
