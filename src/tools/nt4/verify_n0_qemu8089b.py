@@ -14,8 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 QEMU_BIN = ROOT / "tools" / "qemu-8089b" / "bin" / "qemu-system-mips64el"
-ELF_BIN = ROOT / "release" / "nt4" / "Yeeloong8089B-NT4" / "NT4-8089B.ELF"
-DBG_ELF = ROOT / "release" / "nt4" / "nt4-8089b-debug.elf"
+ELF_BIN = ROOT / "release" / "nt4" / "Yeeloong8089B-NT4" / "NT48089B.ELF"
+DBG_ELF = (ROOT / "release" / "nt4" / "nt4-8089b-debug.elf") if (ROOT / "release" / "nt4" / "nt4-8089b-debug.elf").exists() else ELF_BIN
 
 
 def s64(v: int) -> int:

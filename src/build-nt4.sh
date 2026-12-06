@@ -286,93 +286,78 @@ else
     cp "$DIST_TMP/nt4-sm712fb-generated.h" "$SRC_DIR/arc/nt4-sm712fb-generated.h"
 fi
 
-mkdir -p "$REL/DISPLAY" "$REL/RTL8139" "$REL/AUDIO" "$REL/POWER" "$REL/USB" "$REL/WIFI"
-cp "$DIST_TMP/NT4-8089B.ELF"       "$REL/NT4-8089B.ELF"
-cp "$DIST_TMP/NT4-8089B.ELF"       "$REL/NT48089B.ELF"
-cp "$DIST_TMP/nt4-8089b-debug.elf" "$REPO_ROOT/release/nt4/nt4-8089b-debug.elf"
-cp "$DIST_TMP/DESKTEXT.EXE"        "$REPO_ROOT/release/nt4/DESKTEXT.EXE"
-cp "$DIST_TMP/SM712.SYS"           "$REL/DISPLAY/SM712.SYS"
-cp "$DIST_TMP/SM712FB.DLL"         "$REL/DISPLAY/SM712FB.DLL"
-cp "$DIST_TMP/RTL8139.SYS"         "$REL/RTL8139/RTL8139.SYS"
-cp "$REL/RTL8139/OEMSETUP.INF"     "$REL/RTL8139/OEMNADRL.INF"
-cp "$DIST_TMP/CS5536AC.SYS"        "$REL/AUDIO/CS5536AC.SYS"
-cp "$DIST_TMP/CS5536AC.DLL"        "$REL/AUDIO/CS5536AC.DLL"
-cp "$DIST_TMP/ACTEST.EXE"          "$REL/AUDIO/ACTEST.EXE"
-cp "$DIST_TMP/WAVTEST.EXE"         "$REL/AUDIO/WAVTEST.EXE"
-cp "$DIST_TMP/YLPOWER.SYS"         "$REL/POWER/YLPOWER.SYS"
-cp "$DIST_TMP/ECCTL.EXE"           "$REL/POWER/ECCTL.EXE"
-cp "$DIST_TMP/USB8089.SYS"         "$REL/USB/USB8089.SYS"
-cp "$DIST_TMP/USB8089.SYS"         "$SRC_DIR/tools/nt4/refs/usb8089_ref.sys"
-cp "$DIST_TMP/USBCTL.EXE"          "$REL/USB/USBCTL.EXE"
-cp "$DIST_TMP/USBMON.EXE"          "$REL/USB/USBMON.EXE"
-cp "$DIST_TMP/RTL8187B.SYS"        "$REL/WIFI/RTL8187B.SYS"
-cp "$DIST_TMP/WIFICTL.EXE"         "$REL/WIFI/WIFICTL.EXE"
+mkdir -p "$REL"
+rm -rf "$REPO_ROOT/release/nt4/nt4-8089b-debug.elf" \
+       "$REPO_ROOT/release/nt4/DESKTEXT.EXE" \
+       "$REL/NT4-8089B.ELF" "$REL/YLPANEL.EXE" \
+       "$REL/INST_D1.BAT" "$REL/INST_D2.BAT" "$REL/INST_D3.BAT" \
+       "$REL/DISPLAY" "$REL/RTL8139" "$REL/AUDIO" "$REL/POWER" "$REL/USB" "$REL/WIFI"
 
-python3 - "$REL/WIFI" <<'PY'
+cp "$DIST_TMP/NT4-8089B.ELF"          "$REL/NT48089B.ELF"
+cp "$SRC_DIR/nt-toolchain/ref/hal.dll" "$REL/HAL8089B.DLL"
+cp "$DIST_TMP/SM712.SYS"              "$REL/SM712.SYS"
+cp "$DIST_TMP/SM712FB.DLL"            "$REL/SM712FB.DLL"
+cp "$DIST_TMP/DESKTEXT.EXE"           "$REL/DESKTEXT.EXE"
+cp "$DIST_TMP/USB8089.SYS"            "$SRC_DIR/tools/nt4/refs/usb8089_ref.sys"
+
+python3 - "$SRC_DIR/tools/nt4/inf" "$DIST_TMP" <<'PY'
 import re, sys
 from pathlib import Path
-wdir = Path(sys.argv[1])
-sys_sz = (wdir / "RTL8187B.SYS").stat().st_size
-ctl_sz = (wdir / "WIFICTL.EXE").stat().st_size
-txt = (wdir / "OEMSETUP.INF").read_text("ascii")
+inf_dir = Path(sys.argv[1])
+dist = Path(sys.argv[2])
+sys_sz = (dist / "RTL8187B.SYS").stat().st_size
+ctl_sz = (dist / "WIFICTL.EXE").stat().st_size
+txt = (inf_dir / "OEMNADWL.INF").read_text("ascii")
 txt = re.sub(r"1,RTL8187B\.SYS\s*,\s*SIZE=\d+", f"1,RTL8187B.SYS , SIZE={sys_sz}", txt)
 txt = re.sub(r"1,WIFICTL\.EXE\s*,\s*SIZE=\d+", f"1,WIFICTL.EXE , SIZE={ctl_sz}", txt)
 lines = [ln.rstrip("\r") for ln in txt.splitlines()]
 while lines and lines[-1] == "":
     lines.pop()
 raw = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
-(wdir / "OEMSETUP.INF").write_bytes(raw)
-(wdir / "OEMNADWL.INF").write_bytes(raw)
+(inf_dir / "OEMNADWL.INF").write_bytes(raw)
+(dist / "OEMNADWL.INF").write_bytes(raw)
+(dist / "OEMSETUP.INF").write_bytes(raw)
 PY
 
-cp "$DIST_TMP/YLPANEL.EXE" "$REL/YLPANEL.EXE"
 ZH_DIR="$SRC_DIR/assets/zh-display"
+INF_DIR="$SRC_DIR/tools/nt4/inf"
 python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --exe "$DIST_TMP/YLSETUP_RAW.EXE" \
     --out "$REL/YLSETUP.EXE" \
-    --add "SM712.SYS=$REL/DISPLAY/SM712.SYS" \
-    --add "SM712FB.DLL=$REL/DISPLAY/SM712FB.DLL" \
-    --add "CS5536AC.SYS=$REL/AUDIO/CS5536AC.SYS" \
-    --add "CS5536AC.DLL=$REL/AUDIO/CS5536AC.DLL" \
-    --add "ACTEST.EXE=$REL/AUDIO/ACTEST.EXE" \
-    --add "WAVTEST.EXE=$REL/AUDIO/WAVTEST.EXE" \
-    --add "YLPOWER.SYS=$REL/POWER/YLPOWER.SYS" \
-    --add "ECCTL.EXE=$REL/POWER/ECCTL.EXE" \
-    --add "USB8089.SYS=$REL/USB/USB8089.SYS" \
-    --add "USBCTL.EXE=$REL/USB/USBCTL.EXE" \
-    --add "USBMON.EXE=$REL/USB/USBMON.EXE" \
-    --add "RTL8139.SYS=$REL/RTL8139/RTL8139.SYS" \
-    --add "OEMNADRL.INF=$REL/RTL8139/OEMNADRL.INF" \
-    --add "RTL8187B.SYS=$REL/WIFI/RTL8187B.SYS" \
-    --add "OEMNADWL.INF=$REL/WIFI/OEMNADWL.INF" \
-    --add "OEMSETUP.INF=$REL/WIFI/OEMSETUP.INF" \
-    --add "WIFICTL.EXE=$REL/WIFI/WIFICTL.EXE" \
-    --add "YLPANEL.EXE=$REL/YLPANEL.EXE" \
+    --add "SM712.SYS=$DIST_TMP/SM712.SYS" \
+    --add "SM712FB.DLL=$DIST_TMP/SM712FB.DLL" \
+    --add "CS5536AC.SYS=$DIST_TMP/CS5536AC.SYS" \
+    --add "CS5536AC.DLL=$DIST_TMP/CS5536AC.DLL" \
+    --add "ACTEST.EXE=$DIST_TMP/ACTEST.EXE" \
+    --add "WAVTEST.EXE=$DIST_TMP/WAVTEST.EXE" \
+    --add "YLPOWER.SYS=$DIST_TMP/YLPOWER.SYS" \
+    --add "ECCTL.EXE=$DIST_TMP/ECCTL.EXE" \
+    --add "USB8089.SYS=$DIST_TMP/USB8089.SYS" \
+    --add "USBCTL.EXE=$DIST_TMP/USBCTL.EXE" \
+    --add "USBMON.EXE=$DIST_TMP/USBMON.EXE" \
+    --add "RTL8139.SYS=$DIST_TMP/RTL8139.SYS" \
+    --add "OEMNADRL.INF=$INF_DIR/OEMNADRL.INF" \
+    --add "RTL8187B.SYS=$DIST_TMP/RTL8187B.SYS" \
+    --add "OEMNADWL.INF=$DIST_TMP/OEMNADWL.INF" \
+    --add "OEMSETUP.INF=$DIST_TMP/OEMSETUP.INF" \
+    --add "WIFICTL.EXE=$DIST_TMP/WIFICTL.EXE" \
+    --add "YLPANEL.EXE=$DIST_TMP/YLPANEL.EXE" \
     --add "SIMSUN.TTF=$ZH_DIR/SIMSUN.TTF" \
     --add "NSIMSUN.TTF@SIMSUN.TTF=$ZH_DIR/NSIMSUN.TTF" \
     --add "C_936.NLS=$ZH_DIR/C_936.NLS"
 
-PREV_SUMS="$(cat "$REL/SHA256SUMS" 2>/dev/null || true)"
 (
     cd "$REL"
     shasum -a 256 \
-        NT4-8089B.ELF NT48089B.ELF boot.cfg YLSETUP.EXE YLPANEL.EXE README.txt \
-        INST_D1.BAT INST_D2.BAT INST_D3.BAT \
-        DISPLAY/SM712.SYS DISPLAY/SM712FB.DLL DISPLAY/SM712.INF \
-        RTL8139/RTL8139.SYS RTL8139/OEMSETUP.INF RTL8139/OEMNADRL.INF \
-        AUDIO/CS5536AC.SYS AUDIO/CS5536AC.DLL AUDIO/CS5536AC.REG \
-        AUDIO/ACTEST.EXE AUDIO/WAVTEST.EXE \
-        POWER/YLPOWER.SYS POWER/YLPOWER.REG POWER/ECCTL.EXE \
-        USB/USB8089.SYS USB/USB8089.REG USB/USBCTL.EXE USB/USBMON.EXE \
-        WIFI/RTL8187B.SYS WIFI/OEMSETUP.INF WIFI/OEMNADWL.INF WIFI/WIFICTL.EXE > SHA256SUMS
+        NT48089B.ELF boot.cfg HAL8089B.DLL SM712.SYS SM712FB.DLL \
+        YLSETUP.EXE DESKTEXT.EXE README.txt > SHA256SUMS
 )
-if [[ ! -f "$REPO_ROOT/release/nt4/Yeeloong8089B-NT4.zip" || "$(cat "$REL/SHA256SUMS")" != "$PREV_SUMS" ]]; then
-    (
-        cd "$REPO_ROOT/release/nt4"
-        rm -f Yeeloong8089B-NT4.zip
-        COPYFILE_DISABLE=1 zip -qr Yeeloong8089B-NT4.zip Yeeloong8089B-NT4
-    )
-fi
+find "$REL" -name ".DS_Store" -delete
+(
+    cd "$REPO_ROOT/release/nt4"
+    rm -f Yeeloong8089B-NT4.zip
+    COPYFILE_DISABLE=1 zip -qr Yeeloong8089B-NT4.zip Yeeloong8089B-NT4 -x "*.DS_Store"
+)
 
 echo "Built successfully:"
 cat "$REL/SHA256SUMS"

@@ -16,6 +16,7 @@ __pycache__/
 /media/nt4/*.iso
 /media/nt4/*.raw
 /media/nt4/*.img
+/media/nt4/*.json
 /media/nt4/*.part*
 /media/nt4/extracted/
 /media/nt4/zh-display-prep/

@@ -62,7 +62,7 @@ TAMPER_RAW = Path("/tmp/nt4-fd-f07.raw")
 LIVE_RAW = Path("/tmp/nt4-fd-live.raw")
 UFAT16 = Path("/tmp/nt4-fd-ufat16.raw")
 UFAT32 = Path("/tmp/nt4-fd-ufat32.raw")
-RESULTS_JSON = ROOT / "docs" / "nt4-f01-f12-results.json"
+RESULTS_JSON = Path("/tmp/nt4-f01-f12-results.json")
 
 F05_ORIG_SENTINEL = b"F05_ORIG_SECTOR!" * 32  # 512 bytes at partition LBA 200 (phys LBA 264)
 
@@ -644,17 +644,33 @@ def build_test_artifacts() -> None:
         OUT="$W/build-pe-nt4"
         mkdir -p "$OUT" "$W/dist"
 
+        $PY --source "$W/nt-toolchain/rtl8139.c"        --output-dir "$OUT/rtl8139"  --output-name RTL8139.SYS  --spec "$SP/rtl8139.json" >&2
         $PY --source "$W/tools/nt4/nt4_cs5536ac.c"     --output-dir "$OUT/ac"       --output-name CS5536AC.SYS --spec "$SP/cs5536ac.json" >&2
         $PY --source "$W/tools/nt4/nt4_cs5536ac_dll.c" --output-dir "$OUT/acdll"    --output-name CS5536AC.DLL --spec "$SP/cs5536ac_dll.json" \
             --subsystem 2 --entry DllMain --base 0x10000000 --dll --exports DriverProc,wodMessage,widMessage,mxdMessage,modMessage,auxMessage >&2
+        $PY --source "$W/nt-toolchain/actest.c"         --output-dir "$OUT/actest"   --output-name ACTEST.EXE   --spec "$SP/actest.json" \
+            --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
+        $PY --source "$W/tools/nt4/nt4_wavtest.c"       --output-dir "$OUT/wavtest"  --output-name WAVTEST.EXE  --spec "$SP/wavtest.json" \
+            --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
         $PY --source "$W/tools/nt4/nt4_ylpower.c"      --output-dir "$OUT/ylpower"  --output-name YLPOWER.SYS  --spec "$SP/ylpower.json" >&2
+        $PY --source "$W/nt-toolchain/ecctl.c"          --output-dir "$OUT/ecctl"    --output-name ECCTL.EXE    --spec "$SP/ecctl.json" \
+            --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
         $PY --source "$W/tools/nt4/usb8089/usb8089.c"  --output-dir "$OUT/usb8089"  --output-name USB8089.SYS  --spec "$SP/usb8089.json" \
             --exports Usb8089FindDevice,Usb8089ControlTransfer,Usb8089BulkTransfer,Usb8089SubmitAsyncBulk,Usb8089CancelEndpoint >&2
         cp "$OUT/usb8089/USB8089.SYS" "$W/tools/nt4/refs/usb8089_ref.sys"
+        $PY --source "$W/tools/nt4/usb8089/usbctl.c"   --output-dir "$OUT/usbctl"   --output-name USBCTL.EXE   --spec "$SP/usbctl.json" \
+            --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
+        $PY --source "$W/tools/nt4/usb8089/usbmon.c"   --output-dir "$OUT/usbmon"   --output-name USBMON.EXE   --spec "$SP/usbmon.json" \
+            --subsystem 2 --entry WinMainCRTStartup --base 0x00400000 >&2
         $PY --source "$W/tools/nt4/wifi/rtl8187b.c"    --output-dir "$OUT/rtl8187b" --output-name RTL8187B.SYS --spec "$SP/rtl8187b.json" >&2
+        $PY --source "$W/tools/nt4/wifi/wifictl.c"     --output-dir "$OUT/wifictl"  --output-name WIFICTL.EXE  --spec "$SP/wifictl.json" \
+            --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
         $PY --source "$W/tools/nt4/gui/ylsetup.c"      --output-dir "$OUT/ylsetup"  --output-name YLSETUP.EXE  --spec "$SP/ylsetup.json" \
             --subsystem 2 --entry mainCRTStartup --base 0x00400000 >&2
+        $PY --source "$W/tools/nt4/gui/ylpanel.c"      --output-dir "$OUT/ylpanel"  --output-name YLPANEL.EXE  --spec "$SP/ylpanel.json" \
+            --subsystem 2 --entry mainCRTStartup --base 0x00400000 >&2
         python3 "$W/tools/nt4/pack_nt4_ylsetup.py" inject-icon --pe "$OUT/ylsetup/YLSETUP.EXE" --kind setup >&2
+        python3 "$W/tools/nt4/pack_nt4_ylsetup.py" inject-icon --pe "$OUT/ylpanel/YLPANEL.EXE" --kind panel >&2
         $PY --source "$W/tools/nt4/f_delta_test.c"     --output-dir "$OUT/fdelta"   --output-name FDELTA.EXE   --spec "$SP/f_delta_test.json" \
             --subsystem 3 --entry mainCRTStartup --base 0x00400000 >&2
 
@@ -662,12 +678,20 @@ def build_test_artifacts() -> None:
 
         cp "$W/arc/build-nt4/nt4-8089b.elf"       "$W/dist/nt4-8089b.elf"
         cp "$W/arc/build-nt4/nt4-8089b-debug.elf" "$W/dist/nt4-8089b-debug.elf"
+        cp "$OUT/rtl8139/RTL8139.SYS"             "$W/dist/RTL8139.SYS"
         cp "$OUT/ac/CS5536AC.SYS"                 "$W/dist/CS5536AC.SYS"
         cp "$OUT/acdll/CS5536AC.DLL"              "$W/dist/CS5536AC.DLL"
+        cp "$OUT/actest/ACTEST.EXE"               "$W/dist/ACTEST.EXE"
+        cp "$OUT/wavtest/WAVTEST.EXE"             "$W/dist/WAVTEST.EXE"
         cp "$OUT/ylpower/YLPOWER.SYS"             "$W/dist/YLPOWER.SYS"
+        cp "$OUT/ecctl/ECCTL.EXE"                 "$W/dist/ECCTL.EXE"
         cp "$OUT/usb8089/USB8089.SYS"             "$W/dist/USB8089.SYS"
+        cp "$OUT/usbctl/USBCTL.EXE"               "$W/dist/USBCTL.EXE"
+        cp "$OUT/usbmon/USBMON.EXE"               "$W/dist/USBMON.EXE"
         cp "$OUT/rtl8187b/RTL8187B.SYS"           "$W/dist/RTL8187B.SYS"
+        cp "$OUT/wifictl/WIFICTL.EXE"             "$W/dist/WIFICTL.EXE"
         cp "$OUT/ylsetup/YLSETUP.EXE"             "$W/dist/YLSETUP_RAW.EXE"
+        cp "$OUT/ylpanel/YLPANEL.EXE"             "$W/dist/YLPANEL.EXE"
         cp "$OUT/fdelta/FDELTA.EXE"               "$W/dist/FDELTA.EXE"
         tar -cf - -C "$W/dist" .
         rm -rf "$W"
@@ -677,7 +701,7 @@ def build_test_artifacts() -> None:
         "tar", "--no-xattrs", "-cf", "-", "-C", str(SRC_DIR),
         "arc", "probe",
         "tools/nt4/nt4_ec_lock.h", "tools/nt4/nt4_ylpower.c",
-        "tools/nt4/nt4_cs5536ac.c", "tools/nt4/nt4_cs5536ac_dll.c",
+        "tools/nt4/nt4_cs5536ac.c", "tools/nt4/nt4_cs5536ac_dll.c", "tools/nt4/nt4_wavtest.c",
         "tools/nt4/usb8089", "tools/nt4/wifi", "tools/nt4/gui",
         "tools/nt4/f_delta_test.c", "tools/nt4/pack_nt4_ylsetup.py",
         "tools/nt4/refs", "tools/nt4/specs", "nt-toolchain",
@@ -710,28 +734,29 @@ def build_test_artifacts() -> None:
 
     # Pack YLSETTST.EXE embedding test-injected CS5536AC.SYS & CS5536AC.DLL
     zh_dir = SRC_DIR / "assets" / "zh-display"
+    inf_dir = SRC_DIR / "tools" / "nt4" / "inf"
     subprocess.run([
         sys.executable, str(SRC_DIR / "tools" / "nt4" / "pack_nt4_ylsetup.py"), "pack",
         "--exe", str(TEST_DIST / "YLSETUP_RAW.EXE"),
         "--out", str(TEST_DIST / "YLSETTST.EXE"),
-        "--add", f"SM712.SYS={REL / 'DISPLAY/SM712.SYS'}",
-        "--add", f"SM712FB.DLL={REL / 'DISPLAY/SM712FB.DLL'}",
+        "--add", f"SM712.SYS={REL / 'SM712.SYS'}",
+        "--add", f"SM712FB.DLL={REL / 'SM712FB.DLL'}",
         "--add", f"CS5536AC.SYS={TEST_DIST / 'CS5536AC.SYS'}",
         "--add", f"CS5536AC.DLL={TEST_DIST / 'CS5536AC.DLL'}",
-        "--add", f"ACTEST.EXE={REL / 'AUDIO/ACTEST.EXE'}",
-        "--add", f"WAVTEST.EXE={REL / 'AUDIO/WAVTEST.EXE'}",
+        "--add", f"ACTEST.EXE={TEST_DIST / 'ACTEST.EXE'}",
+        "--add", f"WAVTEST.EXE={TEST_DIST / 'WAVTEST.EXE'}",
         "--add", f"YLPOWER.SYS={TEST_DIST / 'YLPOWER.SYS'}",
-        "--add", f"ECCTL.EXE={REL / 'POWER/ECCTL.EXE'}",
+        "--add", f"ECCTL.EXE={TEST_DIST / 'ECCTL.EXE'}",
         "--add", f"USB8089.SYS={TEST_DIST / 'USB8089.SYS'}",
-        "--add", f"USBCTL.EXE={REL / 'USB/USBCTL.EXE'}",
-        "--add", f"USBMON.EXE={REL / 'USB/USBMON.EXE'}",
-        "--add", f"RTL8139.SYS={REL / 'RTL8139/RTL8139.SYS'}",
-        "--add", f"OEMNADRL.INF={REL / 'RTL8139/OEMNADRL.INF'}",
+        "--add", f"USBCTL.EXE={TEST_DIST / 'USBCTL.EXE'}",
+        "--add", f"USBMON.EXE={TEST_DIST / 'USBMON.EXE'}",
+        "--add", f"RTL8139.SYS={TEST_DIST / 'RTL8139.SYS'}",
+        "--add", f"OEMNADRL.INF={inf_dir / 'OEMNADRL.INF'}",
         "--add", f"RTL8187B.SYS={TEST_DIST / 'RTL8187B.SYS'}",
-        "--add", f"OEMNADWL.INF={REL / 'WIFI/OEMNADWL.INF'}",
-        "--add", f"OEMSETUP.INF={REL / 'WIFI/OEMSETUP.INF'}",
-        "--add", f"WIFICTL.EXE={REL / 'WIFI/WIFICTL.EXE'}",
-        "--add", f"YLPANEL.EXE={REL / 'YLPANEL.EXE'}",
+        "--add", f"OEMNADWL.INF={inf_dir / 'OEMNADWL.INF'}",
+        "--add", f"OEMSETUP.INF={inf_dir / 'OEMNADWL.INF'}",
+        "--add", f"WIFICTL.EXE={TEST_DIST / 'WIFICTL.EXE'}",
+        "--add", f"YLPANEL.EXE={TEST_DIST / 'YLPANEL.EXE'}",
         "--add", f"SIMSUN.TTF={zh_dir / 'SIMSUN.TTF'}",
         "--add", f"NSIMSUN.TTF@SIMSUN.TTF={zh_dir / 'NSIMSUN.TTF'}",
         "--add", f"C_936.NLS={zh_dir / 'C_936.NLS'}",

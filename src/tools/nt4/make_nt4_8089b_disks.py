@@ -20,10 +20,10 @@ SRC_DIR = Path(__file__).resolve().parents[2]
 ROOT = SRC_DIR.parent
 REL_DIR = ROOT / "release" / "nt4" / "Yeeloong8089B-NT4"
 ISO_PATH = ROOT / "media" / "nt4" / "nt4-workstation-en-69401.iso"
-HAL_PATH = SRC_DIR / "nt-toolchain" / "ref" / "hal.dll"
-SM712_PATH = REL_DIR / "DISPLAY" / "SM712.SYS"
-SM712FB_PATH = REL_DIR / "DISPLAY" / "SM712FB.DLL"
-ELF_SRC = REL_DIR / "NT4-8089B.ELF"
+HAL_PATH = REL_DIR / "HAL8089B.DLL"
+SM712_PATH = REL_DIR / "SM712.SYS"
+SM712FB_PATH = REL_DIR / "SM712FB.DLL"
+ELF_SRC = REL_DIR / "NT48089B.ELF"
 
 
 def patch_nt4_txtsetup(raw_sif: bytes) -> bytes:
