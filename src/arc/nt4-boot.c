@@ -826,16 +826,18 @@ NT4_BOOT_TEXT static bool is_in_skip_range(uint32_t rva, uint32_t s1, uint32_t s
  *   - Wraps `jalr $ra, $rs; 0` (rs in 2..25 or 30) to `jal nt4_btb_jalr_r<rs>; PMON_SAFE_NOP`
  *     so KSEG0 -> WIN32K/KSEG2 indirect calls clear the 16-entry BTB before dispatch.
  *   - Replaces raw `0x00000000` branch delay slots and `mtc0 $rt, $12` hazard NOPs with PMON_SAFE_NOP. */
-NT4_BOOT_TEXT static void sanitize_pe_pdata(uint32_t base, uint32_t skip_rva1,
+NT4_BOOT_TEXT static void sanitize_pe_pdata(uint32_t base, uint32_t img_size, uint32_t skip_rva1,
                                             uint32_t skip_rva2, uint32_t skip_rva3, bool wrap_jalr)
 {
+    if (!boot_ram_range(base, img_size) || img_size < 0x1000u)
+        return;
     const uint32_t pe_off = peek_word(base + 0x3cu);
-    if (pe_off < 0x40u || pe_off > 0x200u || (pe_off & 3u))
+    if (pe_off < 0x40u || pe_off > 0x200u || (pe_off & 3u) || pe_off + 24u + 128u > img_size)
         return;
     const uint32_t img_base = peek_word(base + pe_off + 24u + 28u);
     const uint32_t exc_rva  = peek_word(base + pe_off + 24u + 120u);
     const uint32_t exc_sz   = peek_word(base + pe_off + 24u + 124u);
-    if (!exc_rva || !exc_sz || exc_sz > 0x40000u)
+    if (!exc_rva || !exc_sz || exc_sz > 0x40000u || exc_rva >= img_size || exc_sz > img_size - exc_rva)
         return;
 
     const uint32_t jalr_base = (uint32_t)(uintptr_t)nt4_btb_jalr_table;
@@ -845,9 +847,9 @@ NT4_BOOT_TEXT static void sanitize_pe_pdata(uint32_t base, uint32_t skip_rva1,
         uint32_t eva = peek_word(base + exc_rva + pos + 4u);
         if (!bva || eva <= bva || (bva & 3u) || (eva & 3u))
             continue;
-        if (bva >= base && eva <= base + 0x00200000u) {
+        if (bva >= base && eva >= base && eva - base <= img_size) {
             /* Relocated to runtime KSEG0 base. */
-        } else if (bva >= img_base && eva <= img_base + 0x00200000u) {
+        } else if (bva >= img_base && eva >= img_base && eva - img_base <= img_size) {
             bva = base + (bva - img_base);
             eva = base + (eva - img_base);
         } else {
@@ -1014,7 +1016,8 @@ NT4_BOOT_TEXT static void hook_common_hal(uint32_t hal_base)
                       PMON_SAFE_NOP);
 }
 
-NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, uint32_t *out_hal)
+NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, uint32_t *out_nt_sz,
+                                              uint32_t *out_hal, uint32_t *out_hal_sz)
 {
     if (!boot_ram_range(block, 0x20u))
         return m0_fail("BLK", block, 0);
@@ -1025,16 +1028,18 @@ NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, 
     if (!boot_ram_range(hal_node, 0x28u))
         return m0_fail("HLN", hal_node, 0);
     const uint32_t nt_base  = peek_word(nt_node + 0x18u);
-    const uint32_t nt_size  = peek_word(nt_node + 0x20u);
+    uint32_t       nt_size  = peek_word(nt_node + 0x20u);
     const uint32_t hal_base = peek_word(hal_node + 0x18u);
-    const uint32_t hal_size = peek_word(hal_node + 0x20u);
-    if (!boot_ram_range(nt_base, 0x100000u) ||
-        (nt_size != 0u && !boot_ram_range(nt_base, nt_size)) ||
-        !boot_ram_range(hal_base, 0x10000u) ||
-        (hal_size != 0u && !boot_ram_range(hal_base, hal_size)))
+    uint32_t       hal_size = peek_word(hal_node + 0x20u);
+    if (nt_size == 0u)  nt_size  = 0x00180000u;
+    if (hal_size == 0u) hal_size = 0x00020000u;
+    if (nt_size < 0x100000u || !boot_ram_range(nt_base, nt_size) ||
+        hal_size < 0x2000u || !boot_ram_range(hal_base, hal_size))
         return m0_fail("BASE", nt_base, hal_base);
-    *out_nt = nt_base;
-    *out_hal = hal_base;
+    *out_nt     = nt_base;
+    *out_nt_sz  = nt_size;
+    *out_hal    = hal_base;
+    *out_hal_sz = hal_size;
     return 1;
 }
 
@@ -1117,8 +1122,8 @@ NT4_BOOT_TEXT static int verify_hal8089b(uint32_t hal_base)
 /* Mode 1: UP NTOSKRNL.EXE (Phase 2 GUI Setup & Installed Desktop). */
 NT4_BOOT_TEXT int m0_os_install(uint32_t block)
 {
-    uint32_t nt_base = 0, hal_base = 0;
-    if (!extract_loader_bases(block, &nt_base, &hal_base))
+    uint32_t nt_base = 0, nt_size = 0, hal_base = 0, hal_size = 0;
+    if (!extract_loader_bases(block, &nt_base, &nt_size, &hal_base, &hal_size))
         return 0;
 
     /* ==================== Phase A: Zero-Mutation Mandatory Preflight (NT4-R11) ==================== */
@@ -1285,16 +1290,16 @@ NT4_BOOT_TEXT int m0_os_install(uint32_t block)
                           0x08000000u | (((uintptr_t)nt4_up_bugcheck_tramp >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     }
-    sanitize_pe_pdata(nt_base, NT4_UP_UTLB1_TMPL_RVA, NT4_UP_UTLB2_TMPL_RVA, NT4_UP_GEN_TMPL_RVA, true);
-    sanitize_pe_pdata(hal_base, 0u, 0u, 0u, true);
+    sanitize_pe_pdata(nt_base, nt_size, NT4_UP_UTLB1_TMPL_RVA, NT4_UP_UTLB2_TMPL_RVA, NT4_UP_GEN_TMPL_RVA, true);
+    sanitize_pe_pdata(hal_base, hal_size, 0u, 0u, 0u, true);
     return 1;
 }
 
 /* Mode 2: MP NTKRNLMP.EXE (Text Setup via SETUPLDR). */
 NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
 {
-    uint32_t nt_base = 0, hal_base = 0;
-    if (!extract_loader_bases(block, &nt_base, &hal_base))
+    uint32_t nt_base = 0, nt_size = 0, hal_base = 0, hal_size = 0;
+    if (!extract_loader_bases(block, &nt_base, &nt_size, &hal_base, &hal_size))
         return 0;
 
     /* ==================== Phase A: Zero-Mutation Mandatory Preflight (NT4-R11) ==================== */
@@ -1423,8 +1428,8 @@ NT4_BOOT_TEXT int m0_setup_install(uint32_t block)
                           0x08000000u | (((uintptr_t)nt4_mp_bugcheck_tramp >> 2) & 0x03ffffffu),
                           PMON_SAFE_NOP);
     }
-    sanitize_pe_pdata(nt_base, NT4_MP_UTLB1_TMPL_RVA, NT4_MP_UTLB2_TMPL_RVA, NT4_MP_GEN_TMPL_RVA, true);
-    sanitize_pe_pdata(hal_base, 0u, 0u, 0u, true);
+    sanitize_pe_pdata(nt_base, nt_size, NT4_MP_UTLB1_TMPL_RVA, NT4_MP_UTLB2_TMPL_RVA, NT4_MP_GEN_TMPL_RVA, true);
+    sanitize_pe_pdata(hal_base, hal_size, 0u, 0u, 0u, true);
     return 1;
 }
 
@@ -1488,10 +1493,15 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
         return;
     nt4_boot_puts("[NT4-8089B] R2 Bootloader (Loongson-2F)\r\n  [1/5] CS5536 USB cache...");
     m2_init_cs5536_usb_cache();
-    /* Validate & sign PMON high-memory handoff (RAM-01): Loongson-2F PA 0x90000000..36-bit limit. */
+    /* Validate & sign PMON high-memory handoff (RAM-01): require Loongson-2F PRId 0x6303
+     * and a verified Loongson-2F DDR2 standard highmem size strictly within [0x90000000, 0x100000000). */
+    uint32_t prid = 0u;
+    __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     const uint32_t h_base_lo = 0x90000000u;
     const uint32_t h_base_hi = 0u;
-    uint32_t h_mb = (highmem > 0 && highmem <= 63232) ? (uint32_t)highmem : 0u;
+    uint32_t h_mb = ((prid & 0xffffu) == 0x6303u && highmem > 0 &&
+                     m0_is_valid_loongson2f_highmem((uint32_t)highmem))
+                    ? (uint32_t)highmem : 0u;
     uint32_t h_flags = (h_mb > 0u) ? M0_HMEM_FLAG_VALID : 0u;
     M0_DIAG->memsize_mb       = (uint32_t)memsize;
     M0_DIAG->highmem_mb       = h_mb;

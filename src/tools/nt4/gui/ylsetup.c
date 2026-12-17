@@ -44,7 +44,7 @@ static WCHAR   g_pkg_dir[260];
 static WCHAR   g_win_dir[260];
 static WCHAR   g_log_line[220];
 static WCHAR   g_status_line[220];
-static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u };
+static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u };
 static DWORD   g_prog_cur = 0u;
 static DWORD   g_prog_max = 26u;
 
@@ -1252,49 +1252,64 @@ static BOOL step_install_network(void)
     return ok;
 }
 
-/* ZH-02: Safely migrate legacy HKLM MS Shell Dlg -> SimSun substitution ONLY when:
- *   1. OrigMsShellDlg backup is valid REG_SZ with NUL termination;
- *   2. Live HKLM MS Shell Dlg is confirmed to currently equal "SimSun";
- *   3. OrigMsShellDlg backup is deleted ONLY after HKLM write succeeds (or was already non-SimSun). */
-static BOOL migrate_legacy_ms_shell_dlg(HKEY hk_ui)
+static BOOL reg_del_val_ok(HKEY hk, const WCHAR *val_name)
 {
     extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    LONG rc = RegDeleteValueW(hk, val_name);
+    return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? 1u : 0u;
+}
+
+/* ZH-02: Safely migrate legacy HKLM MS Shell Dlg -> SimSun substitution ONLY when:
+ *   1. OrigMsShellDlg backup is valid REG_SZ with NUL termination;
+ *   2. Live HKLM MS Shell Dlg query succeeds (access denied/read error preserves backup);
+ *   3. OrigMsShellDlg backup is deleted ONLY after HKLM migration succeeds. */
+static BOOL migrate_legacy_ms_shell_dlg(HKEY hk_ui)
+{
     WCHAR orig_dlg[64];
     DWORD styp = 0u, scb = sizeof(orig_dlg);
-    if (RegQueryValueExW(hk_ui, u"OrigMsShellDlg", 0, &styp, (BYTE *)orig_dlg, &scb) != 0)
-        return 1u; /* No legacy backup present */
-    if (styp != REG_SZ || scb < 4u || (scb & 1u) != 0u || scb > sizeof(orig_dlg) ||
+    LONG qorig = RegQueryValueExW(hk_ui, u"OrigMsShellDlg", 0, &styp, (BYTE *)orig_dlg, &scb);
+    if (qorig == 2 /* ERROR_FILE_NOT_FOUND */)
+        return 1u;
+    if (qorig != 0 || styp != REG_SZ || scb < 4u || (scb & 1u) != 0u || scb > sizeof(orig_dlg) ||
         orig_dlg[(scb / 2u) - 1u] != 0u || orig_dlg[0] == 0u)
-        return 0u; /* Invalid backup: preserve without touching HKLM */
+        return 0u;
 
     HKEY hk_fs = 0;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
                       0u, KEY_ALL_ACCESS, &hk_fs) != 0 || !hk_fs)
-        return 0u; /* Access denied / missing: keep backup for retry */
+        return 0u;
 
     BOOL ok = 1u;
     WCHAR cur_dlg[64];
     DWORD ctyp = 0u, ccb = sizeof(cur_dlg);
-    if (RegQueryValueExW(hk_fs, u"MS Shell Dlg", 0, &ctyp, (BYTE *)cur_dlg, &ccb) == 0 &&
-        ctyp == REG_SZ && ccb >= 4u && (ccb & 1u) == 0u && ccb <= sizeof(cur_dlg) &&
-        cur_dlg[(ccb / 2u) - 1u] == 0u && yl_weq_ci(cur_dlg, u"SimSun")) {
-        if (RegSetValueExW(hk_fs, u"MS Shell Dlg", 0u, REG_SZ, (const BYTE *)orig_dlg, scb) != 0)
-            ok = 0u;
+    LONG q1 = RegQueryValueExW(hk_fs, u"MS Shell Dlg", 0, &ctyp, (BYTE *)cur_dlg, &ccb);
+    if (q1 == 0) {
+        if (ctyp == REG_SZ && ccb >= 4u && (ccb & 1u) == 0u && ccb <= sizeof(cur_dlg) &&
+            cur_dlg[(ccb / 2u) - 1u] == 0u && yl_weq_ci(cur_dlg, u"SimSun")) {
+            if (RegSetValueExW(hk_fs, u"MS Shell Dlg", 0u, REG_SZ, (const BYTE *)orig_dlg, scb) != 0)
+                ok = 0u;
+        }
+    } else if (q1 != 2 /* ERROR_FILE_NOT_FOUND */) {
+        ok = 0u;
     }
 
     WCHAR cur_dlg2[64];
     DWORD ctyp2 = 0u, ccb2 = sizeof(cur_dlg2);
-    if (RegQueryValueExW(hk_fs, u"MS Shell Dlg 2", 0, &ctyp2, (BYTE *)cur_dlg2, &ccb2) == 0 &&
-        ctyp2 == REG_SZ && ccb2 >= 4u && (ccb2 & 1u) == 0u && ccb2 <= sizeof(cur_dlg2) &&
-        cur_dlg2[(ccb2 / 2u) - 1u] == 0u && yl_weq_ci(cur_dlg2, u"SimSun")) {
-        if (RegDeleteValueW(hk_fs, u"MS Shell Dlg 2") != 0)
-            ok = 0u;
+    LONG q2 = RegQueryValueExW(hk_fs, u"MS Shell Dlg 2", 0, &ctyp2, (BYTE *)cur_dlg2, &ccb2);
+    if (q2 == 0) {
+        if (ctyp2 == REG_SZ && ccb2 >= 4u && (ccb2 & 1u) == 0u && ccb2 <= sizeof(cur_dlg2) &&
+            cur_dlg2[(ccb2 / 2u) - 1u] == 0u && yl_weq_ci(cur_dlg2, u"SimSun")) {
+            if (!reg_del_val_ok(hk_fs, u"MS Shell Dlg 2"))
+                ok = 0u;
+        }
+    } else if (q2 != 2 /* ERROR_FILE_NOT_FOUND */) {
+        ok = 0u;
     }
 
     RegCloseKey(hk_fs);
-    if (ok)
-        (void)RegDeleteValueW(hk_ui, u"OrigMsShellDlg");
+    if (ok && !reg_del_val_ok(hk_ui, u"OrigMsShellDlg"))
+        ok = 0u;
     return ok;
 }
 
@@ -1412,9 +1427,25 @@ static BOOL step_install_chinese_display(void)
             DWORD disp_ui = 0u;
             if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
                                 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ui, &disp_ui) == 0 && hk_ui) {
-                DWORD otyp = 0u, ocb = 0u;
-                BOOL orig_ok = (RegQueryValueExW(hk_ui, u"OrigNCM", 0, &otyp, 0, &ocb) == 0 &&
-                                otyp == 3u && ocb == 500u);
+                DWORD prev_orig[125], prev_wr[125];
+                DWORD otyp = 0u, ocb = 500u, wtyp = 0u, wcb = 500u;
+                BOOL have_prev_orig = (RegQueryValueExW(hk_ui, u"OrigNCM", 0, &otyp, (BYTE *)prev_orig, &ocb) == 0 &&
+                                       otyp == 3u && ocb == 500u);
+                BOOL have_prev_wr   = (RegQueryValueExW(hk_ui, u"WrittenNCM", 0, &wtyp, (BYTE *)prev_wr, &wcb) == 0 &&
+                                       wtyp == 3u && wcb == 500u);
+                /* ZH-01: On reinstall, preserve any NCM font slot customized by the user */
+                if (have_prev_orig && have_prev_wr) {
+                    for (DWORD fi = 0u; fi < 5u; ++fi) {
+                        DWORD off = k_lf_offs[fi];
+                        const BYTE *cur_lf = (const BYTE *)orig_words + off;
+                        const BYTE *po_lf  = (const BYTE *)prev_orig + off;
+                        const BYTE *pw_lf  = (const BYTE *)prev_wr + off;
+                        if (!bytes_eq(cur_lf, po_lf, 92u) && !bytes_eq(cur_lf, pw_lf, 92u)) {
+                            for (DWORD b = 0u; b < 92u; ++b) (ncm + off)[b] = cur_lf[b];
+                        }
+                    }
+                }
+                BOOL orig_ok = have_prev_orig;
                 if (!orig_ok) {
                     orig_ok = (RegSetValueExW(hk_ui, u"OrigNCM", 0u, 3u /* REG_BINARY */,
                                               (const BYTE *)orig_words, 500u) == 0);
@@ -1425,7 +1456,7 @@ static BOOL step_install_chinese_display(void)
                 else ui_ok = 0u;
 
                 /* Back up & update IconFont ONLY after OrigIconFont + WrittenIconFont both succeed */
-                DWORD orig_ico[23], ico_lf[23];
+                DWORD orig_ico[23], ico_lf[23], prev_oico[23], prev_wico[23];
                 for (DWORD wi = 0u; wi < 23u; ++wi) ico_lf[wi] = 0u;
                 if (SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, ico_lf, 0u)) {
                     for (DWORD wi = 0u; wi < 23u; ++wi) orig_ico[wi] = ico_lf[wi];
@@ -1436,20 +1467,28 @@ static BOOL step_install_chinese_display(void)
                     ilf[27] = 0u;   /* DEFAULT_PITCH | FF_DONTCARE */
                     for (DWORD bi = 28u; bi < 92u; ++bi) ilf[bi] = 0u;
                     for (DWORD ci = 0u; ci < 7u; ++ci) ((WCHAR *)(void *)(ilf + 28u))[ci] = k_face[ci];
-                    DWORD ityp = 0u, icb = 0u;
-                    BOOL ico_orig_ok = (RegQueryValueExW(hk_ui, u"OrigIconFont", 0, &ityp, 0, &icb) == 0 &&
-                                        ityp == 3u && icb == 92u);
-                    if (!ico_orig_ok) {
-                        ico_orig_ok = (RegSetValueExW(hk_ui, u"OrigIconFont", 0u, 3u,
-                                                      (const BYTE *)orig_ico, 92u) == 0);
-                    }
-                    BOOL ico_wr_ok = (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u,
-                                                     (const BYTE *)ico_lf, 92u) == 0);
-                    if (ico_orig_ok && ico_wr_ok) {
-                        if (!SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_lf, 3u))
+                    DWORD ityp = 0u, icb = 92u, iwtyp = 0u, iwcb = 92u;
+                    BOOL have_oico = (RegQueryValueExW(hk_ui, u"OrigIconFont", 0, &ityp, (BYTE *)prev_oico, &icb) == 0 &&
+                                      ityp == 3u && icb == 92u);
+                    BOOL have_wico = (RegQueryValueExW(hk_ui, u"WrittenIconFont", 0, &iwtyp, (BYTE *)prev_wico, &iwcb) == 0 &&
+                                      iwtyp == 3u && iwcb == 92u);
+                    BOOL user_custom_ico = (have_oico && have_wico &&
+                                            !bytes_eq((const BYTE *)orig_ico, (const BYTE *)prev_oico, 92u) &&
+                                            !bytes_eq((const BYTE *)orig_ico, (const BYTE *)prev_wico, 92u));
+                    if (!user_custom_ico) {
+                        BOOL ico_orig_ok = have_oico;
+                        if (!ico_orig_ok) {
+                            ico_orig_ok = (RegSetValueExW(hk_ui, u"OrigIconFont", 0u, 3u,
+                                                          (const BYTE *)orig_ico, 92u) == 0);
+                        }
+                        BOOL ico_wr_ok = (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u,
+                                                         (const BYTE *)ico_lf, 92u) == 0);
+                        if (ico_orig_ok && ico_wr_ok) {
+                            if (!SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_lf, 3u))
+                                ui_ok = 0u;
+                        } else {
                             ui_ok = 0u;
-                    } else {
-                        ui_ok = 0u;
+                        }
                     }
                 } else {
                     ui_ok = 0u;
@@ -1616,8 +1655,8 @@ static int yl_restore_zh_ui_fonts(void)
                 }
             }
             if (!any || SystemParametersInfoW(0x002Au, 500u, cur_words, 3u)) {
-                (void)RegDeleteValueW(hk, u"OrigNCM");
-                (void)RegDeleteValueW(hk, u"WrittenNCM");
+                if (!reg_del_val_ok(hk, u"OrigNCM")) all_ok = 0u;
+                if (!reg_del_val_ok(hk, u"WrittenNCM")) all_ok = 0u;
             } else {
                 all_ok = 0u;
             }
@@ -1632,8 +1671,8 @@ static int yl_restore_zh_ui_fonts(void)
         if (SystemParametersInfoW(0x001Fu, 92u, cur_ico, 0u)) {
             BOOL same_ico = bytes_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico, 92u);
             if (!same_ico || SystemParametersInfoW(0x0022u, 92u, orig_ico, 3u)) {
-                (void)RegDeleteValueW(hk, u"OrigIconFont");
-                (void)RegDeleteValueW(hk, u"WrittenIconFont");
+                if (!reg_del_val_ok(hk, u"OrigIconFont")) all_ok = 0u;
+                if (!reg_del_val_ok(hk, u"WrittenIconFont")) all_ok = 0u;
             } else {
                 all_ok = 0u;
             }
@@ -1647,10 +1686,14 @@ static int yl_restore_zh_ui_fonts(void)
 
     if (all_ok) {
         HKEY hk_run = 0;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                          0u, KEY_ALL_ACCESS, &hk_run) == 0 && hk_run) {
-            (void)RegDeleteValueW(hk_run, u"Yeeloong8089B_UiFonts");
+        LONG orun = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                  0u, KEY_ALL_ACCESS, &hk_run);
+        if (orun == 0 && hk_run) {
+            if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_UiFonts"))
+                all_ok = 0u;
             RegCloseKey(hk_run);
+        } else if (orun != 2 /* ERROR_FILE_NOT_FOUND */) {
+            all_ok = 0u;
         }
     }
 

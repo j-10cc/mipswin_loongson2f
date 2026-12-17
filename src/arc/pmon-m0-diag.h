@@ -79,6 +79,13 @@ static inline uint32_t m0_hmem_checksum(uint32_t magic, uint32_t ver, uint32_t f
     return (magic ^ ver ^ flags ^ low_mb ^ high_mb ^ base_lo ^ base_hi) + 0x9e3779b9u;
 }
 
+/* Verified Loongson-2F DDR2 high-memory sizes (>256 MiB, strictly inside [0x90000000, 0x100000000)):
+ * 256 (512 MiB), 512 (768 MiB), 768 (1 GiB 8089B), 1280 (1.5 GiB), 1792 (2 GiB max). */
+static inline int m0_is_valid_loongson2f_highmem(uint32_t mb)
+{
+    return mb == 256u || mb == 512u || mb == 768u || mb == 1280u || mb == 1792u;
+}
+
 #define M0_DIAG ((M0_DIAG_BLOCK *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
 
 void m0_diag_early_init(void);

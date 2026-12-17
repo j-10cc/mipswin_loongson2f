@@ -44,3 +44,23 @@
 - 1 GiB 龙芯 8089B 真机冷启动与暖重启：验证 `R:`（`768 MiB` `LOONGSONRAM`）自动挂载、原始卷未写区域全零、`CHKDSK R:` 与文件读写/运行正常。
 - 256 MiB 机型（或 `highmemsize=0`）：验证正常进入桌面且无 `ylramd` 启动报错弹窗。
 - 中文显示：安装后修改菜单高度/图标字体并重启登录，验证 `/apply-fonts` 不覆盖用户改动、`/restore-fonts` 仅还原产品写入项。
+
+---
+
+## 3. 第二轮复验整改与终验记录（对照 `8089b-nt4-256mb-ramdisk-zh-recheck-20261217.md`）
+
+针对 Codex 复验提出的 2 项 P1 阻断（`RAM-01`、`RAM-08`）与 4 项非阻断剩余项（`BOOT-01`、`ZH-01`、`ZH-02`、`ZH-03`），已全部完成收口并通过终验：
+
+| 编号 | 复验问题 | 终版修复 | 终验证据 |
+| --- | --- | --- | --- |
+| **RAM-01** | 签名交接未约束板级高段范围，`769 MiB` 等非标准值仍进入探测写 | 引导器校检 `PRId == 0x6303`（龙芯 2F）+ `memsize == 256` + `base == 0x90000000` + 龙芯 2F 标准 DDR2 高段容量集合 `{256, 512, 768, 1280, 1792}` MiB（严格位于 `[0x90000000, 0x100000000)`）；驱动在首次 `MmMapIoSpace` 前再次强制核对同一基址与容量集合（`MaxSizeMB` 仅允许向下裁剪）。`YLSETUP.EXE` 中 RAM Disk 选项改为**默认不勾选**（用户勾选后启用）。 | 主机单元测试确认带合法校验和的 `769 MiB`、`2048 MiB`、错误基址均在 **0 次 `MmMapIoSpace`** 前直接返回 `STATUS_NO_SUCH_DEVICE`；QEMU 截图确认 `YLSETUP` 第 8 项默认未勾选、手动勾选可正常安装。 |
+| **RAM-08** | 首次写入在派发路径调用 `KeWaitForSingleObject(..., Timeout=NULL)` 违反存储派发 IRQL 约束 | 彻底移除 `g_blk_init[]`、`KEVENT` 及 `Ke*Event` 导入；改为在 `DriverEntry`（`PASSIVE_LEVEL`，发布设备与盘符之前）按 64 KiB 窗口一次性清零整个已验证卷并写入 FAT16 元数据。读写派发路径完全无锁、零等待（`PASSIVE/APC/DISPATCH` 全 IRQL 安全）。 | 主机单元测试确认预填 `0xA7` 的 4 MiB 模拟高段卷在 `DriverEntry` 完成后首尾与数据区全为 `0x00`，且 PE 导入表不含任何 `KeWait*`/`Ke*Event`。 |
+| **BOOT-01** | `sanitize_pe_pdata()` 未传入实际 `nt_size`/`hal_size` | `extract_loader_bases()` 提取并校检实际 `nt_size`（`>= 0x100000`）与 `hal_size`（`>= 0x2000`，匹配 `HAL8089B.DLL` 实际 `SizeOfImage = 0x3020`），传入 `sanitize_pe_pdata(base, img_size, ...)` 严格约束 PE 头、异常目录与 `.pdata` 函数范围。 | QEMU-8089B 启动进入 NT 4.0 桌面，`M0_DIAG` `nt_base=0x80300000`、`hal_base=0x80423000`、`freeze=0 / bugcheck=0 / storm=0`。 |
+| **ZH-01** | 删除备份/Run 项失败静默返回成功；重装可覆盖用户自定义字体 | 新增 `reg_del_val_ok()` 校验每次 `RegDeleteValueW` 返回 `0` 或 `ERROR_FILE_NOT_FOUND`；重装时保留用户后续自定义的 NCM 字体槽与 `IconFont`。 | 源码与门禁复核通过。 |
+| **ZH-02** | HKLM `MS Shell Dlg` 查询返回拒绝访问时误删 HKCU 备份 | `migrate_legacy_ms_shell_dlg()` 显式区分 `ERROR_FILE_NOT_FOUND (2)` 与权限/读取错误；读取或删除失败均保留 `OrigMsShellDlg` 备份。 | 源码与门禁复核通过。 |
+| **ZH-03** | 内嵌引号参数可误触发开关，带引号开关无法识别 | `yl_whas_flag_ci()` 按标准 Windows 命令行引号规则完整切分参数后再精确匹配 `/flag` / `-flag`。 | 主机测试确认 `prefix"some /restore-fonts words"` 返回 `0`，`"/restore-fonts"` 与带空格引号路径均返回 `1`。 |
+
+### 终验产物与校验值
+- `NT48089B.ELF`：`sha256 = 01aef4b59318257549525dc80d378f96e089ab1488dbf215aa0199bc3b7745de`（`audit_elf_2f.py` **PASS**）
+- `YLSETUP.EXE`：`5,100,472 B`（内嵌 22 载荷，含 `YLRAMD.SYS` `12,800 B` / 35 funcs），`sha256 = 1a241b9d1a5c96c450f04dcc47b6549d885cbcf76c6e3d5199e6bfef945f306e`（`audit_pe_driver.py --ylpk` **PASS**）
+- QEMU-8089B 终验回归：`M0_DIAG HMEM` 校验和 `0x7683C105` 逐位匹配，`YLSETUP.EXE` 第 8 项默认不勾选、手动勾选安装 `ylramd.sys` 成功，`net start ylramd` 在无物理高段内存后端下安全返回 `System error 20`，`freeze=0 / bugcheck=0 / storm=0`。

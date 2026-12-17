@@ -464,45 +464,52 @@ YL_HELPER BOOL yl_weq_ci(const WCHAR *a, const WCHAR *b)
     }
 }
 
-/* ZH-03: Skip argv[0] (quoted or unquoted executable path) and match only standalone
- * whitespace-delimited /flag or -flag tokens so hyphens/slashes in paths never false-match. */
+/* ZH-03: Parse Windows command-line tokens honoring embedded quotes (argv[0] skipped)
+ * and match standalone unquoted/quoted /flag or -flag tokens exactly. */
 YL_HELPER BOOL yl_whas_flag_ci(const WCHAR *cmd, const char *flag_ascii)
 {
     if (!cmd || !flag_ascii) return 0u;
     DWORD i = 0u;
-    while (cmd[i] == ' ' || cmd[i] == '\t') ++i;
-    if (cmd[i] == '"') {
-        ++i;
-        while (cmd[i] && cmd[i] != '"') ++i;
-        if (cmd[i] == '"') ++i;
-    } else {
-        while (cmd[i] && cmd[i] != ' ' && cmd[i] != '\t') ++i;
-    }
+    BOOL first_tok = 1u;
     while (cmd[i]) {
         while (cmd[i] == ' ' || cmd[i] == '\t') ++i;
         if (!cmd[i]) break;
-        if (cmd[i] == '/' || cmd[i] == '-') {
+
+        WCHAR tok[64];
+        DWORD tlen = 0u;
+        BOOL overflow = 0u;
+        BOOL in_quote = 0u;
+        while (cmd[i]) {
+            WCHAR c = cmd[i];
+            if (c == '"') {
+                in_quote = !in_quote;
+                ++i;
+                continue;
+            }
+            if (!in_quote && (c == ' ' || c == '\t'))
+                break;
+            if (tlen + 1u < 64u) tok[tlen++] = c;
+            else overflow = 1u;
+            ++i;
+        }
+        tok[tlen] = 0u;
+        if (first_tok) {
+            first_tok = 0u;
+            continue;
+        }
+        if (!overflow && tlen >= 2u && (tok[0] == '/' || tok[0] == '-')) {
             DWORD k = 0u;
             BOOL match = 1u;
             while (flag_ascii[k]) {
-                WCHAR ca = cmd[i + 1u + k];
+                WCHAR ca = tok[1u + k];
                 WCHAR cb = (WCHAR)(BYTE)flag_ascii[k];
                 if (ca >= 'a' && ca <= 'z') ca = (WCHAR)(ca - 32u);
                 if (cb >= 'a' && cb <= 'z') cb = (WCHAR)(cb - 32u);
                 if (ca != cb) { match = 0u; break; }
                 ++k;
             }
-            WCHAR tail = cmd[i + 1u + k];
-            if (match && (tail == 0u || tail == ' ' || tail == '\t'))
+            if (match && tok[1u + k] == 0u)
                 return 1u;
-        }
-        /* Advance to end of current token (respecting quotes) */
-        if (cmd[i] == '"') {
-            ++i;
-            while (cmd[i] && cmd[i] != '"') ++i;
-            if (cmd[i] == '"') ++i;
-        } else {
-            while (cmd[i] && cmd[i] != ' ' && cmd[i] != '\t') ++i;
         }
     }
     return 0u;
