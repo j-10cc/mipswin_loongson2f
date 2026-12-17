@@ -153,8 +153,46 @@ static int32_t nt_set_environment_variable(const char *name, const char *value)
 }
 
 #ifdef ARC_PMON_SETUP
-/* Use the existing volume selected by the operator for the ARC system files.
-   Match a whole marker, on this disk, outside the source. Never pick by size. */
+static __attribute__((section(".pde.text"), noinline)) int partition_has_file(unsigned n, const char *rel_path)
+{
+    char path[96];
+    static const char prefix[] = ARC_FAT_DISK_PATH "partition(";
+    unsigned pos = 0;
+    for (unsigned i = 0; prefix[i]; ++i)
+        path[pos++] = prefix[i];
+    if (n >= 10u)
+        path[pos++] = (char)('0' + n / 10u);
+    path[pos++] = (char)('0' + n % 10u);
+    path[pos++] = ')';
+    for (unsigned i = 0; rel_path[i] && pos + 1u < sizeof(path); ++i)
+        path[pos++] = rel_path[i];
+    path[pos] = 0;
+    uint32_t fd;
+    if (arc_fat_open(&files, path, ARC_OPEN_READ_ONLY, &fd) != ARC_SUCCESS)
+        return 0;
+    arc_fat_close(&files, fd);
+    return 1;
+}
+
+static __attribute__((section(".pde.text"), noinline)) int set_system_partition_num(unsigned selected)
+{
+    char path[64];
+    static const char prefix[] = ARC_FAT_DISK_PATH "partition(";
+    unsigned pos = 0;
+    for (unsigned i = 0; prefix[i]; ++i)
+        path[pos++] = prefix[i];
+    if (selected >= 10u)
+        path[pos++] = (char)('0' + selected / 10u);
+    path[pos++] = (char)('0' + selected % 10u);
+    path[pos++] = ')';
+    path[pos] = 0;
+    return nt_set_environment_variable("SystemPartition", path) == ARC_SUCCESS;
+}
+
+/* Selects SystemPartition for NT 3.51 Setup & Installed OS:
+ *   1. Explicit NTDEST.TAG ("8089B SETUP TARGET 899\n") on partition 1..N (single or dual partition)
+ *   2. Existing \OS\WINNT351\OSLOADER.EXE on partition 2..N, then partition 1
+ *   3. Fresh single-partition Text Setup fallback: partition 1 containing \SET899\SETUPLDR */
 static __attribute__((section(".pde.text"), noinline)) int select_setup_system_partition(void)
 {
 #ifdef ARC_PMON_UI_PREVIEW
@@ -168,7 +206,7 @@ static __attribute__((section(".pde.text"), noinline)) int select_setup_system_p
     static char path[] = ARC_FAT_DISK_PATH "partition(00)\\NTDEST.TAG";
     const unsigned digit = sizeof(ARC_FAT_DISK_PATH "partition(") - 1;
     unsigned selected = 0;
-    for (unsigned n = 2; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
+    for (unsigned n = 1; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
         if (!files.partitions[n - 1].sectors) continue;
         path[digit] = '0' + n / 10;
         path[digit + 1] = '0' + n % 10;
@@ -184,13 +222,19 @@ static __attribute__((section(".pde.text"), noinline)) int select_setup_system_p
         if (selected) return 0;
         selected = n;
     }
-    if (!selected) return 0;
-    unsigned pos = digit;
-    if (selected >= 10) path[pos++] = '0' + selected / 10;
-    path[pos++] = '0' + selected % 10;
-    path[pos++] = ')';
-    path[pos] = 0;
-    return nt_set_environment_variable("SystemPartition", path) == ARC_SUCCESS;
+    if (selected)
+        return set_system_partition_num(selected);
+
+    for (unsigned n = 2; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
+        if (files.partitions[n - 1].sectors &&
+            partition_has_file(n, "\\OS\\WINNT351\\OSLOADER.EXE"))
+            return set_system_partition_num(n);
+    }
+    if (files.partitions[0].sectors &&
+        (partition_has_file(1u, "\\OS\\WINNT351\\OSLOADER.EXE") ||
+         partition_has_file(1u, "\\SET899\\SETUPLDR")))
+        return set_system_partition_num(1u);
+    return 0;
 #endif
 }
 #endif

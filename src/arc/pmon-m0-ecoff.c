@@ -117,6 +117,7 @@ static int32_t load_image(const struct arc_firmware_vector *vector, const char *
 
 struct nt_boot_paths {
     char loader[80];
+    char kernel_probe[80];
     char system_partition[64];
     char os_partition[64];
     char os_loader[80];
@@ -125,17 +126,39 @@ struct nt_boot_paths {
 static struct nt_boot_paths os_boot_paths[] = {
     {
         ARC_FAT_DISK_PATH "partition(2)\\OS\\WINNT351\\OSLOADER.EXE",
+        ARC_FAT_DISK_PATH "partition(2)\\WINNT35\\SYSTEM32\\NTOSKRNL.EXE",
         "systempartition=" ARC_FAT_DISK_PATH "partition(2)",
         "osloadpartition=" ARC_FAT_DISK_PATH "partition(2)",
         "osloader=" ARC_FAT_DISK_PATH "partition(2)\\OS\\WINNT351\\OSLOADER.EXE",
     },
     {
         ARC_FAT_DISK_PATH "partition(1)\\OS\\WINNT351\\OSLOADER.EXE",
+        ARC_FAT_DISK_PATH "partition(2)\\WINNT35\\SYSTEM32\\NTOSKRNL.EXE",
         "systempartition=" ARC_FAT_DISK_PATH "partition(1)",
         "osloadpartition=" ARC_FAT_DISK_PATH "partition(2)",
         "osloader=" ARC_FAT_DISK_PATH "partition(1)\\OS\\WINNT351\\OSLOADER.EXE",
     },
+    {
+        ARC_FAT_DISK_PATH "partition(1)\\OS\\WINNT351\\OSLOADER.EXE",
+        ARC_FAT_DISK_PATH "partition(1)\\WINNT35\\SYSTEM32\\NTOSKRNL.EXE",
+        "systempartition=" ARC_FAT_DISK_PATH "partition(1)",
+        "osloadpartition=" ARC_FAT_DISK_PATH "partition(1)",
+        "osloader=" ARC_FAT_DISK_PATH "partition(1)\\OS\\WINNT351\\OSLOADER.EXE",
+    },
 };
+
+static bool probe_exists(const struct arc_firmware_vector *vector, const char *path)
+{
+    typedef int32_t (*open_fn)(const char *, uint32_t, uint32_t *);
+    typedef int32_t (*close_fn)(uint32_t);
+    const open_fn open = SERVICE(vector, open_fn, ARC_OPEN);
+    const close_fn close = SERVICE(vector, close_fn, ARC_CLOSE);
+    uint32_t fd = 0;
+    if (open(path, ARC_OPEN_READ_ONLY, &fd) != ARC_SUCCESS)
+        return false;
+    close(fd);
+    return true;
+}
 
 static char setup_loader_path[] = ARC_FAT_PARTITION_PATH "\\SET899\\SETUPLDR";
 
@@ -190,10 +213,23 @@ int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_me
                          const struct arc_memory_region *regions, uint32_t region_count)
 {
     struct nt_boot_paths *boot = &os_boot_paths[0];
-    bool has_os = probe_file(vector, os_boot_paths[0].loader, OS_LOADER_SIZE);
-    if (!has_os && probe_file(vector, os_boot_paths[1].loader, OS_LOADER_SIZE)) {
-        boot = &os_boot_paths[1];
-        has_os = true;
+    bool has_os = false;
+    for (unsigned i = 0; i < sizeof(os_boot_paths) / sizeof(os_boot_paths[0]); ++i) {
+        if (probe_file(vector, os_boot_paths[i].loader, OS_LOADER_SIZE) &&
+            probe_exists(vector, os_boot_paths[i].kernel_probe)) {
+            boot = &os_boot_paths[i];
+            has_os = true;
+            break;
+        }
+    }
+    if (!has_os) {
+        for (unsigned i = 0; i < sizeof(os_boot_paths) / sizeof(os_boot_paths[0]); ++i) {
+            if (probe_file(vector, os_boot_paths[i].loader, OS_LOADER_SIZE)) {
+                boot = &os_boot_paths[i];
+                has_os = true;
+                break;
+            }
+        }
     }
     const bool has_setup = probe_file(vector, setup_loader_path, SETUP_LOADER_SIZE);
     m0_boot_mode = choose_boot_mode(has_os, has_setup);
