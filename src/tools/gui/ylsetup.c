@@ -251,18 +251,18 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
     return ok;
 }
 
-static void reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
+static BOOL reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
 {
-    RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&val, 4u);
+    return RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&val, 4u) == 0;
 }
 
-static void reg_set_sz(HKEY hk, const WCHAR *name, const WCHAR *val)
+static BOOL reg_set_sz(HKEY hk, const WCHAR *name, const WCHAR *val)
 {
     DWORD cb = (yl_wlen(val) + 1u) * 2u;
-    RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, cb);
+    return RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, cb) == 0;
 }
 
-static void install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_name,
+static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_name,
                                       DWORD start_type, DWORD err_ctl,
                                       const WCHAR *bin_path, const WCHAR *load_group,
                                       BOOL try_start_now)
@@ -293,16 +293,18 @@ static void install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
     yl_wcat(key_path, svc_name, 160u);
     HKEY hk = 0;
     DWORD disp = 0u;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_dword(hk, u"Type", SERVICE_KERNEL_DRIVER);
-        reg_set_dword(hk, u"Start", start_type);
-        reg_set_dword(hk, u"ErrorControl", err_ctl);
-        reg_set_sz(hk, u"ImagePath", bin_path);
-        reg_set_sz(hk, u"DisplayName", disp_name);
-        if (load_group)
-            reg_set_sz(hk, u"Group", load_group);
-        RegCloseKey(hk);
-    }
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0)
+        return 0u;
+
+    BOOL ok = 1u;
+    if (!reg_set_dword(hk, u"Type", SERVICE_KERNEL_DRIVER)) ok = 0u;
+    if (!reg_set_dword(hk, u"Start", start_type))           ok = 0u;
+    if (!reg_set_dword(hk, u"ErrorControl", err_ctl))       ok = 0u;
+    if (!reg_set_sz(hk, u"ImagePath", bin_path))            ok = 0u;
+    if (!reg_set_sz(hk, u"DisplayName", disp_name))         ok = 0u;
+    if (load_group && !reg_set_sz(hk, u"Group", load_group)) ok = 0u;
+    RegCloseKey(hk);
+    return ok;
 }
 
 static BOOL step_install_sm712(void)
@@ -389,21 +391,38 @@ static BOOL step_install_ramdisk(void)
 {
     WCHAR d_sys[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylramd.sys");
-    BOOL ok = extract_pkg_file("YLRAMD.SYS", d_sys);
+    if (!extract_pkg_file("YLRAMD.SYS", d_sys))
+        return 0u;
 
-    install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
-                              SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
-                              u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
-                              u"Extended Base", 0u);
+    if (!install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
+                                   SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
+                                   u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
+                                   u"Extended Base", 0u))
+        return 0u;
 
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
-                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-        reg_set_sz(hk, u"DriveLetter", u"R:");
-        RegCloseKey(hk);
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0)
+        return 0u;
+
+    /* Preserve any valid user-customized DriveLetter (and never touch MaxSizeMB) */
+    WCHAR existing[16];
+    DWORD type = 0u;
+    DWORD cb = sizeof(existing);
+    BOOL has_valid_letter = 0u;
+    if (RegQueryValueExW(hk, u"DriveLetter", 0, &type, (BYTE *)existing, &cb) == 0 &&
+        type == REG_SZ && cb >= 2u) {
+        WCHAR ch = existing[0];
+        if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z'))
+            has_valid_letter = 1u;
     }
+
+    BOOL ok = 1u;
+    if (!has_valid_letter)
+        ok = reg_set_sz(hk, u"DriveLetter", u"R:");
+    RegCloseKey(hk);
     return ok;
 }
 

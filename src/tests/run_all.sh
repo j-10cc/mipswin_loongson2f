@@ -53,6 +53,11 @@ echo "=== [G2.5] RTL8187B GTK Idempotency, TKIP S-Box GF(2^8) & CS5536AC.DLL Sta
 clang "${CC_FLAGS[@]}" -I"$ROOT_DIR/src/drivers" -I"$WORK_DIR/inc" "$SUITE_DIR/test_g2_wifi_audio.c" -lpthread -o "$WORK_DIR/test_g2_wifi_audio"
 "$WORK_DIR/test_g2_wifi_audio"
 
+echo ""
+echo "=== [G2.6] YLRAMD Handoff/PA/Strided-Probe/Unmapped-MDL/Transactional-IO/FAT16 & ARC boot_ram_range (P1-01..P2-03) ==="
+clang "${CC_FLAGS[@]}" "$SUITE_DIR/test_g2_ramdisk_boot.c" -o "$WORK_DIR/test_g2_ramdisk_boot"
+"$WORK_DIR/test_g2_ramdisk_boot"
+
 if [[ "$WITH_QEMU" -eq 1 ]]; then
     echo ""
     echo "=== [G3] QEMU-8089B End-to-End Smoke: Mode 1 Desktop (1024x600) + Mode 2 Setup (800x600) ==="

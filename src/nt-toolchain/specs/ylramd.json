@@ -6,7 +6,6 @@
   "IofCompleteRequest",
   "MmMapIoSpace",
   "MmUnmapIoSpace",
-  "MmMapLockedPages",
   "ZwOpenKey",
   "ZwQueryValueKey",
   "ZwClose"

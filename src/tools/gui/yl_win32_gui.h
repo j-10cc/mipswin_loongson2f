@@ -315,6 +315,7 @@ extern BOOL    LineTo(HDC hdc, INT x, INT y);
 extern LONG      RegCreateKeyExW(HKEY hk, const WCHAR *sub, DWORD res, WCHAR *cls, DWORD opt,
                                  DWORD sam, PVOID sa, HKEY *out, DWORD *disp);
 extern LONG      RegOpenKeyExW(HKEY hk, const WCHAR *sub, DWORD opt, DWORD sam, HKEY *out);
+extern LONG      RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *res, DWORD *type, BYTE *data, DWORD *cb);
 extern LONG      RegSetValueExW(HKEY hk, const WCHAR *name, DWORD res, DWORD type, const BYTE *data, DWORD cb);
 extern LONG      RegFlushKey(HKEY hk);
 extern LONG      RegCloseKey(HKEY hk);

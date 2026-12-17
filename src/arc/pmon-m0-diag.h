@@ -57,13 +57,21 @@ typedef struct {
     volatile uint32_t manual_trigger;  /* Set to 1 by USB8089/USBCTL to draw/refresh, 2 to clear */
     volatile uint32_t cs5536_valid[2]; /* 0 = 00:0e.4 OHCI, 1 = 00:0e.5 EHCI */
     uint8_t           cs5536_cfg[2][64];
-    volatile uint32_t ec_lock_kseg0;   /* R13: KSEG0 KSPIN_LOCK* shared by YLPOWER & RTL8187B */
-    /* PMON-reported physical memory geometry (populated by NT8089B.ELF before ARC boot) */
-    volatile uint32_t memsize_mb;      /* +0x120: Low RAM in MiB (256 at PA 0x00000000) */
-    volatile uint32_t highmem_mb;      /* +0x124: High RAM in MiB (>256 MiB, 0 if none) */
-    volatile uint32_t highmem_base_lo; /* +0x128: High RAM physical base low 32 bits (0x90000000) */
-    volatile uint32_t highmem_base_hi; /* +0x12C: High RAM physical base high 32 bits (0) */
+    volatile uint32_t ec_lock_kseg0;   /* +0x11C: KSEG0 KSPIN_LOCK* shared by YLPOWER & RTL8187B */
+    /* Versioned high-memory handoff sub-record (P1-01: independent magic/version/size/checksum) */
+    volatile uint32_t highmem_magic;   /* +0x120: 'HMEM' = 0x484D454D */
+    volatile uint32_t highmem_ver;     /* +0x124: 1 */
+    volatile uint32_t highmem_size;    /* +0x128: 32 (8 words) */
+    volatile uint32_t memsize_mb;      /* +0x12C: Low RAM in MiB (256 at PA 0x00000000) */
+    volatile uint32_t highmem_mb;      /* +0x130: High RAM in MiB (>256 MiB, 0 if none) */
+    volatile uint32_t highmem_base_lo; /* +0x134: High RAM physical base low 32 bits (0x90000000) */
+    volatile uint32_t highmem_base_hi; /* +0x138: High RAM physical base high 32 bits (0) */
+    volatile uint32_t highmem_csum;    /* +0x13C: integrity checksum over words +0x120..+0x138 */
 } M0_DIAG_BLOCK;
+
+#define M0_HIGHMEM_MAGIC 0x484D454Du
+#define M0_HIGHMEM_VER   1u
+#define M0_HIGHMEM_SIZE  32u
 
 #define M0_DIAG ((M0_DIAG_BLOCK *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
 

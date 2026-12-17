@@ -3,16 +3,18 @@
  *
  * Architecture:
  *   - Reads PMON-reported physical memory geometry from NT8089B.ELF's resident
- *     M0_DIAG block at KSEG1 0xA02FF000 (memsize_mb, highmem_mb, highmem_base_lo/hi).
- *   - Dynamically supports ANY high memory size above 256 MiB (e.g., 512 MiB -> 256 MiB
- *     RAMDisk, 1 GiB -> 768 MiB, 2 GiB -> 1792 MiB, 4 GiB -> 3840 MiB, etc.) via
- *     64-bit PHYSICAL_ADDRESS (36-bit MIPS PFN) and 64 KiB sliding MmMapIoSpace windows.
- *   - Runs a non-destructive hardware read/write + anti-wrap probe on high RAM before
- *     mounting; cleanly declines to load (STATUS_DEVICE_DOES_NOT_EXIST) if highmem == 0
- *     or unbacked.
- *   - Synthesizes a clean, ready-to-use FAT16 volume ("LOONGSONRAM", default R:) in
- *     < 5 ms on startup (supports 1..4095 MiB FAT16 natively, and full disk reformatting
- *     to NTFS via FORMAT.COM).
+ *     M0_DIAG block at KSEG1 0xA02FF000 using the versioned + checksummed 'HMEM'
+ *     sub-record (+0x120..+0x13C).
+ *   - Validates 4 KiB alignment, 64-bit end non-overflow, 36-bit MIPS PA ceiling
+ *     (<= 64 GiB), and strict non-overlap with low RAM / PCI MMIO [0, 512 MiB).
+ *   - Runs a non-destructive hardware probe across page 0, every 64 MiB interior
+ *     stride, and the last page (with anti-alias and complementary bit patterns)
+ *     before mounting; cleanly declines to load if highmem == 0 or unbacked.
+ *   - Transactional sliding-window I/O (pre-maps all required high-RAM 64 KiB
+ *     windows and any unmapped MDL 4 KiB pages via MmMapIoSpace before modifying
+ *     a single byte; never calls MmMapLockedPages, eliminating BugCheck 0x3F).
+ *   - Synthesizes a clean, spec-compliant FAT16 volume ("LOONGSONRAM", default R:)
+ *     for 3..4095 MiB (DataClusters strictly in [4085, 65524]).
  *   - Strictly 32-bit aligned MIPS III code: zero 64-bit ld/sd or unaligned lwl/swl ops.
  */
 #include <stdint.h>
@@ -138,13 +140,36 @@ typedef struct {
 /* Resident M0_DIAG block at ARC FirmwarePermanent KSEG1 0xA02FF000 */
 #define M0_DIAG_MAGIC                    0x44494147u
 #define M0_DIAG_KSEG1_ADDR               0xA02FF000u
-#define M0_DIAG_OFF_MEMSIZE_MB           0x120u
-#define M0_DIAG_OFF_HIGHMEM_MB           0x124u
-#define M0_DIAG_OFF_HIGHMEM_BASE_LO      0x128u
-#define M0_DIAG_OFF_HIGHMEM_BASE_HI      0x12Cu
+#define M0_HIGHMEM_MAGIC                 0x484D454Du
+#define M0_HIGHMEM_VER                   1u
+#define M0_HIGHMEM_SIZE                  32u
+#define M0_DIAG_OFF_HIGHMEM_MAGIC        0x120u
+#define M0_DIAG_OFF_HIGHMEM_VER          0x124u
+#define M0_DIAG_OFF_HIGHMEM_SIZE         0x128u
+#define M0_DIAG_OFF_MEMSIZE_MB           0x12Cu
+#define M0_DIAG_OFF_HIGHMEM_MB           0x130u
+#define M0_DIAG_OFF_HIGHMEM_BASE_LO      0x134u
+#define M0_DIAG_OFF_HIGHMEM_BASE_HI      0x138u
+#define M0_DIAG_OFF_HIGHMEM_CSUM         0x13Cu
 
 #define RAMD_WINDOW_BYTES                0x00010000u /* 64 KiB sliding MmMapIoSpace window */
-#define RAMD_MAX_FAT16_MB                4095u       /* NT 4.0 FASTFAT max (64 KiB clusters) */
+#define RAMD_MAX_IO_BYTES                0x00100000u /* 1 MiB max transactional single IRP */
+#define RAMD_MAX_HIGH_WINS               17u         /* ceil(1 MiB / 64 KiB) + 1 */
+#define RAMD_MAX_MDL_PAGES               257u        /* ceil(1 MiB / 4 KiB) + 1 */
+#define RAMD_MIN_FAT16_MB                3u          /* >= 4085 clusters for spec-compliant FAT16 */
+#define RAMD_MAX_FAT16_MB                4095u       /* NT FASTFAT max (64 KiB clusters) */
+#define RAMD_LOW_EXCLUDED_LIMIT          0x20000000u /* Reject low RAM + PCI/MMIO [0, 512 MiB) */
+#define RAMD_PA36_LIMIT_HI               0x00000010u /* 36-bit MIPS PA ceiling = 0x10_00000000 */
+#define RAMD_PROBE_STRIDE_MB             64u         /* Interior anti-alias / hole probe stride */
+
+#ifdef YLRAMD_HOST_TEST
+extern const volatile ULONG *g_host_m0_diag_ptr;
+#define M0_DIAG_PTR() (g_host_m0_diag_ptr)
+#define RAMD_SYNC()   do { } while (0)
+#else
+#define M0_DIAG_PTR() ((const volatile ULONG *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
+#define RAMD_SYNC()   __asm__ volatile("sync" ::: "memory")
+#endif
 
 extern NTSTATUS IoCreateDevice(PVOID DriverObject, ULONG DeviceExtensionSize,
                                UNICODE_STRING *DeviceName, ULONG DeviceType,
@@ -156,7 +181,6 @@ extern NTSTATUS IoDeleteSymbolicLink(UNICODE_STRING *SymLink);
 extern void     IofCompleteRequest(PVOID Irp, CHAR PriorityBoost);
 extern PVOID    MmMapIoSpace(PHYSICAL_ADDRESS PhysAddr, ULONG Bytes, ULONG CacheEnable);
 extern void     MmUnmapIoSpace(PVOID BaseAddress, ULONG Bytes);
-extern PVOID    MmMapLockedPages(PVOID Mdl, UCHAR AccessMode);
 extern NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES *ObjectAttributes);
 extern NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
                                 ULONG KeyValueInformationClass, PVOID KeyValueInformation,
@@ -227,6 +251,20 @@ static void put_le32(UCHAR *p, ULONG v)
     p[3] = (UCHAR)((v >> 24) & 0xffu);
 }
 
+static ULONG ylramd_highmem_checksum(ULONG magic, ULONG ver, ULONG sz,
+                                     ULONG mem_mb, ULONG hi_mb,
+                                     ULONG base_lo, ULONG base_hi)
+{
+    ULONG h = 0x811c9dc5u;
+    const ULONG w[7] = { magic, ver, sz, mem_mb, hi_mb, base_lo, base_hi };
+    for (ULONG i = 0u; i < 7u; ++i) {
+        h ^= w[i];
+        h = (h << 5) | (h >> 27);
+        h += 0x9e3779b9u;
+    }
+    return h;
+}
+
 static PHYSICAL_ADDRESS add_pa64(ULONG base_lo, ULONG base_hi, ULONG off_lo, ULONG off_hi)
 {
     PHYSICAL_ADDRESS pa;
@@ -249,65 +287,214 @@ static void mb_minus_bytes_64(ULONG mb, ULONG sub_bytes, ULONG *out_lo, ULONG *o
     *out_hi = hi;
 }
 
-/* Non-destructive hardware probe of first, middle, and last 4 KiB pages of high RAM.
- * Guards against unbacked bus space (reads 0/0xFF) and address-line wrap-around. */
-static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
+/* P1-01: Validate physical address range before touching any hardware:
+ *   - size_mb in [RAMD_MIN_FAT16_MB, RAMD_MAX_FAT16_MB]
+ *   - 4 KiB page-aligned base
+ *   - 64-bit base + size does not wrap
+ *   - end <= 36-bit MIPS PA ceiling (0x10_00000000 = 64 GiB)
+ *   - strictly disjoint from low RAM & PCI/MMIO [0x00000000, 0x20000000)
+ */
+static BOOLEAN validate_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
 {
-    if (size_mb == 0u)
+    if (size_mb < RAMD_MIN_FAT16_MB || size_mb > RAMD_MAX_FAT16_MB)
+        return FALSE;
+    if ((base_lo & 0x0FFFu) != 0u)
+        return FALSE;
+    if (base_hi == 0u && base_lo < RAMD_LOW_EXCLUDED_LIMIT)
+        return FALSE;
+    if (base_hi >= RAMD_PA36_LIMIT_HI)
         return FALSE;
 
-    ULONG last_lo = 0u, last_hi = 0u;
-    mb_minus_bytes_64(size_mb, 4096u, &last_lo, &last_hi);
+    ULONG size_lo = size_mb << 20;
+    ULONG size_hi = size_mb >> 12;
+    ULONG end_lo  = base_lo + size_lo;
+    ULONG carry   = (end_lo < base_lo) ? 1u : 0u;
+    ULONG end_hi  = base_hi + size_hi;
+    if (end_hi < base_hi)
+        return FALSE;
+    if (carry) {
+        if (end_hi == 0xFFFFFFFFu)
+            return FALSE;
+        ++end_hi;
+    }
+
+    if (end_hi > RAMD_PA36_LIMIT_HI)
+        return FALSE;
+    if (end_hi == RAMD_PA36_LIMIT_HI && end_lo != 0u)
+        return FALSE;
+
+    return TRUE;
+}
+
+/* Probe one checkpoint page against page 0 with complementary bit patterns
+ * to detect unbacked bus space, stuck bits, and address-line aliasing. */
+static BOOLEAN probe_page_pair(volatile ULONG *p0, ULONG base_lo, ULONG base_hi,
+                               ULONG off_lo, ULONG off_hi, ULONG salt)
+{
+    PHYSICAL_ADDRESS pa_chk = add_pa64(base_lo, base_hi, off_lo, off_hi);
+    volatile ULONG *pc = (volatile ULONG *)MmMapIoSpace(pa_chk, 4096u, FALSE);
+    if (!pc)
+        return FALSE;
+
+    ULONG orig0 = p0[0];
+    ULONG origc = pc[0];
+    ULONG pat0a = 0x5A3C96E1u;
+    ULONG patca = 0x1E69C3A5u ^ salt;
+    ULONG pat0b = 0xA5C3691Eu;
+    ULONG patcb = 0xE1963C5Au ^ salt;
+    BOOLEAN ok  = TRUE;
+
+    p0[0] = pat0a;
+    pc[0] = patca;
+    RAMD_SYNC();
+    if (p0[0] != pat0a || pc[0] != patca)
+        ok = FALSE;
+
+    if (ok) {
+        p0[0] = pat0b;
+        pc[0] = patcb;
+        RAMD_SYNC();
+        if (p0[0] != pat0b || pc[0] != patcb)
+            ok = FALSE;
+    }
+
+    pc[0] = origc;
+    p0[0] = orig0;
+    RAMD_SYNC();
+
+    MmUnmapIoSpace((PVOID)pc, 4096u);
+    return ok;
+}
+
+/* P1-01: Non-destructive hardware probe of page 0, every 64 MiB interior stride,
+ * and the last 4 KiB page of high RAM. */
+static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
+{
+    if (!validate_highmem_range(base_lo, base_hi, size_mb))
+        return FALSE;
 
     PHYSICAL_ADDRESS pa_first = add_pa64(base_lo, base_hi, 0u, 0u);
-    PHYSICAL_ADDRESS pa_last  = add_pa64(base_lo, base_hi, last_lo, last_hi);
-
     volatile ULONG *p0 = (volatile ULONG *)MmMapIoSpace(pa_first, 4096u, FALSE);
     if (!p0)
         return FALSE;
 
-    volatile ULONG *p1 = (volatile ULONG *)MmMapIoSpace(pa_last, 4096u, FALSE);
-    if (!p1) {
-        MmUnmapIoSpace((PVOID)p0, 4096u);
-        return FALSE;
-    }
-
-    ULONG orig0 = p0[0];
-    ULONG orig1 = p1[0];
     BOOLEAN ok = TRUE;
+    ULONG salt = 1u;
 
-    p0[0] = 0x5A3C96E1u;
-    p1[0] = 0x1E69C3A5u;
-    __asm__ volatile("sync" ::: "memory");
-    if (p0[0] != 0x5A3C96E1u || p1[0] != 0x1E69C3A5u)
-        ok = FALSE;
-
-    if (ok) {
-        p0[0] = 0xA5C3691Eu;
-        p1[0] = 0xE1963C5Au;
-        __asm__ volatile("sync" ::: "memory");
-        if (p0[0] != 0xA5C3691Eu || p1[0] != 0xE1963C5Au)
-            ok = FALSE;
+    /* Probe interior 64 MiB checkpoints */
+    for (ULONG mb = RAMD_PROBE_STRIDE_MB; mb < size_mb && ok; mb += RAMD_PROBE_STRIDE_MB) {
+        ULONG off_lo = mb << 20;
+        ULONG off_hi = mb >> 12;
+        ok = probe_page_pair(p0, base_lo, base_hi, off_lo, off_hi, salt++);
     }
 
-    p0[0] = orig0;
-    p1[0] = orig1;
-    __asm__ volatile("sync" ::: "memory");
+    /* Probe last 4 KiB page */
+    if (ok) {
+        ULONG last_lo = 0u, last_hi = 0u;
+        mb_minus_bytes_64(size_mb, 4096u, &last_lo, &last_hi);
+        ok = probe_page_pair(p0, base_lo, base_hi, last_lo, last_hi, 0x7Fu);
+    }
 
-    MmUnmapIoSpace((PVOID)p1, 4096u);
     MmUnmapIoSpace((PVOID)p0, 4096u);
     return ok;
 }
 
-/* Reentrant sliding-window transfer between high RAM and system buffer.
- * Uses 32-bit word loops when 4-byte aligned, byte fallback otherwise (zero unaligned ops). */
-static NTSTATUS ramd_transfer(ULONG off_lo, ULONG off_hi, UCHAR *buf, ULONG length, BOOLEAN is_write)
+static void copy_chunk(volatile UCHAR *hi_ptr, UCHAR *mem_ptr, ULONG len, BOOLEAN is_write)
 {
+    if ((((ULONG)(uintptr_t)hi_ptr | (ULONG)(uintptr_t)mem_ptr | len) & 3u) == 0u) {
+        volatile ULONG *r32 = (volatile ULONG *)hi_ptr;
+        ULONG          *b32 = (ULONG *)mem_ptr;
+        ULONG           n32 = len >> 2;
+        if (is_write) {
+            for (ULONG i = 0u; i < n32; ++i)
+                r32[i] = b32[i];
+        } else {
+            for (ULONG i = 0u; i < n32; ++i)
+                b32[i] = r32[i];
+        }
+    } else {
+        if (is_write) {
+            for (ULONG i = 0u; i < len; ++i)
+                hi_ptr[i] = mem_ptr[i];
+        } else {
+            for (ULONG i = 0u; i < len; ++i)
+                mem_ptr[i] = hi_ptr[i];
+        }
+    }
+}
+
+/* P1-02 + P2-01: Transactional sliding-window transfer between high RAM and either:
+ *   - a linear kernel buffer (linear_buf != NULL), OR
+ *   - an unmapped MDL's physical pages (mdl != NULL, mapped via MmMapIoSpace;
+ *     never calls MmMapLockedPages, eliminating BugCheck 0x3F).
+ * All required high-RAM windows and MDL pages are pre-mapped BEFORE any byte is
+ * written or read; if any MmMapIoSpace call fails, all mappings are rolled back
+ * and STATUS_INSUFFICIENT_RESOURCES is returned with ZERO bytes modified. */
+static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
+                                   UCHAR *linear_buf, UCHAR *unmapped_mdl,
+                                   ULONG length, BOOLEAN is_write)
+{
+    if (length == 0u)
+        return STATUS_SUCCESS;
+    if (length > RAMD_MAX_IO_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    if (!linear_buf && !unmapped_mdl)
+        return STATUS_INVALID_PARAMETER;
+
+    UCHAR *hi_wins[RAMD_MAX_HIGH_WINS];
+    ULONG  hi_map_lens[RAMD_MAX_HIGH_WINS];
+    ULONG  hi_page_offs[RAMD_MAX_HIGH_WINS];
+    ULONG  hi_chunks[RAMD_MAX_HIGH_WINS];
+    ULONG  hi_cnt = 0u;
+
+    UCHAR *mdl_pages[RAMD_MAX_MDL_PAGES];
+    ULONG  mdl_cnt = 0u;
+    ULONG  mdl_byte_off = 0u;
+
+    /* Phase 1a: If using an unmapped MDL, validate & pre-map all MDL 4 KiB pages */
+    if (unmapped_mdl) {
+        ULONG mdl_byte_cnt = *(ULONG *)(unmapped_mdl + 0x14u);
+        mdl_byte_off       = *(ULONG *)(unmapped_mdl + 0x18u);
+        if (mdl_byte_cnt < length || mdl_byte_off >= 4096u)
+            return STATUS_INVALID_PARAMETER;
+
+        ULONG need_pages = (mdl_byte_off + length + 4095u) >> 12;
+        if (need_pages == 0u || need_pages > RAMD_MAX_MDL_PAGES)
+            return STATUS_INVALID_PARAMETER;
+
+        USHORT mdl_size = *(USHORT *)(unmapped_mdl + 0x04u);
+        if (mdl_size != 0u && mdl_size < (USHORT)(0x1cu + need_pages * 4u))
+            return STATUS_INVALID_PARAMETER;
+
+        const ULONG *pfns = (const ULONG *)(unmapped_mdl + 0x1cu);
+        for (ULONG p = 0u; p < need_pages; ++p) {
+            ULONG pfn = pfns[p];
+            PHYSICAL_ADDRESS pa;
+            pa.LowPart  = pfn << 12;
+            pa.HighPart = (LONG)(pfn >> 20);
+            UCHAR *va = (UCHAR *)MmMapIoSpace(pa, 4096u, FALSE);
+            if (!va) {
+                for (ULONG j = 0u; j < mdl_cnt; ++j)
+                    MmUnmapIoSpace(mdl_pages[j], 4096u);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            mdl_pages[mdl_cnt++] = va;
+        }
+    }
+
+    /* Phase 1b: Pre-map all required high-RAM 64 KiB windows */
     ULONG cur_lo = off_lo;
     ULONG cur_hi = off_hi;
     ULONG rem    = length;
-
     while (rem > 0u) {
+        if (hi_cnt >= RAMD_MAX_HIGH_WINS) {
+            for (ULONG j = 0u; j < hi_cnt; ++j)
+                MmUnmapIoSpace(hi_wins[j], hi_map_lens[j]);
+            for (ULONG j = 0u; j < mdl_cnt; ++j)
+                MmUnmapIoSpace(mdl_pages[j], 4096u);
+            return STATUS_INVALID_PARAMETER;
+        }
+
         ULONG page_off = cur_lo & 0x0FFFu;
         ULONG max_here = RAMD_WINDOW_BYTES - page_off;
         ULONG chunk    = (rem < max_here) ? rem : max_here;
@@ -316,46 +503,71 @@ static NTSTATUS ramd_transfer(ULONG off_lo, ULONG off_hi, UCHAR *buf, ULONG leng
         PHYSICAL_ADDRESS page_pa = add_pa64(g_ramd.phys_base_lo, g_ramd.phys_base_hi,
                                             cur_lo & ~0x0FFFu, cur_hi);
         UCHAR *win = (UCHAR *)MmMapIoSpace(page_pa, map_len, FALSE);
-        if (!win)
+        if (!win) {
+            for (ULONG j = 0u; j < hi_cnt; ++j)
+                MmUnmapIoSpace(hi_wins[j], hi_map_lens[j]);
+            for (ULONG j = 0u; j < mdl_cnt; ++j)
+                MmUnmapIoSpace(mdl_pages[j], 4096u);
             return STATUS_INSUFFICIENT_RESOURCES;
-
-        UCHAR *ram_ptr = win + page_off;
-        if ((((ULONG)(uintptr_t)ram_ptr | (ULONG)(uintptr_t)buf | chunk) & 3u) == 0u) {
-            volatile ULONG *r32 = (volatile ULONG *)ram_ptr;
-            ULONG          *b32 = (ULONG *)buf;
-            ULONG           n32 = chunk >> 2;
-            if (is_write) {
-                for (ULONG i = 0u; i < n32; ++i)
-                    r32[i] = b32[i];
-            } else {
-                for (ULONG i = 0u; i < n32; ++i)
-                    b32[i] = r32[i];
-            }
-        } else {
-            volatile UCHAR *r8 = (volatile UCHAR *)ram_ptr;
-            if (is_write) {
-                for (ULONG i = 0u; i < chunk; ++i)
-                    r8[i] = buf[i];
-            } else {
-                for (ULONG i = 0u; i < chunk; ++i)
-                    buf[i] = r8[i];
-            }
         }
 
-        if (is_write)
-            __asm__ volatile("sync" ::: "memory");
-
-        MmUnmapIoSpace(win, map_len);
+        hi_wins[hi_cnt]      = win;
+        hi_map_lens[hi_cnt]  = map_len;
+        hi_page_offs[hi_cnt] = page_off;
+        hi_chunks[hi_cnt]    = chunk;
+        ++hi_cnt;
 
         ULONG next_lo = cur_lo + chunk;
         if (next_lo < cur_lo)
             ++cur_hi;
         cur_lo = next_lo;
-        buf   += chunk;
         rem   -= chunk;
     }
 
+    /* Phase 2: Commit (cannot fail; all mappings are live) */
+    if (linear_buf) {
+        UCHAR *bp = linear_buf;
+        for (ULONG w = 0u; w < hi_cnt; ++w) {
+            copy_chunk((volatile UCHAR *)(hi_wins[w] + hi_page_offs[w]),
+                       bp, hi_chunks[w], is_write);
+            bp += hi_chunks[w];
+        }
+    } else {
+        ULONG p_idx = 0u;
+        ULONG p_off = mdl_byte_off;
+        for (ULONG w = 0u; w < hi_cnt; ++w) {
+            volatile UCHAR *hp = (volatile UCHAR *)(hi_wins[w] + hi_page_offs[w]);
+            ULONG w_rem = hi_chunks[w];
+            while (w_rem > 0u) {
+                ULONG p_avail = 4096u - p_off;
+                ULONG step    = (w_rem < p_avail) ? w_rem : p_avail;
+                copy_chunk(hp, mdl_pages[p_idx] + p_off, step, is_write);
+                hp    += step;
+                w_rem -= step;
+                p_off += step;
+                if (p_off == 4096u) {
+                    p_off = 0u;
+                    ++p_idx;
+                }
+            }
+        }
+    }
+
+    if (is_write || unmapped_mdl)
+        RAMD_SYNC();
+
+    /* Phase 3: Teardown */
+    for (ULONG j = 0u; j < hi_cnt; ++j)
+        MmUnmapIoSpace(hi_wins[j], hi_map_lens[j]);
+    for (ULONG j = 0u; j < mdl_cnt; ++j)
+        MmUnmapIoSpace(mdl_pages[j], 4096u);
+
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS ramd_transfer(ULONG off_lo, ULONG off_hi, UCHAR *buf, ULONG length, BOOLEAN is_write)
+{
+    return ramd_transfer_core(off_lo, off_hi, buf, 0, length, is_write);
 }
 
 static NTSTATUS ramd_zero_range(ULONG off_lo, ULONG off_hi, ULONG length)
@@ -387,7 +599,7 @@ static NTSTATUS ramd_zero_range(ULONG off_lo, ULONG off_hi, ULONG length)
             for (ULONG i = 0u; i < chunk; ++i)
                 r8[i] = 0u;
         }
-        __asm__ volatile("sync" ::: "memory");
+        RAMD_SYNC();
         MmUnmapIoSpace(win, map_len);
 
         ULONG next_lo = cur_lo + chunk;
@@ -399,33 +611,48 @@ static NTSTATUS ramd_zero_range(ULONG off_lo, ULONG off_hi, ULONG length)
     return STATUS_SUCCESS;
 }
 
-/* Pre-format the RAMDisk as a clean FAT16 volume (< 300 KiB metadata written, < 5 ms).
- * Supports 1..4095 MiB (up to 64 KiB clusters, matching NT 4.0 FASTFAT.SYS). */
+/* P2-02: Pre-format the RAMDisk as a spec-compliant FAT16 volume (< 300 KiB metadata).
+ * Enforces 3..4095 MiB and verifies DataClusters in [4085, 65524] BEFORE writing. */
 static NTSTATUS ramd_format_fat16(ULONG disk_mb)
 {
-    ULONG fmt_mb = (disk_mb > RAMD_MAX_FAT16_MB) ? RAMD_MAX_FAT16_MB : disk_mb;
-    ULONG total_secs = fmt_mb * 2048u;
+    if (disk_mb < RAMD_MIN_FAT16_MB || disk_mb > RAMD_MAX_FAT16_MB)
+        return STATUS_INVALID_PARAMETER;
 
-    /* Select cluster size so DataClusters falls cleanly inside FAT16 [4086..65524] */
+    ULONG total_secs = disk_mb * 2048u;
+
+    /* Select cluster size so DataClusters falls cleanly inside FAT16 [4085..65524] */
     UCHAR spc;
-    if (fmt_mb <= 31u)        spc = 1u;
-    else if (fmt_mb <= 63u)   spc = 2u;
-    else if (fmt_mb <= 127u)  spc = 4u;
-    else if (fmt_mb <= 255u)  spc = 8u;
-    else if (fmt_mb <= 511u)  spc = 16u;
-    else if (fmt_mb <= 1023u) spc = 32u;
-    else if (fmt_mb <= 2047u) spc = 64u;
-    else                      spc = 128u;
+    if (disk_mb <= 31u)        spc = 1u;
+    else if (disk_mb <= 63u)   spc = 2u;
+    else if (disk_mb <= 127u)  spc = 4u;
+    else if (disk_mb <= 255u)  spc = 8u;
+    else if (disk_mb <= 511u)  spc = 16u;
+    else if (disk_mb <= 1023u) spc = 32u;
+    else if (disk_mb <= 2047u) spc = 64u;
+    else                       spc = 128u;
 
     const ULONG rsvd_secs = 1u;
     const ULONG root_ents = 512u;
     const ULONG root_secs = 32u;
 
     /* Two-pass exact SectorsPerFat convergence */
+    if (total_secs <= rsvd_secs + root_secs)
+        return STATUS_INVALID_PARAMETER;
     ULONG data_secs = total_secs - rsvd_secs - root_secs;
     ULONG spf = (((data_secs / spc) + 2u) * 2u + 511u) / 512u;
+    if (total_secs <= rsvd_secs + root_secs + 2u * spf)
+        return STATUS_INVALID_PARAMETER;
     data_secs = total_secs - rsvd_secs - root_secs - 2u * spf;
     spf = (((data_secs / spc) + 2u) * 2u + 511u) / 512u;
+    if (total_secs <= rsvd_secs + root_secs + 2u * spf)
+        return STATUS_INVALID_PARAMETER;
+    data_secs = total_secs - rsvd_secs - root_secs - 2u * spf;
+
+    ULONG data_clusters = data_secs / spc;
+    if (data_clusters < 4085u || data_clusters > 65524u)
+        return STATUS_INVALID_PARAMETER;
+    if (spf == 0u || spf > 256u || (spf * 256u) < (data_clusters + 2u))
+        return STATUS_INVALID_PARAMETER;
 
     ULONG meta_secs = rsvd_secs + 2u * spf + root_secs;
     NTSTATUS st = ramd_zero_range(0u, 0u, meta_secs * 512u);
@@ -438,7 +665,7 @@ static NTSTATUS ramd_format_fat16(ULONG disk_mb)
     /* Sector 0: FAT16 Boot Sector / BPB */
     sec[0] = 0xEBu; sec[1] = 0x3Cu; sec[2] = 0x90u;
     sec[3] = 'Y'; sec[4] = 'L'; sec[5] = 'R'; sec[6] = 'A';
-    sec[7] = 'M'; sec[8] = 'D'; sec[9] = '4'; sec[10] = '0';
+    sec[7] = 'M'; sec[8] = 'D'; sec[9] = '3'; sec[10] = '5';
     put_le16(&sec[11], 512u);                           /* BPB_BytsPerSec */
     sec[13] = spc;                                      /* BPB_SecPerClus */
     put_le16(&sec[14], (USHORT)rsvd_secs);              /* BPB_RsvdSecCnt */
@@ -453,7 +680,7 @@ static NTSTATUS ramd_format_fat16(ULONG disk_mb)
     put_le32(&sec[32], (total_secs >= 65536u) ? total_secs : 0u);
     sec[36] = 0x80u;                                    /* BS_DrvNum */
     sec[38] = 0x29u;                                    /* BS_BootSig */
-    put_le32(&sec[39], 0x2089B400u ^ total_secs);       /* BS_VolID */
+    put_le32(&sec[39], 0x2089B351u ^ total_secs);       /* BS_VolID */
     static const char vol_lab[11] = "LOONGSONRAM";
     static const char fs_type[8]  = "FAT16   ";
     for (ULONG i = 0u; i < 11u; ++i) sec[43u + i] = (UCHAR)vol_lab[i];
@@ -531,22 +758,6 @@ static void read_registry_overrides(WCHAR *drive_letter_out, ULONG *max_mb_out)
     ZwClose(hkey);
 }
 
-static PVOID irp_get_buffer(PVOID irp)
-{
-    UCHAR *irp_b = (UCHAR *)irp;
-    UCHAR *mdl = *(UCHAR **)(irp_b + 0x04u);
-    if (mdl) {
-        USHORT flags = *(USHORT *)(mdl + 0x06u);
-        if (flags & 0x0005u)
-            return *(PVOID *)(mdl + 0x0cu);
-        return MmMapLockedPages(mdl, 0u);
-    }
-    PVOID sys_buf = *(PVOID *)(irp_b + 0x0cu);
-    if (sys_buf)
-        return sys_buf;
-    return *(PVOID *)(irp_b + 0x3cu);
-}
-
 static NTSTATUS complete_irp(PVOID irp, NTSTATUS status, ULONG info, CHAR boost)
 {
     *(NTSTATUS *)((UCHAR *)irp + 0x18u) = status;
@@ -574,17 +785,36 @@ static NTSTATUS YlRamdReadWrite(PVOID dev_obj, PVOID irp, BOOLEAN is_write)
         return complete_irp(irp, STATUS_SUCCESS, 0u, IO_NO_INCREMENT);
     if ((length & 511u) || (off_lo & 511u) || (off_hi >> 9) != 0u)
         return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+    if (length > RAMD_MAX_IO_BYTES)
+        return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
 
     ULONG lba     = (off_lo >> 9) | (off_hi << 23);
     ULONG sec_cnt = length >> 9;
     if (lba >= g_ramd.total_sectors || sec_cnt > (g_ramd.total_sectors - lba))
         return complete_irp(irp, STATUS_NONEXISTENT_SECTOR, 0u, IO_NO_INCREMENT);
 
-    UCHAR *buf = (UCHAR *)irp_get_buffer(irp);
-    if (!buf)
-        return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+    UCHAR *linear_buf   = 0;
+    UCHAR *unmapped_mdl = 0;
+    UCHAR *mdl          = *(UCHAR **)(irp_b + 0x04u);
+    if (mdl) {
+        ULONG mdl_byte_cnt = *(ULONG *)(mdl + 0x14u);
+        if (mdl_byte_cnt < length)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        USHORT flags = *(USHORT *)(mdl + 0x06u);
+        if (flags & 0x0005u) {
+            linear_buf = *(UCHAR **)(mdl + 0x0cu);
+            if (!linear_buf)
+                return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+        } else {
+            unmapped_mdl = mdl;
+        }
+    } else {
+        linear_buf = *(UCHAR **)(irp_b + 0x0cu);
+        if (!linear_buf)
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0u, IO_NO_INCREMENT);
+    }
 
-    NTSTATUS st = ramd_transfer(off_lo, off_hi, buf, length, is_write);
+    NTSTATUS st = ramd_transfer_core(off_lo, off_hi, linear_buf, unmapped_mdl, length, is_write);
     if (st == STATUS_SUCCESS) {
         if (is_write) g_ramd.write_ops++;
         else          g_ramd.read_ops++;
@@ -712,14 +942,25 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     (void)registry_path;
     mem_zero(&g_ramd, sizeof(g_ramd));
 
-    /* 1. Read PMON high memory geometry published by NT8089B.ELF in M0_DIAG (KSEG1 0xA02FF000) */
-    const volatile ULONG *diag = (const volatile ULONG *)(uintptr_t)M0_DIAG_KSEG1_ADDR;
-    if (diag[0] != M0_DIAG_MAGIC)
+    /* 1. Read and verify versioned + checksummed 'HMEM' sub-record in M0_DIAG */
+    const volatile ULONG *diag = M0_DIAG_PTR();
+    if (!diag || diag[0] != M0_DIAG_MAGIC)
         return STATUS_NO_SUCH_DEVICE;
 
+    ULONG hm_magic   = diag[M0_DIAG_OFF_HIGHMEM_MAGIC >> 2];
+    ULONG hm_ver     = diag[M0_DIAG_OFF_HIGHMEM_VER >> 2];
+    ULONG hm_size    = diag[M0_DIAG_OFF_HIGHMEM_SIZE >> 2];
+    ULONG memsize_mb = diag[M0_DIAG_OFF_MEMSIZE_MB >> 2];
     ULONG highmem_mb = diag[M0_DIAG_OFF_HIGHMEM_MB >> 2];
     ULONG base_lo    = diag[M0_DIAG_OFF_HIGHMEM_BASE_LO >> 2];
     ULONG base_hi    = diag[M0_DIAG_OFF_HIGHMEM_BASE_HI >> 2];
+    ULONG hm_csum    = diag[M0_DIAG_OFF_HIGHMEM_CSUM >> 2];
+
+    if (hm_magic != M0_HIGHMEM_MAGIC || hm_ver != M0_HIGHMEM_VER || hm_size != M0_HIGHMEM_SIZE)
+        return STATUS_NO_SUCH_DEVICE;
+    if (hm_csum != ylramd_highmem_checksum(hm_magic, hm_ver, hm_size,
+                                           memsize_mb, highmem_mb, base_lo, base_hi))
+        return STATUS_NO_SUCH_DEVICE;
     if (highmem_mb == 0u || (base_lo == 0u && base_hi == 0u))
         return STATUS_NO_SUCH_DEVICE;
 
@@ -730,11 +971,17 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     if (max_mb > 0u && max_mb < highmem_mb)
         highmem_mb = max_mb;
 
-    /* Cap to 2,097,151 MiB (uint32_t sector count limit = 2 TiB) */
-    if (highmem_mb > 2097151u)
-        highmem_mb = 2097151u;
+    /* Cap to FAT16 ceiling so reported geometry matches formatted filesystem */
+    if (highmem_mb > RAMD_MAX_FAT16_MB)
+        highmem_mb = RAMD_MAX_FAT16_MB;
 
-    /* 3. Non-destructive hardware probe of first & last page before committing */
+    /* Reject < 3 MiB (cannot form spec-compliant FAT16 >= 4085 clusters) */
+    if (highmem_mb < RAMD_MIN_FAT16_MB)
+        return STATUS_INVALID_PARAMETER;
+
+    /* 3. Validate 36-bit PA bounds / alignment / non-overlap and run strided probe */
+    if (!validate_highmem_range(base_lo, base_hi, highmem_mb))
+        return STATUS_NO_SUCH_DEVICE;
     if (!probe_highmem_range(base_lo, base_hi, highmem_mb))
         return STATUS_NO_SUCH_DEVICE;
 

@@ -87,7 +87,28 @@ uint32_t r17_hal_irq_resume;
 static uint32_t m0_tlb_trampolines[10][18] __attribute__((aligned(32)));
 
 static uint32_t peek_word(uint32_t address) { return *(volatile uint32_t *)(uintptr_t)address; }
-static bool boot_ram(uint32_t address) { return !(address & 3u) && address >= 0x80000000u && address < 0x90000000u; }
+/* P2-03: Overflow-safe span validation strictly inside ARC_FREE_MEMORY [0x80300000, 0x8FF00000)
+ * (above resident firmware permanent [0x80000000, 0x80300000) and below 1 MiB PMON reserve). */
+static bool boot_ram_range(uint32_t address, uint32_t length)
+{
+    return !(address & 3u) && length > 0u &&
+           address >= 0x80300000u && address < 0x8ff00000u &&
+           length <= (0x8ff00000u - address);
+}
+
+static uint32_t m0_highmem_checksum(uint32_t magic, uint32_t ver, uint32_t sz,
+                                    uint32_t mem_mb, uint32_t hi_mb,
+                                    uint32_t base_lo, uint32_t base_hi)
+{
+    uint32_t h = 0x811c9dc5u;
+    const uint32_t w[7] = { magic, ver, sz, mem_mb, hi_mb, base_lo, base_hi };
+    for (unsigned i = 0u; i < 7u; ++i) {
+        h ^= w[i];
+        h = (h << 5) | (h >> 27);
+        h += 0x9e3779b9u;
+    }
+    return h;
+}
 
 void pmon_native_sweep_data(void)
 {
@@ -547,15 +568,15 @@ int __attribute__((section(".pde.text"))) m0_os_install(uint32_t block)
     __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     if (prid != 0x6303u) return m0_fail("PRID", prid, 0x6303u);
 
-    if (!boot_ram(block)) return m0_fail("BLK", block, 0);
+    if (!boot_ram_range(block, 0x40u)) return m0_fail("BLK", block, 0);
     uint32_t nt_node = peek_word(block);
-    if (!boot_ram(nt_node)) return m0_fail("NTN", nt_node, 0);
+    if (!boot_ram_range(nt_node, 0x20u)) return m0_fail("NTN", nt_node, 0);
     uint32_t hal_node = peek_word(nt_node);
-    if (!boot_ram(hal_node)) return m0_fail("HLN", hal_node, 0);
+    if (!boot_ram_range(hal_node, 0x20u)) return m0_fail("HLN", hal_node, 0);
 
     const uint32_t nt_base = peek_word(nt_node + 0x18u);
     const uint32_t hal_base = peek_word(hal_node + 0x18u);
-    if (!boot_ram(nt_base) || !boot_ram(hal_base))
+    if (!boot_ram_range(nt_base, 0x280u) || !boot_ram_range(hal_base, 0x4000u))
         return m0_fail("BASE", nt_base, hal_base);
 
     if (*(const volatile uint16_t *)(uintptr_t)nt_base != 0x5a4du)
@@ -563,10 +584,14 @@ int __attribute__((section(".pde.text"))) m0_os_install(uint32_t block)
     const uint32_t pe_off = peek_word(nt_base + 0x3cu);
     if (pe_off < 0x40u || pe_off > 0x200u || (pe_off & 3u))
         return m0_fail("PEOFF", pe_off, nt_base);
+    if (!boot_ram_range(nt_base + pe_off, 0x60u))
+        return m0_fail("PERNG", nt_base, pe_off);
     const uint32_t *pe = (const uint32_t *)(uintptr_t)(nt_base + pe_off);
     if (pe[0] != 0x00004550u || (pe[1] & 0xffffu) != 0x0166u || pe[2] != 0x317668dau ||
         pe[10] != 0x86d68u || pe[20] != 0x103000u || pe[22] != 0x12228du)
         return m0_fail("PEHDR", pe[2], pe[20]);
+    if (!boot_ram_range(nt_base, 0x103000u))
+        return m0_fail("NTSPN", nt_base, 0x103000u);
 
     if (!verify_common_hal(hal_base))
         return 0;
@@ -694,9 +719,11 @@ int __attribute__((section(".pde.text"))) m0_setup_install(uint32_t block)
     __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     if (prid != 0x6303u) return m0_fail("SPRID", prid, 0x6303u);
 
-    if (!boot_ram(block)) return m0_fail("SBLK", block, 0);
+    if (!boot_ram_range(block, 0x40u)) return m0_fail("SBLK", block, 0);
     const uint32_t nt_base = 0x80312000u;
     const uint32_t hal_base = 0x80418000u;
+    if (!boot_ram_range(nt_base, 0x106000u) || !boot_ram_range(hal_base, 0x4000u))
+        return m0_fail("SBASE", nt_base, hal_base);
 
     if (*(const volatile uint16_t *)(uintptr_t)nt_base != 0x5a4du)
         return m0_fail("SNTMZ", nt_base, *(const volatile uint16_t *)(uintptr_t)nt_base);
@@ -843,15 +870,24 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     if (memsize != 256)
         return;
     int32_t highmem = pmon_environment_number(&environment, "highmemsize");
-    if (highmem < 0)
+    if (highmem < 0 || highmem > 3840)
         highmem = 0;
     uint32_t viewport;
     if (pmon_console_open(firmware, &viewport))
         return;
     m2_init_cs5536_usb_cache();
+    /* P1-01: Publish versioned, checksummed high-memory handoff sub-record at M0_DIAG + 0x120.
+     * Only advertise Loongson-2F high RAM base 0x90000000 when highmem > 0; otherwise base=0. */
+    const uint32_t hm_mb   = (uint32_t)highmem;
+    const uint32_t hm_base = hm_mb ? 0x90000000u : 0u;
+    M0_DIAG->highmem_magic   = M0_HIGHMEM_MAGIC;
+    M0_DIAG->highmem_ver     = M0_HIGHMEM_VER;
+    M0_DIAG->highmem_size    = M0_HIGHMEM_SIZE;
     M0_DIAG->memsize_mb      = (uint32_t)memsize;
-    M0_DIAG->highmem_mb      = (uint32_t)highmem;
-    M0_DIAG->highmem_base_lo = 0x90000000u;
+    M0_DIAG->highmem_mb      = hm_mb;
+    M0_DIAG->highmem_base_lo = hm_base;
     M0_DIAG->highmem_base_hi = 0u;
+    M0_DIAG->highmem_csum    = m0_highmem_checksum(M0_HIGHMEM_MAGIC, M0_HIGHMEM_VER, M0_HIGHMEM_SIZE,
+                                                   (uint32_t)memsize, hm_mb, hm_base, 0u);
     (void)arc_qemu_main();
 }

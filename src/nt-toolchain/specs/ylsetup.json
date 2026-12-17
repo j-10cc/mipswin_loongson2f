@@ -99,6 +99,7 @@
     "RegCreateKeyExW",
     "RegFlushKey",
     "RegOpenKeyExW",
+    "RegQueryValueExW",
     "RegSetValueExW",
     "StartServiceW"
   ]]
