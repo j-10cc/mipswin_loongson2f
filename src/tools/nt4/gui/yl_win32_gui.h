@@ -464,24 +464,46 @@ YL_HELPER BOOL yl_weq_ci(const WCHAR *a, const WCHAR *b)
     }
 }
 
+/* ZH-03: Skip argv[0] (quoted or unquoted executable path) and match only standalone
+ * whitespace-delimited /flag or -flag tokens so hyphens/slashes in paths never false-match. */
 YL_HELPER BOOL yl_whas_flag_ci(const WCHAR *cmd, const char *flag_ascii)
 {
     if (!cmd || !flag_ascii) return 0u;
-    for (DWORD i = 0u; cmd[i]; ++i) {
-        if (cmd[i] != '/' && cmd[i] != '-') continue;
-        DWORD k = 0u;
-        BOOL match = 1u;
-        while (flag_ascii[k]) {
-            WCHAR ca = cmd[i + 1u + k];
-            WCHAR cb = (WCHAR)(BYTE)flag_ascii[k];
-            if (ca >= 'a' && ca <= 'z') ca = (WCHAR)(ca - 32u);
-            if (cb >= 'a' && cb <= 'z') cb = (WCHAR)(cb - 32u);
-            if (ca != cb) { match = 0u; break; }
-            k++;
+    DWORD i = 0u;
+    while (cmd[i] == ' ' || cmd[i] == '\t') ++i;
+    if (cmd[i] == '"') {
+        ++i;
+        while (cmd[i] && cmd[i] != '"') ++i;
+        if (cmd[i] == '"') ++i;
+    } else {
+        while (cmd[i] && cmd[i] != ' ' && cmd[i] != '\t') ++i;
+    }
+    while (cmd[i]) {
+        while (cmd[i] == ' ' || cmd[i] == '\t') ++i;
+        if (!cmd[i]) break;
+        if (cmd[i] == '/' || cmd[i] == '-') {
+            DWORD k = 0u;
+            BOOL match = 1u;
+            while (flag_ascii[k]) {
+                WCHAR ca = cmd[i + 1u + k];
+                WCHAR cb = (WCHAR)(BYTE)flag_ascii[k];
+                if (ca >= 'a' && ca <= 'z') ca = (WCHAR)(ca - 32u);
+                if (cb >= 'a' && cb <= 'z') cb = (WCHAR)(cb - 32u);
+                if (ca != cb) { match = 0u; break; }
+                ++k;
+            }
+            WCHAR tail = cmd[i + 1u + k];
+            if (match && (tail == 0u || tail == ' ' || tail == '\t'))
+                return 1u;
         }
-        WCHAR tail = cmd[i + 1u + k];
-        if (match && (tail == 0u || tail == ' ' || tail == '\t' || tail == '"'))
-            return 1u;
+        /* Advance to end of current token (respecting quotes) */
+        if (cmd[i] == '"') {
+            ++i;
+            while (cmd[i] && cmd[i] != '"') ++i;
+            if (cmd[i] == '"') ++i;
+        } else {
+            while (cmd[i] && cmd[i] != ' ' && cmd[i] != '\t') ++i;
+        }
     }
     return 0u;
 }

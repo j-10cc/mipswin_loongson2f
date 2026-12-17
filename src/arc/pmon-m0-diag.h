@@ -11,6 +11,10 @@
 #define M0_DIAG_VERSION     0x00010001u
 #define M0_DIAG_KSEG1_ADDR  0xa02ff000u
 
+#define M0_HMEM_MAGIC       0x484d454du /* 'HMEM' */
+#define M0_HMEM_VERSION     0x00010000u
+#define M0_HMEM_FLAG_VALID  0x00000001u
+
 #define M0_REASON_NONE      0u
 #define M0_REASON_HIGH_IRQL 1u
 #define M0_REASON_IRQ_STORM 2u
@@ -57,12 +61,23 @@ typedef struct {
     volatile uint32_t manual_trigger;  /* Set to 1 by USB8089/USBCTL to draw/refresh, 2 to clear */
     volatile uint32_t cs5536_valid[2]; /* 0 = 00:0e.4 OHCI, 1 = 00:0e.5 EHCI */
     uint8_t           cs5536_cfg[2][64];
-    /* PMON-reported physical memory geometry (populated by NT48089B.ELF before ARC boot) */
-    volatile uint32_t memsize_mb;      /* Low RAM in MiB (typically 256 at PA 0x00000000) */
-    volatile uint32_t highmem_mb;      /* High RAM in MiB (>256 MiB, 0 if none) */
-    volatile uint32_t highmem_base_lo; /* High RAM physical base low 32 bits (0x90000000) */
-    volatile uint32_t highmem_base_hi; /* High RAM physical base high 32 bits (0) */
+    /* PMON-reported physical memory geometry (populated & signed by NT48089B.ELF before ARC boot) */
+    volatile uint32_t memsize_mb;       /* +0x11c: Low RAM in MiB (256 at PA 0x00000000) */
+    volatile uint32_t highmem_mb;       /* +0x120: High RAM in MiB (>256 MiB, 0 if none) */
+    volatile uint32_t highmem_base_lo;  /* +0x124: High RAM physical base low 32 bits (0x90000000) */
+    volatile uint32_t highmem_base_hi;  /* +0x128: High RAM physical base high 32 bits (0) */
+    volatile uint32_t highmem_magic;    /* +0x12c: M0_HMEM_MAGIC ('HMEM') */
+    volatile uint32_t highmem_version;  /* +0x130: M0_HMEM_VERSION (0x00010000) */
+    volatile uint32_t highmem_flags;    /* +0x134: M0_HMEM_FLAG_VALID when validated */
+    volatile uint32_t highmem_checksum; /* +0x138: Integrity checksum over HMEM fields */
 } M0_DIAG_BLOCK;
+
+static inline uint32_t m0_hmem_checksum(uint32_t magic, uint32_t ver, uint32_t flags,
+                                        uint32_t low_mb, uint32_t high_mb,
+                                        uint32_t base_lo, uint32_t base_hi)
+{
+    return (magic ^ ver ^ flags ^ low_mb ^ high_mb ^ base_lo ^ base_hi) + 0x9e3779b9u;
+}
 
 #define M0_DIAG ((M0_DIAG_BLOCK *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
 

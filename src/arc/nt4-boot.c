@@ -101,7 +101,13 @@ uint32_t nt4_ex_dispatch_target;
 static uint32_t m0_tlb_trampolines[10][8] __attribute__((aligned(32)));
 
 static uint32_t peek_word(uint32_t address) { return *(volatile uint32_t *)(uintptr_t)address; }
-static bool boot_ram(uint32_t address) { return !(address & 3u) && address >= 0x80000000u && address < 0x90000000u; }
+static bool boot_ram_range(uint32_t address, uint32_t len)
+{
+    /* Strictly inside usable low RAM [0x80000000, 0x8ff00000), excluding top 1 MiB PMON reserve. */
+    return !(address & 3u) && len != 0u &&
+           address >= 0x80000000u && address < 0x8ff00000u &&
+           len <= (0x8ff00000u - address);
+}
 
 void pmon_native_sweep_data(void)
 {
@@ -1010,17 +1016,22 @@ NT4_BOOT_TEXT static void hook_common_hal(uint32_t hal_base)
 
 NT4_BOOT_TEXT static int extract_loader_bases(uint32_t block, uint32_t *out_nt, uint32_t *out_hal)
 {
-    if (!boot_ram(block))
+    if (!boot_ram_range(block, 0x20u))
         return m0_fail("BLK", block, 0);
     const uint32_t nt_node = peek_word(block);
-    if (!boot_ram(nt_node))
+    if (!boot_ram_range(nt_node, 0x28u))
         return m0_fail("NTN", nt_node, 0);
     const uint32_t hal_node = peek_word(nt_node);
-    if (!boot_ram(hal_node))
+    if (!boot_ram_range(hal_node, 0x28u))
         return m0_fail("HLN", hal_node, 0);
-    const uint32_t nt_base = peek_word(nt_node + 0x18u);
+    const uint32_t nt_base  = peek_word(nt_node + 0x18u);
+    const uint32_t nt_size  = peek_word(nt_node + 0x20u);
     const uint32_t hal_base = peek_word(hal_node + 0x18u);
-    if (!boot_ram(nt_base) || !boot_ram(hal_base))
+    const uint32_t hal_size = peek_word(hal_node + 0x20u);
+    if (!boot_ram_range(nt_base, 0x100000u) ||
+        (nt_size != 0u && !boot_ram_range(nt_base, nt_size)) ||
+        !boot_ram_range(hal_base, 0x10000u) ||
+        (hal_size != 0u && !boot_ram_range(hal_base, hal_size)))
         return m0_fail("BASE", nt_base, hal_base);
     *out_nt = nt_base;
     *out_hal = hal_base;
@@ -1477,13 +1488,23 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
         return;
     nt4_boot_puts("[NT4-8089B] R2 Bootloader (Loongson-2F)\r\n  [1/5] CS5536 USB cache...");
     m2_init_cs5536_usb_cache();
-    M0_DIAG->memsize_mb      = (uint32_t)memsize;
-    M0_DIAG->highmem_mb      = (uint32_t)highmem;
-    M0_DIAG->highmem_base_lo = 0x90000000u;
-    M0_DIAG->highmem_base_hi = 0u;
+    /* Validate & sign PMON high-memory handoff (RAM-01): Loongson-2F PA 0x90000000..36-bit limit. */
+    const uint32_t h_base_lo = 0x90000000u;
+    const uint32_t h_base_hi = 0u;
+    uint32_t h_mb = (highmem > 0 && highmem <= 63232) ? (uint32_t)highmem : 0u;
+    uint32_t h_flags = (h_mb > 0u) ? M0_HMEM_FLAG_VALID : 0u;
+    M0_DIAG->memsize_mb       = (uint32_t)memsize;
+    M0_DIAG->highmem_mb       = h_mb;
+    M0_DIAG->highmem_base_lo  = h_base_lo;
+    M0_DIAG->highmem_base_hi  = h_base_hi;
+    M0_DIAG->highmem_magic    = M0_HMEM_MAGIC;
+    M0_DIAG->highmem_version  = M0_HMEM_VERSION;
+    M0_DIAG->highmem_flags    = h_flags;
+    M0_DIAG->highmem_checksum = m0_hmem_checksum(M0_HMEM_MAGIC, M0_HMEM_VERSION, h_flags,
+                                                 (uint32_t)memsize, h_mb, h_base_lo, h_base_hi);
     nt4_boot_puts(" OK");
-    if (highmem > 0)
-        nt4_boot_hex(" (HighRAM MiB=0x", (uint32_t)highmem);
+    if (h_mb > 0u)
+        nt4_boot_hex(" (HighRAM MiB=0x", h_mb);
     nt4_boot_puts("\r\n");
     const int rc = nt4_arc_main();
     nt4_boot_hex("\r\n[NT4-8089B] BOOT ABORT rc=0x", (uint32_t)rc);
