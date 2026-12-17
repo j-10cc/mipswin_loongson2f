@@ -21,7 +21,8 @@
 | **电源与 EC** | `YLPOWER.SYS` | 软关机自动断电、ENE KB3310B EC 电池/温度/风扇监控、0–8 级 LCD 背光调节、M3 缓存遥测 |
 | **USB 1.1/2.0** | `USB8089.SYS` | NEC `uPD720102` + CS5536 双引擎 EHCI 2.0 / OHCI 1.1、Hub、有线/2.4GHz 无线复合 HID 键鼠、板载 SD 读卡器（`S:`）与外接 U 盘（`U:`/`V:`）热插拔 |
 | **无线网络** | `RTL8187B.SYS` | 板载 Realtek RTL8187B (`0bda:8189` + `RTL8225z2`) NDIS 3.0 802.11b/g 驱动（开放 / 隐藏 SSID / WEP / WPA2-PSK AES-CCMP + Group-TKIP + EC 射频开关 + 开机自动重连） |
-| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` | **单文件自解压**驱动安装程序（内嵌全部 17 个驱动/INF/控制中心/CLI 工具，约 233 KB）+ 五选项卡「8089B 控制中心」（电源、无线、USB 拓扑与双栏 FAT32 传输、音频、高级诊断） |
+| **高位内存 RAM 盘** | `YLRAMD.SYS` | 自动识别龙芯 2F `>256 MiB` 高位物理内存（如 512 MB / 1 GB / 2 GB 机型），经 64 KiB 滑动窗口映射为高速 FAT16/NTFS 内存盘（默认 `R:`，无高位内存时自动安静退出） |
+| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` | **单文件自解压**驱动安装程序（内嵌全部 18 个驱动/INF/控制中心/CLI 工具，约 255 KB）+ 五选项卡「8089B 控制中心」（电源、无线、USB 拓扑与双栏 FAT32 传输、音频、高级诊断） |
 
 ---
 

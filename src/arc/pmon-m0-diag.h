@@ -58,6 +58,11 @@ typedef struct {
     volatile uint32_t cs5536_valid[2]; /* 0 = 00:0e.4 OHCI, 1 = 00:0e.5 EHCI */
     uint8_t           cs5536_cfg[2][64];
     volatile uint32_t ec_lock_kseg0;   /* R13: KSEG0 KSPIN_LOCK* shared by YLPOWER & RTL8187B */
+    /* PMON-reported physical memory geometry (populated by NT8089B.ELF before ARC boot) */
+    volatile uint32_t memsize_mb;      /* +0x120: Low RAM in MiB (256 at PA 0x00000000) */
+    volatile uint32_t highmem_mb;      /* +0x124: High RAM in MiB (>256 MiB, 0 if none) */
+    volatile uint32_t highmem_base_lo; /* +0x128: High RAM physical base low 32 bits (0x90000000) */
+    volatile uint32_t highmem_base_hi; /* +0x12C: High RAM physical base high 32 bits (0) */
 } M0_DIAG_BLOCK;
 
 #define M0_DIAG ((M0_DIAG_BLOCK *)(uintptr_t)M0_DIAG_KSEG1_ADDR)

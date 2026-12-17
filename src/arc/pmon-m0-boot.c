@@ -87,7 +87,7 @@ uint32_t r17_hal_irq_resume;
 static uint32_t m0_tlb_trampolines[10][18] __attribute__((aligned(32)));
 
 static uint32_t peek_word(uint32_t address) { return *(volatile uint32_t *)(uintptr_t)address; }
-static bool boot_ram(uint32_t address) { return !(address & 3u) && address >= 0x80000000u && address < 0x84000000u; }
+static bool boot_ram(uint32_t address) { return !(address & 3u) && address >= 0x80000000u && address < 0x90000000u; }
 
 void pmon_native_sweep_data(void)
 {
@@ -837,12 +837,21 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
 {
     static struct pmon_strings environment;
     static const struct pmon_memory memory = {0x0ff00000u, 0x10000000u, read_pmon_ram, 0};
-    if (pmon_read_envp(&memory, envp, &environment) != PMON_OK ||
-        pmon_environment_number(&environment, "memsize") != 256)
+    if (pmon_read_envp(&memory, envp, &environment) != PMON_OK)
         return;
+    const int32_t memsize = pmon_environment_number(&environment, "memsize");
+    if (memsize != 256)
+        return;
+    int32_t highmem = pmon_environment_number(&environment, "highmemsize");
+    if (highmem < 0)
+        highmem = 0;
     uint32_t viewport;
     if (pmon_console_open(firmware, &viewport))
         return;
     m2_init_cs5536_usb_cache();
+    M0_DIAG->memsize_mb      = (uint32_t)memsize;
+    M0_DIAG->highmem_mb      = (uint32_t)highmem;
+    M0_DIAG->highmem_base_lo = 0x90000000u;
+    M0_DIAG->highmem_base_hi = 0u;
     (void)arc_qemu_main();
 }

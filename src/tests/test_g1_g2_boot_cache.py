@@ -359,9 +359,9 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
     embedded = extract_all(CAND_PKG / "YLSETUP.EXE")
     expected_keys = {
         "SM712.SYS", "SM712.INF", "CS5536AC.SYS", "CS5536AC.DLL", "YLPOWER.SYS",
-        "USB8089.SYS", "RTL8139.SYS", "OEMNADRL.INF", "RTL8187B.SYS", "OEMNADWL.INF",
-        "OEMSETUP.INF", "YLPANEL.EXE", "ACTEST.EXE", "WAVTEST.EXE", "ECCTL.EXE",
-        "USBCTL.EXE", "WIFICTL.EXE",
+        "YLRAMD.SYS", "USB8089.SYS", "RTL8139.SYS", "OEMNADRL.INF", "RTL8187B.SYS",
+        "OEMNADWL.INF", "OEMSETUP.INF", "YLPANEL.EXE", "ACTEST.EXE", "WAVTEST.EXE",
+        "ECCTL.EXE", "USBCTL.EXE", "WIFICTL.EXE",
     }
     assert set(embedded.keys()) == expected_keys, f"YLPK payload mismatch: {sorted(embedded.keys())}"
 
@@ -373,6 +373,7 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
         ("CS5536AC.SYS", embedded["CS5536AC.SYS"], True, False, False),
         ("CS5536AC.DLL", embedded["CS5536AC.DLL"], False, False, False),
         ("YLPOWER.SYS", embedded["YLPOWER.SYS"], False, False, False),
+        ("YLRAMD.SYS", embedded["YLRAMD.SYS"], False, False, False),
         ("USB8089.SYS", embedded["USB8089.SYS"], True, True, False),
         ("RTL8187B.SYS", embedded["RTL8187B.SYS"], False, False, False),
         ("ACTEST.EXE", embedded["ACTEST.EXE"], False, False, False),

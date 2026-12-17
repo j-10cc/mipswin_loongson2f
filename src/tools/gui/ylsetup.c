@@ -10,7 +10,7 @@
 #define ID_NCPA_OPEN    201
 #define ID_NCPA_CLOSE   202
 
-#define ITEM_COUNT      6
+#define ITEM_COUNT      7
 
 static HANDLE  g_inst;
 static HWND    g_hwnd;
@@ -27,9 +27,9 @@ static WCHAR   g_pkg_dir[260];
 static WCHAR   g_win_dir[260];
 static WCHAR   g_log_line[200];
 static WCHAR   g_status_line[200];
-static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u };
+static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u };
 static DWORD   g_prog_cur = 0u;
-static DWORD   g_prog_max = 20u;
+static DWORD   g_prog_max = 22u;
 
 #define YLPK_MAX_ENTRIES 32u
 #define YLPK_BUF_MAX     393216u
@@ -61,10 +61,11 @@ static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"KB3310B 电源、背光与软关机驱动",
     u"USB 1.1/2.0 驱动 (键鼠 + S:/U:/V: 存储)",
     u"RTL8139 有线网卡与 RTL8187B 无线网卡驱动",
-    u"控制中心 + 程序组"
+    u"控制中心 + 程序组",
+    u"高位内存 RAM 盘驱动 (R: >256MB 内存)"
 };
 
-static const BOOL g_item_reboot[ITEM_COUNT] = { 1u, 0u, 0u, 1u, 1u, 0u };
+static const BOOL g_item_reboot[ITEM_COUNT] = { 1u, 0u, 0u, 1u, 1u, 0u, 1u };
 
 static void set_ui_status(const WCHAR *log_txt, const WCHAR *st_txt, DWORD step)
 {
@@ -384,6 +385,28 @@ static BOOL step_install_audio(void)
     return ok1 && ok2;
 }
 
+static BOOL step_install_ramdisk(void)
+{
+    WCHAR d_sys[260];
+    build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylramd.sys");
+    BOOL ok = extract_pkg_file("YLRAMD.SYS", d_sys);
+
+    install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
+                              SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
+                              u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
+                              u"Extended Base", 0u);
+
+    HKEY hk = 0;
+    DWORD disp = 0u;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        reg_set_sz(hk, u"DriveLetter", u"R:");
+        RegCloseKey(hk);
+    }
+    return ok;
+}
+
 static BOOL step_install_power(void)
 {
     WCHAR d_sys[260];
@@ -583,6 +606,10 @@ static void run_installation(void)
         set_ui_status(u"正在安装 8089B 控制中心并创建「逸珑 8089B」程序组...", u"正在向程序管理器注册「逸珑 8089B」程序组...", 19u);
         if (!step_install_panel_and_group()) all_ok = 0u;
     }
+    if (g_checked[6]) {
+        set_ui_status(u"正在安装高位内存 RAM 盘驱动 (R: >256MB 内存)...", u"正在配置 YLRAMD.SYS 自动识别 >256MB 高位内存...", 21u);
+        if (!step_install_ramdisk()) all_ok = 0u;
+    }
 
     RegFlushKey(HKEY_LOCAL_MACHINE);
     SetCursor(old_cur);
@@ -592,10 +619,10 @@ static void run_installation(void)
 
     if (all_ok) {
         set_ui_status(u"安装完成！已在程序管理器创建「逸珑 8089B」程序组，请重启计算机使全部驱动生效。",
-                      u"全部勾选组件安装成功！首次使用网卡可点左下角「网络配置...」绑定协议。", 20u);
+                      u"全部勾选组件安装成功！首次使用网卡可点左下角「网络配置...」绑定协议。", 22u);
     } else {
         set_ui_status(u"部分文件未在当前目录找到，已完成可用组件的注册配置。",
-                      u"提示：请确保从完整发布包目录运行安装程序。", 20u);
+                      u"提示：请确保从完整发布包目录运行安装程序。", 22u);
     }
 }
 
@@ -701,13 +728,13 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
     if (msg == WM_CREATE) {
         g_btn_ncpa = CreateWindowExW(0u, u"BUTTON", u"网络配置(&N)...",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     162, 266, 114, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_NCPA, g_inst, 0);
+                                     162, 287, 114, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_NCPA, g_inst, 0);
         g_btn_install = CreateWindowExW(0u, u"BUTTON", u"开始安装(&I)",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                        430, 266, 108, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_INSTALL, g_inst, 0);
+                                        430, 287, 108, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_INSTALL, g_inst, 0);
         g_btn_reboot = CreateWindowExW(0u, u"BUTTON", u"立即重启(&R)...",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON,
-                                       546, 266, 108, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_REBOOT, g_inst, 0);
+                                       546, 287, 108, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_REBOOT, g_inst, 0);
         SendMessageW(g_btn_ncpa, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
         SendMessageW(g_btn_install, WM_SETFONT, (UINT)(uintptr_t)g_font_bold, 1);
         SendMessageW(g_btn_reboot, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
@@ -721,7 +748,7 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
             INT idx = (my - 32) / 21;
             if (idx >= 0 && idx < ITEM_COUNT) {
                 g_checked[idx] = !g_checked[idx];
-                RECT rc = { 170, 28, 646, 168 };
+                RECT rc = { 170, 28, 646, 189 };
                 InvalidateRect(hwnd, &rc, 0);
             }
         }
@@ -734,10 +761,10 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
         RECT crc;
         GetClientRect(hwnd, &crc);
 
-        /* Left OEM Banner (x=10..150, y=10..291) */
-        yl_fill_rect_clr(hdc, 10, 10, 140, 281, YL_CLR_NAVY);
-        yl_fill_rect_clr(hdc, 10, 140, 140, 151, YL_CLR_NAVY2);
-        yl_draw_bevel(hdc, 10, 10, 140, 281, 1, 1);
+        /* Left OEM Banner (x=10..150, y=10..312) */
+        yl_fill_rect_clr(hdc, 10, 10, 140, 302, YL_CLR_NAVY);
+        yl_fill_rect_clr(hdc, 10, 140, 140, 172, YL_CLR_NAVY2);
+        yl_draw_bevel(hdc, 10, 10, 140, 302, 1, 1);
 
         SetBkMode(hdc, TRANSPARENT);
         HGDIOBJ oldf = SelectObject(hdc, g_font_bold);
@@ -764,27 +791,28 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
         yl_text_out(hdc, 20, 158, u"● USB 1.1/2.0 驱动");
         yl_text_out(hdc, 20, 178, u"● 有线与无线网卡");
         yl_text_out(hdc, 20, 198, u"● 8089B 控制中心");
+        yl_text_out(hdc, 20, 218, u"● 高位内存 RAM 盘");
         SetTextColor(hdc, YL_CLR_FACE);
-        yl_text_out(hdc, 20, 268, u"版本 1.0");
+        yl_text_out(hdc, 20, 289, u"版本 1.0");
 
         /* Right Top Group: Component Checklist */
-        yl_draw_group(hdc, 162, 10, 492, 166, u"选择要安装的组件", g_font);
-        yl_fill_rect_clr(hdc, 172, 28, 472, 138, YL_CLR_WHITE);
-        yl_draw_bevel(hdc, 172, 28, 472, 138, 1, 1);
+        yl_draw_group(hdc, 162, 10, 492, 187, u"选择要安装的组件", g_font);
+        yl_fill_rect_clr(hdc, 172, 28, 472, 159, YL_CLR_WHITE);
+        yl_draw_bevel(hdc, 172, 28, 472, 159, 1, 1);
         SelectObject(hdc, g_font);
         for (INT i = 0; i < ITEM_COUNT; ++i) {
             draw_checkbox_row(hdc, 180, 33 + i * 21, 458, g_checked[i], g_item_names[i], g_item_reboot[i]);
         }
 
         /* Right Middle Group: Progress */
-        yl_draw_group(hdc, 162, 184, 492, 72, u"安装进度", g_font);
-        yl_draw_seg_bar(hdc, 172, 204, 472, 18, g_prog_cur, g_prog_max);
+        yl_draw_group(hdc, 162, 205, 492, 72, u"安装进度", g_font);
+        yl_draw_seg_bar(hdc, 172, 225, 472, 18, g_prog_cur, g_prog_max);
         SelectObject(hdc, g_font);
         SetTextColor(hdc, YL_CLR_DKSHADOW);
-        TextOutW(hdc, 174, 230, g_log_line, (INT)yl_wlen(g_log_line));
+        TextOutW(hdc, 174, 251, g_log_line, (INT)yl_wlen(g_log_line));
 
         /* Bottom Sunken Status Bar */
-        yl_draw_status_bar(hdc, crc.right, 300, g_status_line, u"Loongson-2F MIPS", g_font);
+        yl_draw_status_bar(hdc, crc.right, 321, g_status_line, u"Loongson-2F MIPS", g_font);
 
         SelectObject(hdc, oldf);
         EndPaint(hwnd, &ps);
@@ -866,7 +894,7 @@ void mainCRTStartup(void)
 
     INT sw = GetSystemMetrics(SM_CXSCREEN);
     INT sh = GetSystemMetrics(SM_CYSCREEN);
-    INT ww = 672, wh = 356;
+    INT ww = 672, wh = 377;
     g_hwnd = CreateWindowExW(0u, u"YL8089_SETUP_CLS", u"逸珑 8089B 驱动安装程序",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
                              (sw - ww) / 2, (sh - wh) / 2, ww, wh, 0, 0, g_inst, 0);
@@ -890,7 +918,7 @@ void mainCRTStartup(void)
                 if (k == 0x1Bu) { SendMessageW(g_ncpa_wnd, WM_CLOSE, 0, 0); continue; }
                 if (k == 0x0Du) { SendMessageW(g_ncpa_wnd, WM_COMMAND, ID_NCPA_OPEN, 0); continue; }
             } else {
-                if (k >= '1' && k <= '6') {
+                if (k >= '1' && k <= '7') {
                     g_checked[k - '1'] = !g_checked[k - '1'];
                     InvalidateRect(g_hwnd, 0, 0);
                     continue;

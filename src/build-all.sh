@@ -90,6 +90,7 @@ PY
     $py --source "$cli/wavtest.c"      --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$tc/specs/wavtest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$drv/ylpower.c"      --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$tc/specs/ylpower.json"
+    $py --source "$drv/ylramd.c"       --output-dir "$out/ylramd"  --output-name YLRAMD.SYS   --spec "$tc/specs/ylramd.json"
     $py --source "$cli/ecctl.c"        --output-dir "$out/ecctl"   --output-name ECCTL.EXE    --spec "$tc/specs/ecctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$drv/usb8089.c"      --output-dir "$out/usb8089"  --output-name USB8089.SYS  --spec "$tc/specs/usb8089.json" \
@@ -115,6 +116,7 @@ PY
         --add "CS5536AC.SYS=$out/ac/CS5536AC.SYS" \
         --add "CS5536AC.DLL=$out/acdll/CS5536AC.DLL" \
         --add "YLPOWER.SYS=$out/ylpower/YLPOWER.SYS" \
+        --add "YLRAMD.SYS=$out/ylramd/YLRAMD.SYS" \
         --add "USB8089.SYS=$out/usb8089/USB8089.SYS" \
         --add "RTL8139.SYS=$out/rtl8139/RTL8139.SYS" \
         --add "OEMNADRL.INF=$drv/inf/OEMNADRL.INF" \
