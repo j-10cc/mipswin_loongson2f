@@ -85,6 +85,7 @@
       "SetTimer",
       "SetWindowTextW",
       "ShowWindow",
+      "SystemParametersInfoW",
       "TranslateMessage",
       "UpdateWindow"
     ]
@@ -121,6 +122,7 @@
       "OpenServiceW",
       "RegCloseKey",
       "RegCreateKeyExW",
+      "RegDeleteValueW",
       "RegFlushKey",
       "RegOpenKeyExW",
       "RegQueryValueExW",

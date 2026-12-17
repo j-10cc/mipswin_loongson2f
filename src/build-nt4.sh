@@ -32,6 +32,7 @@ build_inner() {
     $py --source "$work/tools/nt4/nt4_wavtest.c"   --output-dir "$out/wavtest" --output-name WAVTEST.EXE  --spec "$sp/wavtest.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/nt4_ylpower.c"   --output-dir "$out/ylpower" --output-name YLPOWER.SYS  --spec "$sp/ylpower.json"
+    $py --source "$work/tools/nt4/nt4_ylramd.c"    --output-dir "$out/ylramd"  --output-name YLRAMD.SYS   --spec "$sp/ylramd.json"
     $py --source "$tc/ecctl.c"                     --output-dir "$out/ecctl"   --output-name ECCTL.EXE    --spec "$sp/ecctl.json" \
         --subsystem 3 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/usb8089/usb8089.c" --output-dir "$out/usb8089" --output-name USB8089.SYS --spec "$sp/usb8089.json" \
@@ -124,6 +125,7 @@ targets = [
     ("actest",  "ACTEST.EXE",   True),
     ("wavtest", "WAVTEST.EXE",  True),
     ("ylpower", "YLPOWER.SYS",  True),
+    ("ylramd",  "YLRAMD.SYS",   True),
     ("ecctl",   "ECCTL.EXE",    True),
     ("usb8089",  "USB8089.SYS",  True),
     ("usbctl",   "USBCTL.EXE",   True),
@@ -242,6 +244,7 @@ PY
     cp "$out/actest/ACTEST.EXE"                  "$work/dist-nt4/ACTEST.EXE"
     cp "$out/wavtest/WAVTEST.EXE"                "$work/dist-nt4/WAVTEST.EXE"
     cp "$out/ylpower/YLPOWER.SYS"                "$work/dist-nt4/YLPOWER.SYS"
+    cp "$out/ylramd/YLRAMD.SYS"                  "$work/dist-nt4/YLRAMD.SYS"
     cp "$out/ecctl/ECCTL.EXE"                    "$work/dist-nt4/ECCTL.EXE"
     cp "$out/usb8089/USB8089.SYS"                "$work/dist-nt4/USB8089.SYS"
     cp "$out/usbctl/USBCTL.EXE"                  "$work/dist-nt4/USBCTL.EXE"
@@ -270,7 +273,7 @@ else
     COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$SRC_DIR" \
         build-nt4.sh arc probe \
         tools/nt4/nt4_sm712fb.c tools/nt4/sm712fb_spec.json tools/nt4/win32k_ref.dll \
-        tools/nt4/nt4_ec_lock.h tools/nt4/nt4_ylpower.c \
+        tools/nt4/nt4_ec_lock.h tools/nt4/nt4_ylpower.c tools/nt4/nt4_ylramd.c \
         tools/nt4/nt4_cs5536ac.c tools/nt4/nt4_cs5536ac_dll.c tools/nt4/usb8089 tools/nt4/wifi \
         tools/nt4/gui tools/nt4/pack_nt4_ylsetup.py \
         tools/nt4/nt4_wavtest.c tools/nt4/refs tools/nt4/specs nt-toolchain | \
@@ -333,6 +336,7 @@ python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --add "ACTEST.EXE=$DIST_TMP/ACTEST.EXE" \
     --add "WAVTEST.EXE=$DIST_TMP/WAVTEST.EXE" \
     --add "YLPOWER.SYS=$DIST_TMP/YLPOWER.SYS" \
+    --add "YLRAMD.SYS=$DIST_TMP/YLRAMD.SYS" \
     --add "ECCTL.EXE=$DIST_TMP/ECCTL.EXE" \
     --add "USB8089.SYS=$DIST_TMP/USB8089.SYS" \
     --add "USBCTL.EXE=$DIST_TMP/USBCTL.EXE" \

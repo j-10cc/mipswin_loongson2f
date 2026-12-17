@@ -57,6 +57,11 @@ typedef struct {
     volatile uint32_t manual_trigger;  /* Set to 1 by USB8089/USBCTL to draw/refresh, 2 to clear */
     volatile uint32_t cs5536_valid[2]; /* 0 = 00:0e.4 OHCI, 1 = 00:0e.5 EHCI */
     uint8_t           cs5536_cfg[2][64];
+    /* PMON-reported physical memory geometry (populated by NT48089B.ELF before ARC boot) */
+    volatile uint32_t memsize_mb;      /* Low RAM in MiB (typically 256 at PA 0x00000000) */
+    volatile uint32_t highmem_mb;      /* High RAM in MiB (>256 MiB, 0 if none) */
+    volatile uint32_t highmem_base_lo; /* High RAM physical base low 32 bits (0x90000000) */
+    volatile uint32_t highmem_base_hi; /* High RAM physical base high 32 bits (0) */
 } M0_DIAG_BLOCK;
 
 #define M0_DIAG ((M0_DIAG_BLOCK *)(uintptr_t)M0_DIAG_KSEG1_ADDR)

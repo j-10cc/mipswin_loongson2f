@@ -21,7 +21,7 @@
 #define ID_NCPA_CLOSE   202
 #define ID_CHK_BASE     300
 
-#define ITEM_COUNT      7
+#define ITEM_COUNT      8
 
 static HANDLE  g_inst;
 static HWND    g_hwnd;
@@ -44,9 +44,9 @@ static WCHAR   g_pkg_dir[260];
 static WCHAR   g_win_dir[260];
 static WCHAR   g_log_line[220];
 static WCHAR   g_status_line[220];
-static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u };
+static BOOL    g_checked[ITEM_COUNT] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u };
 static DWORD   g_prog_cur = 0u;
-static DWORD   g_prog_max = 24u;
+static DWORD   g_prog_max = 26u;
 
 #define YLPK_MAX_ENTRIES    32u
 #define YLPK_FLAG_DEFLATE   0u
@@ -98,10 +98,11 @@ static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"USB 1.1/2.0 Stack (Wheel Mouse, S: Card, U:/V:)",
     u"RTL8139 Ethernet && RTL8187B WPA2 Wi-Fi Drivers",
     u"Simplified Chinese Display Support (SimSun + CP936)",
-    u"8089B Control Center && Start Menu Shortcuts"
+    u"8089B Control Center && Start Menu Shortcuts",
+    u"High-Memory RAM Disk Driver (R: >256MB RAM)"
 };
 
-static const BOOL g_item_reboot[ITEM_COUNT] = { 1u, 1u, 0u, 1u, 1u, 1u, 0u };
+static const BOOL g_item_reboot[ITEM_COUNT] = { 1u, 1u, 0u, 1u, 1u, 1u, 0u, 1u };
 
 static void set_ui_status(const WCHAR *log_txt, const WCHAR *st_txt, DWORD step)
 {
@@ -1331,7 +1332,209 @@ static BOOL step_install_chinese_display(void)
     if (ok_s2) AddFontResourceW(f_nsimsun);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
+    /* Persist proportional SimSun (-12px, GB2312_CHARSET) in NONCLIENTMETRICS with per-user reversible
+     * backup (HKCU\Software\Yeeloong8089B\UiFonts) so desktop titles/menus/dialogs display Chinese cleanly
+     * and /restore-fonts can revert unmodified fields. */
+    if (ok_s1) {
+        extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+        extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+        static const WCHAR k_face[] = u"SimSun";
+        static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
+        DWORD orig_words[125], ncm_words[125];
+        BYTE *ncm = (BYTE *)ncm_words;
+        for (DWORD bi = 0u; bi < 500u; ++bi) ncm[bi] = 0u;
+        ncm_words[0] = 500u;
+        if (SystemParametersInfoW(0x0029u /* SPI_GETNONCLIENTMETRICS */, 500u, ncm, 0u)) {
+            for (DWORD wi = 0u; wi < 125u; ++wi) orig_words[wi] = ncm_words[wi];
+            for (DWORD fi = 0u; fi < 5u; ++fi) {
+                BYTE *lf = ncm + k_lf_offs[fi];
+                *(INT *)(void *)lf = -12;
+                lf[23] = 134u; /* GB2312_CHARSET */
+                lf[27] = 0u;   /* DEFAULT_PITCH | FF_DONTCARE */
+                for (DWORD bi = 28u; bi < 92u; ++bi) lf[bi] = 0u;
+                for (DWORD ci = 0u; ci < 7u; ++ci) ((WCHAR *)(void *)(lf + 28u))[ci] = k_face[ci];
+            }
+            BOOL bkup_ok = 0u;
+            HKEY hk_ui = 0;
+            DWORD disp_ui = 0u;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                                0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ui, &disp_ui) == 0 && hk_ui) {
+                DWORD otyp = 0u, ocb = 0u;
+                BOOL orig_ok = (RegQueryValueExW(hk_ui, u"OrigNCM", 0, &otyp, 0, &ocb) == 0 &&
+                                otyp == 3u && ocb == 500u);
+                if (!orig_ok) {
+                    orig_ok = (RegSetValueExW(hk_ui, u"OrigNCM", 0u, 3u /* REG_BINARY */,
+                                              (const BYTE *)orig_words, 500u) == 0);
+                }
+                BOOL wr_ok = (RegSetValueExW(hk_ui, u"WrittenNCM", 0u, 3u,
+                                             (const BYTE *)ncm_words, 500u) == 0);
+                if (orig_ok && wr_ok) bkup_ok = 1u;
+                /* Also back up & update IconFont (Explorer ListView / Desktop icons) and MS Shell Dlg */
+                DWORD orig_ico[23], ico_lf[23];
+                for (DWORD wi = 0u; wi < 23u; ++wi) ico_lf[wi] = 0u;
+                if (SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, ico_lf, 0u)) {
+                    for (DWORD wi = 0u; wi < 23u; ++wi) orig_ico[wi] = ico_lf[wi];
+                    BYTE *ilf = (BYTE *)ico_lf;
+                    *(INT *)(void *)ilf = -12;
+                    *(INT *)(void *)(ilf + 16u) = 400;
+                    ilf[23] = 134u; /* GB2312_CHARSET */
+                    ilf[27] = 0u;   /* DEFAULT_PITCH | FF_DONTCARE */
+                    for (DWORD bi = 28u; bi < 92u; ++bi) ilf[bi] = 0u;
+                    for (DWORD ci = 0u; ci < 7u; ++ci) ((WCHAR *)(void *)(ilf + 28u))[ci] = k_face[ci];
+                    DWORD ityp = 0u, icb = 0u;
+                    if (!(RegQueryValueExW(hk_ui, u"OrigIconFont", 0, &ityp, 0, &icb) == 0 && ityp == 3u && icb == 92u)) {
+                        (void)RegSetValueExW(hk_ui, u"OrigIconFont", 0u, 3u, (const BYTE *)orig_ico, 92u);
+                    }
+                    if (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u, (const BYTE *)ico_lf, 92u) == 0) {
+                        (void)SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_lf, 3u);
+                    }
+                }
+                /* If a previous build substituted MS Shell Dlg -> SimSun, restore it to MS Sans Serif
+                 * so NT 4.0 8pt system dialogs (including the Winlogon screen) stay crisp. */
+                WCHAR orig_dlg[64];
+                DWORD styp = 0u, scb = sizeof(orig_dlg);
+                if (RegQueryValueExW(hk_ui, u"OrigMsShellDlg", 0, &styp, (BYTE *)orig_dlg, &scb) == 0 && scb >= 2u) {
+                    HKEY hk_fs = 0;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                                      u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+                                      0u, KEY_ALL_ACCESS, &hk_fs) == 0 && hk_fs) {
+                        (void)RegSetValueExW(hk_fs, u"MS Shell Dlg", 0u, REG_SZ, (const BYTE *)orig_dlg, scb);
+                        (void)RegDeleteValueW(hk_fs, u"MS Shell Dlg 2");
+                        RegCloseKey(hk_fs);
+                    }
+                    (void)RegDeleteValueW(hk_ui, u"OrigMsShellDlg");
+                }
+                RegCloseKey(hk_ui);
+            }
+            if (bkup_ok) {
+                (void)SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm, 3u);
+                /* NT 4.0 win32k loads CaptionFont during logon before extra TrueType fonts from
+                 * HKLM\...\Fonts finish initializing, causing a fallback to MS Sans Serif after
+                 * reboot. Register a lightweight (<5 ms) HKCU\...\Run helper to re-apply SimSun
+                 * right after Explorer starts. */
+                WCHAR dst_setup[260], run_cmd[300];
+                build_path2(dst_setup, g_win_dir, u"System32\\YLSETUP.EXE");
+                if (g_self_exe[0] && !yl_weq_ci(g_self_exe, dst_setup)) {
+                    (void)copy_verified_file(g_self_exe, dst_setup);
+                }
+                yl_wcpy(run_cmd, dst_setup, 300u);
+                yl_wcat(run_cmd, u" /apply-fonts", 300u);
+                HKEY hk_run = 0;
+                DWORD disp_run = 0u;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                                    u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                    0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_run, &disp_run) == 0 && hk_run) {
+                    (void)reg_set_sz(hk_run, u"Yeeloong8089B_UiFonts", run_cmd);
+                    RegCloseKey(hk_run);
+                }
+            }
+        }
+    }
+
     return dir_ok && ok_s1 && ok_s2 && ok_nls && reg_ok;
+}
+
+static int yl_apply_zh_ui_fonts(void)
+{
+    extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+    WCHAR f_simsun[260], f_nsimsun[260];
+    build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
+    build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
+    if (file_exists_w(f_simsun))  AddFontResourceW(f_simsun);
+    if (file_exists_w(f_nsimsun)) AddFontResourceW(f_nsimsun);
+
+    HKEY hk = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                      0u, KEY_READ, &hk) != 0 || !hk) return 0;
+    DWORD ncm_words[125], ico_words[23];
+    DWORD wtyp = 0u, wcb = 500u;
+    BOOL ok = (RegQueryValueExW(hk, u"WrittenNCM", 0, &wtyp, (BYTE *)ncm_words, &wcb) == 0 &&
+               wtyp == 3u && wcb == 500u);
+    DWORD ityp = 0u, icb = 92u;
+    BOOL ok_ico = (RegQueryValueExW(hk, u"WrittenIconFont", 0, &ityp, (BYTE *)ico_words, &icb) == 0 &&
+                   ityp == 3u && icb == 92u);
+    RegCloseKey(hk);
+    if (!ok && !ok_ico) return 0;
+    BOOL applied = 1u;
+    /* Let Explorer finish initializing Taskbar & Desktop windows before broadcasting WM_SETTINGCHANGE */
+    Sleep(1200u);
+    if (ok) {
+        ncm_words[0] = 500u;
+        /* NT 4.0 requires SPIF_UPDATEINIFILE (1) together with SPIF_SENDCHANGE (2) = 3u to broadcast WM_SETTINGCHANGE! */
+        if (!SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm_words, 3u))
+            applied = 0u;
+    }
+    if (ok_ico) {
+        if (!SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_words, 3u))
+            applied = 0u;
+    }
+    return applied ? 1 : -1;
+}
+
+static int yl_restore_zh_ui_fonts(void)
+{
+    extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    HKEY hk = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                      0u, KEY_ALL_ACCESS, &hk) != 0 || !hk) return 0;
+    DWORD orig_words[125], wr_words[125], cur_words[125];
+    DWORD otyp = 0u, ocb = 500u, wtyp = 0u, wcb = 500u;
+    BOOL ok_o = (RegQueryValueExW(hk, u"OrigNCM", 0, &otyp, (BYTE *)orig_words, &ocb) == 0 && otyp == 3u && ocb == 500u);
+    BOOL ok_w = (RegQueryValueExW(hk, u"WrittenNCM", 0, &wtyp, (BYTE *)wr_words, &wcb) == 0 && wtyp == 3u && wcb == 500u);
+    if (!ok_o || !ok_w) { RegCloseKey(hk); return 0; }
+    int restored = 0;
+    for (DWORD wi = 0u; wi < 125u; ++wi) cur_words[wi] = 0u;
+    cur_words[0] = 500u;
+    if (SystemParametersInfoW(0x0029u, 500u, cur_words, 0u)) {
+        static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
+        int any = 0;
+        for (DWORD i = 0u; i < 5u; ++i) {
+            DWORD off = k_lf_offs[i];
+            const BYTE *c_lf = (const BYTE *)cur_words + off;
+            const BYTE *w_lf = (const BYTE *)wr_words + off;
+            const BYTE *o_lf = (const BYTE *)orig_words + off;
+            int same = 1;
+            for (DWORD b = 0u; b < 92u; ++b) { if (c_lf[b] != w_lf[b]) { same = 0; break; } }
+            if (same) {
+                for (DWORD b = 0u; b < 92u; ++b) ((BYTE *)cur_words + off)[b] = o_lf[b];
+                any = 1;
+            }
+        }
+        if (!any || SystemParametersInfoW(0x002Au, 500u, cur_words, 3u)) restored = 1;
+    }
+    if (restored) {
+        DWORD orig_ico[23];
+        DWORD ityp = 0u, icb = 92u;
+        if (RegQueryValueExW(hk, u"OrigIconFont", 0, &ityp, (BYTE *)orig_ico, &icb) == 0 && ityp == 3u && icb == 92u) {
+            (void)SystemParametersInfoW(0x0022u, 92u, orig_ico, 3u);
+            (void)RegDeleteValueW(hk, u"OrigIconFont");
+            (void)RegDeleteValueW(hk, u"WrittenIconFont");
+        }
+        WCHAR orig_dlg[64];
+        DWORD styp = 0u, scb = sizeof(orig_dlg);
+        if (RegQueryValueExW(hk, u"OrigMsShellDlg", 0, &styp, (BYTE *)orig_dlg, &scb) == 0 && scb >= 2u) {
+            HKEY hk_fs = 0;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                              u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+                              0u, KEY_ALL_ACCESS, &hk_fs) == 0 && hk_fs) {
+                (void)RegSetValueExW(hk_fs, u"MS Shell Dlg", 0u, REG_SZ, (const BYTE *)orig_dlg, scb);
+                (void)RegDeleteValueW(hk_fs, u"MS Shell Dlg 2");
+                RegCloseKey(hk_fs);
+            }
+            (void)RegDeleteValueW(hk, u"OrigMsShellDlg");
+        }
+        (void)RegDeleteValueW(hk, u"OrigNCM");
+        (void)RegDeleteValueW(hk, u"WrittenNCM");
+        HKEY hk_run = 0;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                          0u, KEY_ALL_ACCESS, &hk_run) == 0 && hk_run) {
+            (void)RegDeleteValueW(hk_run, u"Yeeloong8089B_UiFonts");
+            RegCloseKey(hk_run);
+        }
+    }
+    RegCloseKey(hk);
+    return restored ? 1 : -1;
 }
 
 static HANDLE dde_callback(UINT type, UINT fmt, HANDLE conv, HANDLE hsz1,
@@ -1404,6 +1607,34 @@ static BOOL step_install_panel_and_group(void)
     return ok;
 }
 
+static BOOL step_install_ramdisk(void)
+{
+    WCHAR d_sys[260];
+    build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylramd.sys");
+    if (!extract_pkg_file("YLRAMD.SYS", d_sys))
+        return 0u;
+
+    BOOL ok = 1u;
+    if (!install_or_update_service(u"ylramd",
+                                   u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
+                                   SERVICE_SYSTEM_START, SERVICE_ERROR_IGNORE,
+                                   u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
+                                   u"Extended Base", 0u))
+        ok = 0u;
+
+    HKEY hk = 0;
+    DWORD disp = 0u;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        if (!reg_set_sz(hk, u"DriveLetter", u"R:")) ok = 0u;
+        RegCloseKey(hk);
+    } else {
+        ok = 0u;
+    }
+    return ok;
+}
+
 static BOOL run_installation_core(BOOL gui_mode)
 {
     BOOL any = 0u;
@@ -1459,6 +1690,11 @@ static BOOL run_installation_core(BOOL gui_mode)
                       u"Creating Start Menu -> Programs -> Yeeloong 8089B group...", 23u);
         if (!step_install_panel_and_group()) all_ok = 0u;
     }
+    if (g_checked[7]) {
+        set_ui_status(u"Installing High-Memory RAM Disk Driver (R: >256MB RAM)...",
+                      u"Configuring YLRAMD.SYS for automatic >256MB high memory...", 25u);
+        if (!step_install_ramdisk()) all_ok = 0u;
+    }
 
     if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0) all_ok = 0u;
     if (RegFlushKey(HKEY_CURRENT_USER) != 0) all_ok = 0u;
@@ -1473,20 +1709,20 @@ static BOOL run_installation_core(BOOL gui_mode)
 
     if (all_ok) {
         set_ui_status(u"Setup complete! Please reboot Windows NT 4.0 to activate all changes.",
-                      u"All selected components installed. Click 'Network Setup...' to add NICs.", 24u);
+                      u"All selected components installed. Click 'Network Setup...' to add NICs.", 26u);
     } else if (g_rollback_failed) {
         WCHAR msg_bak[260];
         yl_wcpy(msg_bak, u"Rollback failed! Original backup preserved at: ", 260u);
         yl_wcat(msg_bak, g_unrecovered_bak, 260u);
         set_ui_status(u"CRITICAL: Replacement AND rollback failed! Backup file was preserved.",
-                      msg_bak, 24u);
+                      msg_bak, 26u);
         if (gui_mode) {
             MessageBoxW(g_hwnd, msg_bak,
                         u"Yeeloong 8089B Setup - Manual Recovery Path", MB_OK | MB_ICONWARNING);
         }
     } else {
         set_ui_status(u"Installation incomplete: one or more files, services, or settings failed.",
-                      u"Existing files were preserved. Verify disk space and Administrator rights.", 24u);
+                      u"Existing files were preserved. Verify disk space and Administrator rights.", 26u);
     }
     return all_ok;
 }
@@ -1639,28 +1875,28 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
     if (msg == WM_CREATE) {
         g_list_pane = CreateWindowExW(WS_EX_CLIENTEDGE, u"YL8089_SETUP_LISTPANE_CLS", u"",
                                       WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-                                      174, 28, 478, 164, hwnd, 0, g_inst, 0);
+                                      174, 28, 478, 186, hwnd, 0, g_inst, 0);
 
         g_prog = CreateWindowExW(0u, PROGRESS_CLASSW, u"",
                                  WS_CHILD | WS_VISIBLE,
-                                 174, 230, 478, 18, hwnd, (HMENU)(uintptr_t)ID_PROG_BAR, g_inst, 0);
+                                 174, 252, 478, 18, hwnd, (HMENU)(uintptr_t)ID_PROG_BAR, g_inst, 0);
         SendMessageW(g_prog, PBM_SETRANGE, 0u, (LONG)((g_prog_max & 0xffffu) << 16));
         SendMessageW(g_prog, PBM_SETPOS, g_prog_cur, 0);
 
         g_lbl_log = CreateWindowExW(0u, u"STATIC", g_log_line,
                                     WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                    174, 255, 478, 18, hwnd, (HMENU)(uintptr_t)ID_LBL_LOG, g_inst, 0);
+                                    174, 277, 478, 18, hwnd, (HMENU)(uintptr_t)ID_LBL_LOG, g_inst, 0);
         SendMessageW(g_lbl_log, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
 
         g_btn_ncpa = CreateWindowExW(0u, u"BUTTON", u"&Network Setup...",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     164, 290, 126, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_NCPA, g_inst, 0);
+                                     164, 312, 126, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_NCPA, g_inst, 0);
         g_btn_install = CreateWindowExW(0u, u"BUTTON", u"&Install Selected",
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                        418, 290, 118, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_INSTALL, g_inst, 0);
+                                        418, 312, 118, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_INSTALL, g_inst, 0);
         g_btn_reboot = CreateWindowExW(0u, u"BUTTON", u"&Reboot Now...",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON,
-                                       544, 290, 118, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_REBOOT, g_inst, 0);
+                                       544, 312, 118, 25, hwnd, (HMENU)(uintptr_t)ID_BTN_REBOOT, g_inst, 0);
         SendMessageW(g_btn_ncpa, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
         SendMessageW(g_btn_install, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
         SendMessageW(g_btn_reboot, WM_SETFONT, (UINT)(uintptr_t)g_font, 1);
@@ -1688,10 +1924,10 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
         HDC hdc = BeginPaint(hwnd, &ps);
         FillRect(hdc, &ps.rcPaint, g_br_face);
 
-        /* Left OEM Banner (x=10..152, y=10..315) with native sunken 3D border */
-        yl_fill_rect_clr(hdc, 12, 12, 138, 301, YL_CLR_NAVY);
-        yl_fill_rect_clr(hdc, 12, 152, 138, 161, YL_CLR_NAVY2);
-        yl_draw_bevel(hdc, 10, 10, 142, 305, 1, 1);
+        /* Left OEM Banner (x=10..152, y=10..337) with native sunken 3D border */
+        yl_fill_rect_clr(hdc, 12, 12, 138, 323, YL_CLR_NAVY);
+        yl_fill_rect_clr(hdc, 12, 152, 138, 183, YL_CLR_NAVY2);
+        yl_draw_bevel(hdc, 10, 10, 142, 327, 1, 1);
 
         SetBkMode(hdc, TRANSPARENT);
         HGDIOBJ oldf = SelectObject(hdc, g_font_bold);
@@ -1718,13 +1954,14 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
         draw_banner_bullet(hdc, 18, 172, u"Wired & Wi-Fi NICs");
         draw_banner_bullet(hdc, 18, 192, u"Chinese Display");
         draw_banner_bullet(hdc, 18, 212, u"8089B Control Center");
+        draw_banner_bullet(hdc, 18, 232, u"High-Mem RAM Disk");
 
         SetTextColor(hdc, YL_CLR_FACE);
-        yl_text_out(hdc, 18, 292, u"Release 1.0 (MIPS)");
+        yl_text_out(hdc, 18, 314, u"Release 1.0 (MIPS)");
 
         /* Right Group Frames (etched native Win32 4.0 groupboxes) */
-        yl_draw_group(hdc, 164, 10, 498, 192, u"Select Components to Install", g_font);
-        yl_draw_group(hdc, 164, 210, 498, 72, u"Installation Progress", g_font);
+        yl_draw_group(hdc, 164, 10, 498, 214, u"Select Components to Install", g_font);
+        yl_draw_group(hdc, 164, 232, 498, 72, u"Installation Progress", g_font);
 
         SelectObject(hdc, oldf);
         EndPaint(hwnd, &ps);
@@ -1807,10 +2044,14 @@ void mainCRTStartup(void)
     SetErrorMode(0x0001u /* SEM_FAILCRITICALERRORS */);
     g_inst = GetModuleHandleW(0);
     init_paths();
+    const WCHAR *cmd = GetCommandLineW();
+    if (yl_whas_flag_ci(cmd, "apply-fonts"))
+        ExitProcess((yl_apply_zh_ui_fonts() < 0) ? 1u : 0u);
     recover_all_interrupted_targets();
     ylpk_init();
 
-    const WCHAR *cmd = GetCommandLineW();
+    if (yl_whas_flag_ci(cmd, "restore-fonts"))
+        ExitProcess((yl_restore_zh_ui_fonts() < 0) ? 1u : 0u);
     if (yl_whas_flag_ci(cmd, "recover"))
         ExitProcess(0u);
     if (yl_whas_flag_ci(cmd, "nozh"))
@@ -1886,7 +2127,7 @@ void mainCRTStartup(void)
 
     INT sw = GetSystemMetrics(SM_CXSCREEN);
     INT sh = GetSystemMetrics(SM_CYSCREEN);
-    INT ww = 680, wh = 374;
+    INT ww = 680, wh = 396;
     g_hwnd = CreateWindowExW(WS_EX_WINDOWEDGE, u"YL8089_NT4_SETUP_CLS",
                              u"Yeeloong 8089B Driver & Language Setup",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_VISIBLE,
@@ -1911,7 +2152,7 @@ void mainCRTStartup(void)
                     continue;
                 }
             } else {
-                if (!alt && k >= '1' && k <= '7') {
+                if (!alt && k >= '1' && k <= '8') {
                     INT idx = (INT)(k - '1');
                     g_checked[idx] = !g_checked[idx];
                     if (g_chk_hwnd[idx])
