@@ -187,16 +187,63 @@ static void ylpk_init(void)
     CloseHandle(hf);
 }
 
-static void move_existing_aside(const WCHAR *abs_dst)
+/* P2-04: Atomic same-directory replacement with rollback on failure.
+ * Original abs_dst is NEVER renamed until tmp_new is fully written and flushed;
+ * if moving tmp_new into place fails, bak is immediately restored to abs_dst. */
+static BOOL atomic_replace_file(const WCHAR *tmp_new, const WCHAR *abs_dst)
 {
-    if (file_exists_w(abs_dst)) {
-        WCHAR bak[260];
+    WCHAR bak[260];
+    BOOL had_old = file_exists_w(abs_dst);
+    if (had_old) {
         yl_wcpy(bak, abs_dst, 252u);
         yl_wcat_ascii(bak, ".old", 260u);
         DeleteFileW(bak);
-        if (MoveFileW(abs_dst, bak))
+        if (!MoveFileW(abs_dst, bak)) {
+            DeleteFileW(tmp_new);
+            return 0u;
+        }
+    }
+
+    if (!MoveFileW(tmp_new, abs_dst)) {
+        if (had_old)
+            MoveFileW(bak, abs_dst);
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+
+    if (had_old) {
+        if (!DeleteFileW(bak))
             MoveFileExW(bak, 0, 0x00000004u /* MOVEFILE_DELAY_UNTIL_REBOOT */);
     }
+    return 1u;
+}
+
+static BOOL stage_and_replace_copy(const WCHAR *src, const WCHAR *abs_dst)
+{
+    WCHAR tmp_new[260];
+    yl_wcpy(tmp_new, abs_dst, 252u);
+    yl_wcat_ascii(tmp_new, ".new", 260u);
+    DeleteFileW(tmp_new);
+
+    if (!CopyFileW(src, tmp_new, 0)) {
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+
+    HANDLE hf = CreateFileW(tmp_new, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            0, OPEN_EXISTING, 0u, 0);
+    if (hf == INVALID_HANDLE_VALUE) {
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+    BOOL fl_ok = FlushFileBuffers(hf);
+    CloseHandle(hf);
+    if (!fl_ok) {
+        DeleteFileW(tmp_new);
+        return 0u;
+    }
+
+    return atomic_replace_file(tmp_new, abs_dst);
 }
 
 static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
@@ -221,15 +268,24 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
         if (yl_crc32(g_pk_dst_buf, rsz) != g_pk_entries[i].crc32)
             return 0u;
 
-        move_existing_aside(abs_dst);
-        HANDLE out = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ,
+        WCHAR tmp_new[260];
+        yl_wcpy(tmp_new, abs_dst, 252u);
+        yl_wcat_ascii(tmp_new, ".new", 260u);
+        DeleteFileW(tmp_new);
+
+        HANDLE out = CreateFileW(tmp_new, GENERIC_WRITE, FILE_SHARE_READ,
                                  0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
         if (out == INVALID_HANDLE_VALUE) return 0u;
         DWORD wr = 0u;
         BOOL wok = WriteFile(out, g_pk_dst_buf, rsz, &wr, 0) && (wr == rsz);
-        if (wok) FlushFileBuffers(out);
+        if (wok)
+            wok = FlushFileBuffers(out);
         CloseHandle(out);
-        return wok;
+        if (!wok) {
+            DeleteFileW(tmp_new);
+            return 0u;
+        }
+        return atomic_replace_file(tmp_new, abs_dst);
     }
 
     /* Fallback: loose file in same directory (dev/unpacked builds) */
@@ -238,17 +294,7 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
     yl_wcat_ascii(wkey, key, 64u);
     build_path2(src, g_pkg_dir, wkey);
     if (!file_exists_w(src)) return 0u;
-    move_existing_aside(abs_dst);
-    BOOL ok = CopyFileW(src, abs_dst, 0);
-    if (ok) {
-        HANDLE hf = CreateFileW(abs_dst, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                0, OPEN_EXISTING, 0u, 0);
-        if (hf != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(hf);
-            CloseHandle(hf);
-        }
-    }
-    return ok;
+    return stage_and_replace_copy(src, abs_dst);
 }
 
 static BOOL reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
@@ -533,14 +579,8 @@ static BOOL step_install_panel_and_group(void)
             if (a != b) { same = 0u; break; }
             if (a == 0u) break;
         }
-        if (!same) {
-            move_existing_aside(dst_setup);
-            if (CopyFileW(g_self_exe, dst_setup, 0)) {
-                HANDLE hf = CreateFileW(dst_setup, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                        0, OPEN_EXISTING, 0u, 0);
-                if (hf != INVALID_HANDLE_VALUE) { FlushFileBuffers(hf); CloseHandle(hf); }
-            }
-        }
+        if (!same)
+            stage_and_replace_copy(g_self_exe, dst_setup);
     }
 
     /* Silently archive CLI fallback utilities into C:\DRV8089\CLI */

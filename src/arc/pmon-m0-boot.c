@@ -110,6 +110,77 @@ static uint32_t m0_highmem_checksum(uint32_t magic, uint32_t ver, uint32_t sz,
     return h;
 }
 
+/* P1-01: Loongson-2F CPU-to-DDR Crossbar address window verification (PA 0x3FF00000).
+ * Reads a 64-bit register via 64-bit XKPHYS uncached (0x9000_0000_0000_0000 | phys_lo)
+ * using two 32-bit lw ops with CP0.Status.KX temporarily enabled. */
+struct ls2f_xbar_win {
+    uint64_t base;
+    uint64_t mask;
+    uint64_t mmap;
+};
+
+static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
+{
+    uint32_t lo = 0u, hi = 0u;
+    uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u;
+    __asm__ volatile(
+        ".set push\n\t"
+        ".set noreorder\n\t"
+        "mfc0   %[old], $12\n\t"
+        "ori    %[nw], %[old], 0x81\n\t"      /* Set KX=1, IE=1 */
+        "xori   %[nw], %[nw], 0x01\n\t"       /* Clear IE=0 during XKPHYS access */
+        "mtc0   %[nw], $12\n\t"
+        "or     $at, $at, $zero\n\t"
+        "or     $at, $at, $zero\n\t"
+        "lui    %[xk], 0x9000\n\t"
+        "dsll32 %[xk], %[xk], 0\n\t"
+        "dsll32 %[lo], %[pa], 0\n\t"
+        "dsrl32 %[lo], %[lo], 0\n\t"
+        "or     %[xk], %[xk], %[lo]\n\t"
+        "lw     %[lo], 0(%[xk])\n\t"
+        "lw     %[hi], 4(%[xk])\n\t"
+        "mtc0   %[old], $12\n\t"
+        "or     $at, $at, $zero\n\t"
+        "or     $at, $at, $zero\n\t"
+        ".set pop\n\t"
+        : [lo] "=&r"(lo), [hi] "=&r"(hi), [old] "=&r"(sr_old),
+          [nw] "=&r"(sr_new), [xk] "=&r"(xk_reg)
+        : [pa] "r"(phys_lo)
+        : "memory");
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4],
+                                        uint64_t cpu_base, uint32_t size_mb)
+{
+    if (size_mb < 3u || size_mb > 3840u || (cpu_base & 0xFFFFFu) != 0u)
+        return false;
+
+    uint64_t prev_ddr = 0u;
+    for (uint32_t m = 0u; m < size_mb; ++m) {
+        const uint64_t pa = cpu_base + ((uint64_t)m << 20);
+        unsigned w = 0u;
+        for (; w < 4u; ++w) {
+            if (wins[w].mask != 0u && (pa & wins[w].mask) == (wins[w].base & wins[w].mask))
+                break;
+        }
+        if (w == 4u)
+            return false; /* Unmapped hole in crossbar */
+        if ((wins[w].mmap & 3ULL) != 0ULL)
+            return false; /* Target is not DDR controller (port 0) */
+        if ((wins[w].mask & 0xFFFFFULL) != 0ULL)
+            return false; /* Sub-1 MiB granularity unsupported */
+
+        const uint64_t ddr = (pa & ~wins[w].mask) | (wins[w].mmap & wins[w].mask & ~3ULL);
+        if (ddr < 0x10000000ULL || ddr >= 0x100000000ULL)
+            return false; /* Overlaps low 256 MiB RAM or exceeds 4 GiB DDR space */
+        if (m > 0u && ddr != prev_ddr + 0x100000ULL)
+            return false; /* Non-contiguous or aliased DDR mapping */
+        prev_ddr = ddr;
+    }
+    return true;
+}
+
 void pmon_native_sweep_data(void)
 {
     for (uint32_t index = 0x80000000u; index < 0x80020000u; index += 32u) {
@@ -876,10 +947,28 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     if (pmon_console_open(firmware, &viewport))
         return;
     m2_init_cs5536_usb_cache();
-    /* P1-01: Publish versioned, checksummed high-memory handoff sub-record at M0_DIAG + 0x120.
-     * Only advertise Loongson-2F high RAM base 0x90000000 when highmem > 0; otherwise base=0. */
-    const uint32_t hm_mb   = (uint32_t)highmem;
-    const uint32_t hm_base = hm_mb ? 0x90000000u : 0u;
+    /* P1-01: Only publish high memory on verified Loongson-2F (PRId=0x6303) + CS5536 boards
+     * whose hardware CPU-to-DDR crossbar windows (0x3FF00000) contiguously, exclusively cover
+     * [0x90000000, 0x90000000 + highmem) on DDR port 0 disjoint from low 256 MiB RAM. */
+    uint32_t hm_mb = 0u;
+    uint32_t hm_base = 0u;
+    if (highmem >= 3 && highmem <= 3840) {
+        uint32_t prid = 0u;
+        __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
+        const bool cs5536_ok = (M0_DIAG->cs5536_valid[0] != 0u || M0_DIAG->cs5536_valid[1] != 0u);
+        if (prid == 0x6303u && cs5536_ok) {
+            struct ls2f_xbar_win wins[4];
+            for (unsigned i = 0u; i < 4u; ++i) {
+                wins[i].base = ls2f_read_xbar_u64(0x3ff00000u + i * 8u);
+                wins[i].mask = ls2f_read_xbar_u64(0x3ff00020u + i * 8u);
+                wins[i].mmap = ls2f_read_xbar_u64(0x3ff00040u + i * 8u);
+            }
+            if (ls2f_verify_highmem_windows(wins, 0x90000000ULL, (uint32_t)highmem)) {
+                hm_mb   = (uint32_t)highmem;
+                hm_base = 0x90000000u;
+            }
+        }
+    }
     M0_DIAG->highmem_magic   = M0_HIGHMEM_MAGIC;
     M0_DIAG->highmem_ver     = M0_HIGHMEM_VER;
     M0_DIAG->highmem_size    = M0_HIGHMEM_SIZE;

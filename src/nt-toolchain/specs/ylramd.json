@@ -6,6 +6,8 @@
   "IofCompleteRequest",
   "MmMapIoSpace",
   "MmUnmapIoSpace",
+  "ExAllocatePool",
+  "ExFreePool",
   "ZwOpenKey",
   "ZwQueryValueKey",
   "ZwClose"
