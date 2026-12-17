@@ -86,8 +86,9 @@ static int set_system_partition_num(unsigned selected)
 }
 
 /* Selects SystemPartition for NT 4.0 Setup & Installed OS:
- *   1. Explicit NTDEST.TAG ("8089B SETUP TARGET NT4\n" or "8089B SETUP TARGET 899\n") on partition 2..N
+ *   1. Explicit NTDEST.TAG ("8089B SETUP TARGET NT4\n" or "8089B SETUP TARGET 899\n") on partition 1..N
  *   2. Existing \OS\WINNT40\OSLOADER.EXE on partition 2..N, then partition 1 (single-partition install)
+ *   3. Fresh single-partition Text Setup fallback: partition 1 containing \SETNT4\SETUPLDR or \MIPS\SETUPLDR
  */
 static __attribute__((section(".pde.text"), noinline)) int nt4_select_system_partition(void)
 {
@@ -97,7 +98,7 @@ static __attribute__((section(".pde.text"), noinline)) int nt4_select_system_par
     const unsigned digit = sizeof(ARC_FAT_DISK_PATH "partition(") - 1u;
 
     unsigned selected = 0u;
-    for (unsigned n = 2u; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
+    for (unsigned n = 1u; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
         if (!files.partitions[n - 1u].sectors)
             continue;
         tag_path[digit] = (char)('0' + n / 10u);
@@ -118,7 +119,9 @@ static __attribute__((section(".pde.text"), noinline)) int nt4_select_system_par
             return set_system_partition_num(n);
     }
     if (files.partitions[0].sectors &&
-        partition_has_file(1u, "\\OS\\WINNT40\\OSLOADER.EXE"))
+        (partition_has_file(1u, "\\OS\\WINNT40\\OSLOADER.EXE") ||
+         partition_has_file(1u, "\\SETNT4\\SETUPLDR") ||
+         partition_has_file(1u, "\\MIPS\\SETUPLDR")))
         return set_system_partition_num(1u);
 
     return 0;
