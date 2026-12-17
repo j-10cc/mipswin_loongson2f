@@ -70,8 +70,16 @@ static const struct arc_memory_region regions[] = {
     {0x00000000u, 0x00001000u, ARC_EXCEPTION_BLOCK},
     {ARC_SPB_PHYSICAL, 0x00001000u, ARC_SYSTEM_PARAMETER_BLOCK},
     {0x00002000u, 0x002fe000u, ARC_FIRMWARE_PERMANENT},
+#ifdef ARC_PMON_NATIVE
+    /* Yeeloong 8089B low 256 MiB RAM (0x00000000-0x0FFFFFFF):
+     * [0x00300000, 0x0FF00000) = 252 MiB contiguous free RAM for OSLOADER & NT 3.51;
+     * [0x0FF00000, 0x10000000) = 1 MiB PMON handoff area kept permanently reserved. */
+    {0x00300000u, 0x0fc00000u, ARC_FREE_MEMORY},
+    {0x0ff00000u, 0x00100000u, ARC_FIRMWARE_PERMANENT},
+#else
     {0x00300000u, FIXTURE_PHYSICAL - 0x00300000u, ARC_FREE_MEMORY},
     {FIXTURE_PHYSICAL, 0x04000000u - FIXTURE_PHYSICAL, ARC_FIRMWARE_TEMPORARY},
+#endif
 };
 
 static const struct arc_system_id system_id = {"LEMOTE", "8089B"};
