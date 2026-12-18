@@ -62,6 +62,7 @@
       "EndPaint",
       "ExitWindowsEx",
       "FillRect",
+      "FindWindowW",
       "GetClientRect",
       "GetMessageW",
       "GetSysColor",

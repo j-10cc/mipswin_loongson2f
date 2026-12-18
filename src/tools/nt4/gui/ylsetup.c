@@ -1313,11 +1313,60 @@ static BOOL migrate_legacy_ms_shell_dlg(HKEY hk_ui)
     return ok;
 }
 
-static BOOL bytes_eq(const BYTE *a, const BYTE *b, DWORD n)
+/* Semantic LOGFONTW comparison: ignores NT 4.0 SPI normalization of lfOutPrecision/
+ * lfClipPrecision/lfQuality/lfPitchAndFamily and trailing garbage past lfFaceName NUL. */
+static BOOL logfont_eq(const BYTE *a, const BYTE *b)
 {
-    for (DWORD i = 0u; i < n; ++i)
-        if (a[i] != b[i]) return 0u;
+    if (*(const INT *)(const void *)a != *(const INT *)(const void *)b) return 0u;               /* lfHeight */
+    if (*(const INT *)(const void *)(a + 16u) != *(const INT *)(const void *)(b + 16u)) return 0u; /* lfWeight */
+    if (a[20] != b[20] || a[21] != b[21] || a[22] != b[22]) return 0u;                           /* Italic/Underline/Strike */
+    /* English NT 4.0 win32k resets persisted GB2312_CHARSET (134) to ANSI_CHARSET (0) or
+     * DEFAULT_CHARSET (1) at logon while keeping lfFaceName/lfHeight/lfWeight intact. */
+    if (a[23] != b[23]) {
+        BOOL a_def = (a[23] == 0u || a[23] == 1u);
+        BOOL b_def = (b[23] == 0u || b[23] == 1u);
+        if (!((a_def && b[23] == 134u) || (b_def && a[23] == 134u)))
+            return 0u;
+    }
+    const WCHAR *fa = (const WCHAR *)(const void *)(a + 28u);
+    const WCHAR *fb = (const WCHAR *)(const void *)(b + 28u);
+    for (DWORD i = 0u; i < 32u; ++i) {
+        WCHAR ca = fa[i], cb = fb[i];
+        if (ca >= 'a' && ca <= 'z') ca = (WCHAR)(ca - 32u);
+        if (cb >= 'a' && cb <= 'z') cb = (WCHAR)(cb - 32u);
+        if (ca != cb) return 0u;
+        if (ca == 0u) return 1u;
+    }
     return 1u;
+}
+
+/* Force NT 4.0 win32k to recreate system UI & icon font handles even when the target
+ * LOGFONTW already matches what is stored in WindowMetrics (avoids win32k no-op skip). */
+static BOOL yl_apply_ncm_force(DWORD *ncm_words)
+{
+    extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+    static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
+    DWORD tmp_words[125];
+    for (DWORD i = 0u; i < 125u; ++i) tmp_words[i] = ncm_words[i];
+    tmp_words[0] = 500u;
+    for (DWORD fi = 0u; fi < 5u; ++fi) {
+        INT *ph = (INT *)(void *)((BYTE *)tmp_words + k_lf_offs[fi]);
+        *ph = (*ph == -12) ? -11 : -12;
+    }
+    (void)SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, tmp_words, 0u);
+    ncm_words[0] = 500u;
+    return SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm_words, 3u);
+}
+
+static BOOL yl_apply_ico_force(DWORD *ico_words)
+{
+    extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+    DWORD tmp_ico[23];
+    for (DWORD i = 0u; i < 23u; ++i) tmp_ico[i] = ico_words[i];
+    INT *ph = (INT *)(void *)tmp_ico;
+    *ph = (*ph == -12) ? -11 : -12;
+    (void)SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, tmp_ico, 0u);
+    return SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_words, 3u);
 }
 
 static BOOL step_install_chinese_display(void)
@@ -1376,6 +1425,8 @@ static BOOL step_install_chinese_display(void)
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        if (!reg_set_sz(hk, u"SimSun (TrueType)", u"YLCHS01.TTF")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"NSimSun (TrueType)", u"YLCHS02.TTF")) reg_ok = 0u;
         if (!reg_set_sz(hk, u"Yeeloong 8089B SimSun (TrueType)", u"YLCHS01.TTF")) reg_ok = 0u;
         if (!reg_set_sz(hk, u"Yeeloong 8089B NSimSun (TrueType)", u"YLCHS02.TTF")) reg_ok = 0u;
         RegCloseKey(hk);
@@ -1440,7 +1491,7 @@ static BOOL step_install_chinese_display(void)
                         const BYTE *cur_lf = (const BYTE *)orig_words + off;
                         const BYTE *po_lf  = (const BYTE *)prev_orig + off;
                         const BYTE *pw_lf  = (const BYTE *)prev_wr + off;
-                        if (!bytes_eq(cur_lf, po_lf, 92u) && !bytes_eq(cur_lf, pw_lf, 92u)) {
+                        if (!logfont_eq(cur_lf, po_lf) && !logfont_eq(cur_lf, pw_lf)) {
                             for (DWORD b = 0u; b < 92u; ++b) (ncm + off)[b] = cur_lf[b];
                         }
                     }
@@ -1473,8 +1524,8 @@ static BOOL step_install_chinese_display(void)
                     BOOL have_wico = (RegQueryValueExW(hk_ui, u"WrittenIconFont", 0, &iwtyp, (BYTE *)prev_wico, &iwcb) == 0 &&
                                       iwtyp == 3u && iwcb == 92u);
                     BOOL user_custom_ico = (have_oico && have_wico &&
-                                            !bytes_eq((const BYTE *)orig_ico, (const BYTE *)prev_oico, 92u) &&
-                                            !bytes_eq((const BYTE *)orig_ico, (const BYTE *)prev_wico, 92u));
+                                            !logfont_eq((const BYTE *)orig_ico, (const BYTE *)prev_oico) &&
+                                            !logfont_eq((const BYTE *)orig_ico, (const BYTE *)prev_wico));
                     if (!user_custom_ico) {
                         BOOL ico_orig_ok = have_oico;
                         if (!ico_orig_ok) {
@@ -1484,7 +1535,7 @@ static BOOL step_install_chinese_display(void)
                         BOOL ico_wr_ok = (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u,
                                                          (const BYTE *)ico_lf, 92u) == 0);
                         if (ico_orig_ok && ico_wr_ok) {
-                            if (!SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_lf, 3u))
+                            if (!yl_apply_ico_force(ico_lf))
                                 ui_ok = 0u;
                         } else {
                             ui_ok = 0u;
@@ -1501,9 +1552,9 @@ static BOOL step_install_chinese_display(void)
                 ui_ok = 0u;
             }
             if (ncm_bkup_ok) {
-                if (!SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm, 3u))
+                if (!yl_apply_ncm_force(ncm_words))
                     ui_ok = 0u;
-                /* ZH-03: Copy helper, verify success, and quote full path in HKCU\...\Run */
+                /* ZH-03: Copy helper, verify success, and quote path in HKCU\...\Run only if needed */
                 WCHAR dst_setup[260], run_cmd[300];
                 build_path2(dst_setup, g_win_dir, u"System32\\YLSETUP.EXE");
                 BOOL copy_ok = 1u;
@@ -1513,9 +1564,18 @@ static BOOL step_install_chinese_display(void)
                     copy_ok = 0u;
                 }
                 if (copy_ok) {
-                    yl_wcpy(run_cmd, u"\"", 300u);
-                    yl_wcat(run_cmd, dst_setup, 300u);
-                    yl_wcat(run_cmd, u"\" /apply-fonts", 300u);
+                    BOOL has_space = 0u;
+                    for (DWORD si = 0u; dst_setup[si]; ++si) {
+                        if (dst_setup[si] == u' ') { has_space = 1u; break; }
+                    }
+                    if (has_space) {
+                        yl_wcpy(run_cmd, u"\"", 300u);
+                        yl_wcat(run_cmd, dst_setup, 300u);
+                        yl_wcat(run_cmd, u"\" /apply-fonts", 300u);
+                    } else {
+                        yl_wcpy(run_cmd, dst_setup, 300u);
+                        yl_wcat(run_cmd, u" /apply-fonts", 300u);
+                    }
                     HKEY hk_run = 0;
                     DWORD disp_run = 0u;
                     if (RegCreateKeyExW(HKEY_CURRENT_USER,
@@ -1544,15 +1604,18 @@ static BOOL step_install_chinese_display(void)
 static int yl_apply_zh_ui_fonts(void)
 {
     extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+    extern HWND FindWindowW(const WCHAR *lpClassName, const WCHAR *lpWindowName);
     WCHAR f_simsun[260], f_nsimsun[260];
     build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
     build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
-    if (file_exists_w(f_simsun))  AddFontResourceW(f_simsun);
+    DWORD diag = 0u;
+    if (file_exists_w(f_simsun) && AddFontResourceW(f_simsun) > 0) diag |= 0x01u;
     if (file_exists_w(f_nsimsun)) AddFontResourceW(f_nsimsun);
+    PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
     HKEY hk = 0;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
-                      0u, KEY_READ, &hk) != 0 || !hk) return 0;
+                      0u, KEY_ALL_ACCESS, &hk) != 0 || !hk) return 0;
     DWORD orig_ncm[125], wr_ncm[125], orig_ico[23], wr_ico[23];
     DWORD otyp = 0u, ocb = 500u, wtyp = 0u, wcb = 500u;
     BOOL has_orig_ncm = (RegQueryValueExW(hk, u"OrigNCM", 0, &otyp, (BYTE *)orig_ncm, &ocb) == 0 &&
@@ -1564,18 +1627,29 @@ static int yl_apply_zh_ui_fonts(void)
                          iotyp == 3u && iocb == 92u);
     BOOL has_wr_ico   = (RegQueryValueExW(hk, u"WrittenIconFont", 0, &iwtyp, (BYTE *)wr_ico, &iwcb) == 0 &&
                          iwtyp == 3u && iwcb == 92u);
-    RegCloseKey(hk);
-    if (!has_wr_ncm && !has_wr_ico) return 0;
+    if (has_wr_ncm) diag |= 0x02u;
+    if (has_wr_ico) diag |= 0x04u;
+    if (!has_wr_ncm && !has_wr_ico) { RegCloseKey(hk); return 0; }
+
+    /* Wait until Explorer Taskbar & Desktop are created before forcing font refresh */
+    for (DWORD w = 0u; w < 60u; ++w) {
+        if (FindWindowW(u"Shell_TrayWnd", 0) && FindWindowW(u"Progman", 0))
+            break;
+        Sleep(250u);
+    }
+    Sleep(1000u);
 
     BOOL applied = 1u;
-    /* Let Explorer finish initializing Taskbar & Desktop windows before broadcasting WM_SETTINGCHANGE */
-    Sleep(1200u);
-
     if (has_wr_ncm) {
         DWORD cur_ncm[125];
         for (DWORD wi = 0u; wi < 125u; ++wi) cur_ncm[wi] = 0u;
         cur_ncm[0] = 500u;
         if (SystemParametersInfoW(0x0029u /* SPI_GETNONCLIENTMETRICS */, 500u, cur_ncm, 0u)) {
+            diag |= 0x08u;
+            const BYTE *cap = (const BYTE *)cur_ncm + 24u;
+            diag |= ((DWORD)cap[23]) << 8;
+            diag |= ((DWORD)(cap[28] & 0xffu)) << 16;
+            diag |= ((DWORD)(cap[0] & 0xffu)) << 24;
             static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
             BOOL any_ncm = 0u;
             for (DWORD fi = 0u; fi < 5u; ++fi) {
@@ -1583,15 +1657,15 @@ static int yl_apply_zh_ui_fonts(void)
                 BYTE *c_lf = (BYTE *)cur_ncm + off;
                 const BYTE *w_lf = (const BYTE *)wr_ncm + off;
                 const BYTE *o_lf = (const BYTE *)orig_ncm + off;
-                if (bytes_eq(c_lf, w_lf, 92u) || (has_orig_ncm && bytes_eq(c_lf, o_lf, 92u))) {
+                if (logfont_eq(c_lf, w_lf) || (has_orig_ncm && logfont_eq(c_lf, o_lf))) {
                     for (DWORD b = 0u; b < 92u; ++b) c_lf[b] = w_lf[b];
                     any_ncm = 1u;
                 }
             }
             if (any_ncm) {
-                cur_ncm[0] = 500u;
-                if (!SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, cur_ncm, 3u))
-                    applied = 0u;
+                diag |= 0x10u;
+                if (yl_apply_ncm_force(cur_ncm)) diag |= 0x20u;
+                else applied = 0u;
             }
         } else {
             applied = 0u;
@@ -1602,15 +1676,19 @@ static int yl_apply_zh_ui_fonts(void)
         DWORD cur_ico[23];
         for (DWORD wi = 0u; wi < 23u; ++wi) cur_ico[wi] = 0u;
         if (SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, cur_ico, 0u)) {
-            if (bytes_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico, 92u) ||
-                (has_orig_ico && bytes_eq((const BYTE *)cur_ico, (const BYTE *)orig_ico, 92u))) {
-                if (!SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, wr_ico, 3u))
-                    applied = 0u;
+            if (logfont_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico) ||
+                (has_orig_ico && logfont_eq((const BYTE *)cur_ico, (const BYTE *)orig_ico))) {
+                diag |= 0x40u;
+                if (yl_apply_ico_force(wr_ico)) diag |= 0x80u;
+                else applied = 0u;
             }
         } else {
             applied = 0u;
         }
     }
+    RegSetValueExW(hk, u"LastApplyDiag", 0u, 4u /* REG_DWORD */, (const BYTE *)&diag, 4u);
+    RegCloseKey(hk);
+    PostMessageW(HWND_BROADCAST, 0x001Au /* WM_SETTINGCHANGE */, 0u, 0);
     return applied ? 1 : -1;
 }
 
@@ -1649,7 +1727,7 @@ static int yl_restore_zh_ui_fonts(void)
                 BYTE *c_lf = (BYTE *)cur_words + off;
                 const BYTE *w_lf = (const BYTE *)wr_words + off;
                 const BYTE *o_lf = (const BYTE *)orig_words + off;
-                if (bytes_eq(c_lf, w_lf, 92u)) {
+                if (logfont_eq(c_lf, w_lf)) {
                     for (DWORD b = 0u; b < 92u; ++b) c_lf[b] = o_lf[b];
                     any = 1u;
                 }
@@ -1669,7 +1747,7 @@ static int yl_restore_zh_ui_fonts(void)
         did_any = 1u;
         for (DWORD wi = 0u; wi < 23u; ++wi) cur_ico[wi] = 0u;
         if (SystemParametersInfoW(0x001Fu, 92u, cur_ico, 0u)) {
-            BOOL same_ico = bytes_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico, 92u);
+            BOOL same_ico = logfont_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico);
             if (!same_ico || SystemParametersInfoW(0x0022u, 92u, orig_ico, 3u)) {
                 if (!reg_del_val_ok(hk, u"OrigIconFont")) all_ok = 0u;
                 if (!reg_del_val_ok(hk, u"WrittenIconFont")) all_ok = 0u;
@@ -1685,6 +1763,7 @@ static int yl_restore_zh_ui_fonts(void)
         all_ok = 0u;
 
     if (all_ok) {
+        (void)reg_del_val_ok(hk, u"LastApplyDiag");
         HKEY hk_run = 0;
         LONG orun = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                                   0u, KEY_ALL_ACCESS, &hk_run);

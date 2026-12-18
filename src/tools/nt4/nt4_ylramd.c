@@ -172,6 +172,9 @@ extern void     IofCompleteRequest(PVOID Irp, CHAR PriorityBoost);
 extern PVOID    MmMapIoSpace(PHYSICAL_ADDRESS PhysAddr, ULONG Bytes, ULONG CacheEnable);
 extern void     MmUnmapIoSpace(PVOID BaseAddress, ULONG Bytes);
 extern PVOID    MmMapLockedPages(PVOID Mdl, UCHAR AccessMode);
+extern NTSTATUS RtlWriteRegistryValue(ULONG RelativeTo, const WCHAR *Path,
+                                      const WCHAR *ValueName, ULONG ValueType,
+                                      PVOID ValueData, ULONG ValueLength);
 extern NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES *ObjectAttributes);
 extern NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
                                 ULONG KeyValueInformationClass, PVOID KeyValueInformation,
@@ -210,6 +213,25 @@ static const WCHAR g_val_drive_letter[] = {
 static const WCHAR g_val_max_size_mb[] = {
     'M','a','x','S','i','z','e','M','B',0
 };
+static const WCHAR g_val_diag_stage[] = {
+    'L','a','s','t','D','i','a','g','S','t','a','g','e',0
+};
+static const WCHAR g_val_diag_addr[] = {
+    'L','a','s','t','D','i','a','g','A','d','d','r',0
+};
+static const WCHAR g_val_diag_got[] = {
+    'L','a','s','t','D','i','a','g','G','o','t',0
+};
+
+static void record_diag(ULONG stage, ULONG addr, ULONG got)
+{
+    RtlWriteRegistryValue(0u /* RTL_REGISTRY_ABSOLUTE */, g_reg_params_path,
+                          g_val_diag_stage, REG_DWORD, &stage, 4u);
+    RtlWriteRegistryValue(0u /* RTL_REGISTRY_ABSOLUTE */, g_reg_params_path,
+                          g_val_diag_addr, REG_DWORD, &addr, 4u);
+    RtlWriteRegistryValue(0u /* RTL_REGISTRY_ABSOLUTE */, g_reg_params_path,
+                          g_val_diag_got, REG_DWORD, &got, 4u);
+}
 
 static void make_ustr(UNICODE_STRING *u, const WCHAR *s)
 {
@@ -323,6 +345,7 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
         PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, offsets_lo[i], 0u);
         ptrs[i] = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
         if (!ptrs[i]) {
+            record_diag(5u, pa.LowPart, i);
             for (ULONG j = 0u; j < mapped; ++j)
                 MmUnmapIoSpace((PVOID)ptrs[j], 4096u);
             return FALSE;
@@ -337,7 +360,9 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
     __asm__ volatile("sync" ::: "memory");
     for (ULONG i = 0u; i < count; ++i) {
         ULONG exp = 0x5A3C0000u ^ (i * 0x01010101u) ^ 0x000096E1u;
-        if (ptrs[i][0] != exp) {
+        ULONG got = ptrs[i][0];
+        if (got != exp) {
+            record_diag(6u, base_lo + offsets_lo[i], got);
             ok = FALSE;
             break;
         }
@@ -349,7 +374,9 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
         __asm__ volatile("sync" ::: "memory");
         for (ULONG i = 0u; i < count; ++i) {
             ULONG exp = ~(0x5A3C0000u ^ (i * 0x01010101u) ^ 0x000096E1u);
-            if (ptrs[i][0] != exp) {
+            ULONG got = ptrs[i][0];
+            if (got != exp) {
+                record_diag(7u, base_lo + offsets_lo[i], got);
                 ok = FALSE;
                 break;
             }
@@ -781,8 +808,10 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
 
     /* 1. RAM-01: Strictly validate signed HMEM handoff record & Loongson-2F DDR2 geometry */
     const volatile ULONG *diag = (const volatile ULONG *)(uintptr_t)M0_DIAG_KSEG1_ADDR;
-    if (diag[0] != M0_DIAG_MAGIC)
+    if (diag[0] != M0_DIAG_MAGIC) {
+        record_diag(1u, M0_DIAG_KSEG1_ADDR, diag[0]);
         return STATUS_NO_SUCH_DEVICE;
+    }
 
     ULONG low_mb     = diag[M0_DIAG_OFF_MEMSIZE_MB >> 2];
     ULONG highmem_mb = diag[M0_DIAG_OFF_HIGHMEM_MB >> 2];
@@ -794,15 +823,21 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     ULONG h_csum     = diag[M0_DIAG_OFF_HIGHMEM_CHECKSUM >> 2];
 
     if (h_magic != M0_HMEM_MAGIC || h_ver != M0_HMEM_VERSION ||
-        (h_flags & M0_HMEM_FLAG_VALID) == 0u || low_mb != 256u)
+        (h_flags & M0_HMEM_FLAG_VALID) == 0u || low_mb != 256u) {
+        record_diag(2u, h_magic, (low_mb << 16) | (h_flags & 0xffffu));
         return STATUS_NO_SUCH_DEVICE;
+    }
 
-    if (h_csum != calc_hmem_checksum(h_magic, h_ver, h_flags, low_mb, highmem_mb, base_lo, base_hi))
+    if (h_csum != calc_hmem_checksum(h_magic, h_ver, h_flags, low_mb, highmem_mb, base_lo, base_hi)) {
+        record_diag(3u, h_csum, highmem_mb);
         return STATUS_NO_SUCH_DEVICE;
+    }
 
     if (base_lo != LOONGSON2F_HIGHMEM_BASE || base_hi != 0u ||
-        !is_valid_loongson2f_highmem(highmem_mb))
+        !is_valid_loongson2f_highmem(highmem_mb)) {
+        record_diag(4u, base_lo, highmem_mb);
         return STATUS_NO_SUCH_DEVICE;
+    }
 
     /* 2. Apply optional registry overrides (DriveLetter; MaxSizeMB may ONLY shrink) */
     WCHAR drive_letter = 'R';
@@ -872,5 +907,6 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     *(PVOID *)(drv + 0x38u + IRP_MJ_SHUTDOWN * 4u)       = (PVOID)YlRamdCreateClose;
     *(PVOID *)(drv + 0x38u + IRP_MJ_CLEANUP * 4u)        = (PVOID)YlRamdCreateClose;
 
+    record_diag(0u, base_lo, disk_mb);
     return STATUS_SUCCESS;
 }

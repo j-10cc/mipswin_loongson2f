@@ -11,6 +11,7 @@
       "MmMapIoSpace",
       "MmUnmapIoSpace",
       "MmMapLockedPages",
+      "RtlWriteRegistryValue",
       "ZwOpenKey",
       "ZwQueryValueKey",
       "ZwClose"
