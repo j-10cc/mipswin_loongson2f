@@ -1646,42 +1646,74 @@ static bool ls2f_probe_highmem_multipoint(uint32_t base_lo, uint32_t size_mb)
     return ok;
 }
 
-/* Strict Loongson-2F Datasheet §2.1.6 crossbar window validation:
+/* Strict Loongson-2F Datasheet §2.1.6 single-MiB crossbar resolution:
  *  - Window hit:  (PA & MASK) == BASE  (in hardware priority order WIN0..WIN3)
  *  - Output addr: (PA & ~MASK) | (MMAP & ~0xFFFFFULL)
  *  - Rejects non-contiguous masks, unaligned BASE, overlapping MMAP bits in ~MASK,
- *    non-DDR target ports, higher-priority window occlusion, and non-contiguous DDR maps. */
+ *    and non-DDR target ports. */
+static bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
+                                 uint64_t pa, uint64_t *ddr_out)
+{
+    unsigned w = 0u;
+    for (; w < 4u; ++w) {
+        if (wins[w].mask != 0ULL && (pa & wins[w].mask) == wins[w].base)
+            break;
+    }
+    if (w == 4u)
+        return false;
+    const uint64_t mask = wins[w].mask;
+    const uint64_t base = wins[w].base;
+    const uint64_t mmap = wins[w].mmap;
+    const uint64_t inv  = ~mask;
+    if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+        return false;
+    if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
+        return false;
+    if ((mmap & 3ULL) != 0ULL)
+        return false;
+    const uint64_t mmap_hi = mmap & ~0xfffffULL;
+    if ((mmap_hi & inv) != 0ULL)
+        return false;
+    *ddr_out = (pa & inv) | mmap_hi;
+    return true;
+}
+
+/* Verify BOTH low 256 MiB RAM [0, 0x10000000) and high RAM [cpu_base, cpu_base + size_mb):
+ *  - Low 256 MiB must resolve contiguously to DDR port 0 at [low_ddr_start, low_ddr_end).
+ *  - High RAM must resolve contiguously to DDR port 0 in [0x10000000, 0x100000000),
+ *    completely disjoint from the live low-RAM DDR range [low_ddr_start, low_ddr_end). */
 static bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4],
                                         uint64_t cpu_base, uint32_t size_mb)
 {
     if (size_mb < 3u || size_mb > 1792u || (cpu_base & 0xfffffu) != 0u)
         return false;
-    uint64_t prev_ddr = 0u;
+
+    uint64_t low_ddr_start = 0ULL;
+    uint64_t prev_low = 0ULL;
+    for (uint32_t m = 0u; m < 256u; ++m) {
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, (uint64_t)m << 20, &ddr))
+            return false;
+        if (m == 0u)
+            low_ddr_start = ddr;
+        else if (ddr != prev_low + 0x100000ULL)
+            return false;
+        prev_low = ddr;
+    }
+    const uint64_t low_ddr_end = low_ddr_start + 0x10000000ULL;
+    if (low_ddr_end < low_ddr_start)
+        return false;
+
+    uint64_t prev_ddr = 0ULL;
     for (uint32_t m = 0u; m < size_mb; ++m) {
         const uint64_t pa = cpu_base + ((uint64_t)m << 20);
-        unsigned w = 0u;
-        for (; w < 4u; ++w) {
-            if (wins[w].mask != 0ULL && (pa & wins[w].mask) == wins[w].base)
-                break;
-        }
-        if (w == 4u)
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, pa, &ddr))
             return false;
-        const uint64_t mask = wins[w].mask;
-        const uint64_t base = wins[w].base;
-        const uint64_t mmap = wins[w].mmap;
-        const uint64_t inv  = ~mask;
-        if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
-            return false;
-        if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
-            return false;
-        if ((mmap & 3ULL) != 0ULL)
-            return false;
-        const uint64_t mmap_hi = mmap & ~0xfffffULL;
-        if ((mmap_hi & inv) != 0ULL)
-            return false;
-        const uint64_t ddr = (pa & inv) | mmap_hi;
         if (ddr < 0x10000000ULL || ddr >= 0x100000000ULL)
             return false;
+        if (ddr >= low_ddr_start && ddr < low_ddr_end)
+            return false; /* Cross-window alias with low 256 MiB RAM DDR range */
         if (m > 0u && ddr != prev_ddr + 0x100000ULL)
             return false;
         prev_ddr = ddr;
@@ -1693,12 +1725,12 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
     if (w3->mask == 0ULL)
         return true;
-    /* Only permit reprogramming WIN3 if it is already an >=0x80000000 DDR window
-     * (never touch low-RAM [0, 256 MiB) or PCI [0x10000000, 0x80000000) windows). */
+    /* Only permit reprogramming WIN3 if it is already an 8089B 0x80000000 DDR window
+     * (never touch low-RAM, PCI, or unrelated active high-address windows). */
     const uint64_t inv = ~w3->mask;
     if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
         return false;
-    if ((w3->base & inv) != 0ULL || w3->base < 0x80000000ULL)
+    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
         return false;
     return (w3->mmap & 3ULL) == 0ULL;
 }
@@ -1712,8 +1744,11 @@ static void ls2f_read_all_xbar_wins(struct ls2f_xbar_win wins[4])
     }
 }
 
-/* Returns: 1 = PMON window already valid & live, 2 = programmed CPU_WIN3 & verified live,
- *          0 = unavailable / verification failed (WIN3 restored). */
+/* Returns:
+ *   1 = PMON window already valid & live (XBAR=OK)
+ *   2 = programmed CPU_WIN3 & verified live (XBAR=SET)
+ *   0 = unavailable / verification failed, WIN3 untouched or verified cleanly restored (XBAR=OFF)
+ *   3 = WIN3 rollback readback mismatch (XBAR=ROLLBACK_FAIL; caller MUST abort boot) */
 static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem_mb)
 {
     struct ls2f_xbar_win wins[4];
@@ -1749,12 +1784,16 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
             ls2f_probe_highmem_multipoint(0x90000000u, highmem_mb))
             return 2u;
     }
-    /* Restore original WIN3 and read back to confirm clean rollback. */
+    /* Restore original WIN3 and verify all three registers (BASE/MASK/MMAP) on readback. */
     ls2f_write_xbar_u64(0x3ff00038u, 0ULL);
     ls2f_write_xbar_u64(0x3ff00018u, wins[3].base);
     ls2f_write_xbar_u64(0x3ff00058u, wins[3].mmap);
     ls2f_write_xbar_u64(0x3ff00038u, wins[3].mask);
-    (void)ls2f_read_xbar_u64(0x3ff00038u);
+    const uint64_t rb_base = ls2f_read_xbar_u64(0x3ff00018u);
+    const uint64_t rb_mask = ls2f_read_xbar_u64(0x3ff00038u);
+    const uint64_t rb_mmap = ls2f_read_xbar_u64(0x3ff00058u);
+    if (rb_base != wins[3].base || rb_mask != wins[3].mask || rb_mmap != wins[3].mmap)
+        return 3u;
     return 0u;
 }
 
@@ -1777,7 +1816,7 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     m2_init_cs5536_usb_cache();
     /* Validate & sign PMON high-memory handoff (RAM-01): publish VALID=1 ONLY after
      * PRId==0x6303, CS5536 presence, standard DDR2 size, Loongson-2F §2.1.6 crossbar
-     * verification (with register readback), and 3-point hardware RAM probe all pass. */
+     * verification (including low/high DDR disjointness & readback), and 3-point probe pass. */
     uint32_t prid = 0u;
     __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
     const uint32_t h_base_lo = 0x90000000u;
@@ -1789,8 +1828,9 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     uint32_t xbar_rc = 0u;
     if (cand_mb > 0u && cs5536_ok)
         xbar_rc = ls2f_ensure_highmem_window((uint32_t)memsize, cand_mb);
-    const uint32_t h_mb    = (xbar_rc != 0u) ? cand_mb : 0u;
-    const uint32_t h_flags = (xbar_rc != 0u) ? M0_HMEM_FLAG_VALID : 0u;
+    const bool xbar_valid  = (xbar_rc == 1u || xbar_rc == 2u);
+    const uint32_t h_mb    = xbar_valid ? cand_mb : 0u;
+    const uint32_t h_flags = xbar_valid ? M0_HMEM_FLAG_VALID : 0u;
     M0_DIAG->memsize_mb       = (uint32_t)memsize;
     M0_DIAG->highmem_mb       = h_mb;
     M0_DIAG->highmem_base_lo  = (h_mb > 0u) ? h_base_lo : 0u;
@@ -1801,6 +1841,10 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     M0_DIAG->highmem_checksum = m0_hmem_checksum(M0_HMEM_MAGIC, M0_HMEM_VERSION, h_flags,
                                                  (uint32_t)memsize, h_mb,
                                                  (h_mb > 0u) ? h_base_lo : 0u, h_base_hi);
+    if (xbar_rc == 3u) {
+        nt4_boot_puts(" FAIL (XBAR=ROLLBACK_FAIL)\r\n[NT4-8089B] BOOT ABORT rc=0x58424152\r\n");
+        return;
+    }
     nt4_boot_puts(" OK");
     if (cand_mb > 0u) {
         nt4_boot_hex(" (HighRAM MiB=0x", cand_mb);
