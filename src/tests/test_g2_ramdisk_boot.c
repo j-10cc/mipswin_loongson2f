@@ -265,35 +265,82 @@ struct ls2f_xbar_win {
     uint64_t mmap;
 };
 
+static bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
+                                 uint64_t pa, uint64_t *ddr_out)
+{
+    unsigned w = 0u;
+    for (; w < 4u; ++w) {
+        if (wins[w].mask != 0ULL && (pa & wins[w].mask) == wins[w].base)
+            break;
+    }
+    if (w == 4u)
+        return false;
+    const uint64_t mask = wins[w].mask;
+    const uint64_t base = wins[w].base;
+    const uint64_t mmap = wins[w].mmap;
+    const uint64_t inv  = ~mask;
+    if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+        return false;
+    if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
+        return false;
+    if ((mmap & 3ULL) != 0ULL)
+        return false;
+    const uint64_t mmap_hi = mmap & ~0xfffffULL;
+    if ((mmap_hi & inv) != 0ULL)
+        return false;
+    *ddr_out = (pa & inv) | mmap_hi;
+    return true;
+}
+
 static bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4],
                                         uint64_t cpu_base, uint32_t size_mb)
 {
-    if (size_mb < 3u || size_mb > 3840u || (cpu_base & 0xFFFFFu) != 0u)
+    if (size_mb < 3u || size_mb > 1792u || (cpu_base & 0xfffffu) != 0u)
         return false;
 
-    uint64_t prev_ddr = 0u;
+    uint64_t low_ddr_start = 0ULL;
+    uint64_t prev_low = 0ULL;
+    for (uint32_t m = 0u; m < 256u; ++m) {
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, (uint64_t)m << 20, &ddr))
+            return false;
+        if (m == 0u)
+            low_ddr_start = ddr;
+        else if (ddr != prev_low + 0x100000ULL)
+            return false;
+        prev_low = ddr;
+    }
+    const uint64_t low_ddr_end = low_ddr_start + 0x10000000ULL;
+    if (low_ddr_end < low_ddr_start)
+        return false;
+
+    uint64_t prev_ddr = 0ULL;
     for (uint32_t m = 0u; m < size_mb; ++m) {
         const uint64_t pa = cpu_base + ((uint64_t)m << 20);
-        unsigned w = 0u;
-        for (; w < 4u; ++w) {
-            if (wins[w].mask != 0u && (pa & wins[w].mask) == (wins[w].base & wins[w].mask))
-                break;
-        }
-        if (w == 4u)
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, pa, &ddr))
             return false;
-        if ((wins[w].mmap & 3ULL) != 0ULL)
-            return false;
-        if ((wins[w].mask & 0xFFFFFULL) != 0ULL)
-            return false;
-
-        const uint64_t ddr = (pa & ~wins[w].mask) | (wins[w].mmap & wins[w].mask & ~3ULL);
         if (ddr < 0x10000000ULL || ddr >= 0x100000000ULL)
+            return false;
+        if (ddr >= low_ddr_start && ddr < low_ddr_end)
             return false;
         if (m > 0u && ddr != prev_ddr + 0x100000ULL)
             return false;
         prev_ddr = ddr;
     }
     return true;
+}
+
+static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
+{
+    if (w3->mask == 0ULL)
+        return true;
+    const uint64_t inv = ~w3->mask;
+    if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+        return false;
+    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
+        return false;
+    return (w3->mmap & 3ULL) == 0ULL;
 }
 
 /* Mocked filesystem for P2-04 YLSETUP atomic staging + rollback verification */
@@ -430,6 +477,33 @@ int main(void)
     struct ls2f_xbar_win bad_zero[4] = { {0,0,0},{0,0,0},{0,0,0},{0,0,0} };
     CHECK(!ls2f_verify_highmem_windows(bad_zero, 0x90000000ULL, 256u),
           "P1-01: reject all-zero/unconfigured crossbar windows");
+
+    /* §2.1.6 strict checks: non-contiguous mask, unaligned base, overlapping mmap, low/high DDR alias */
+    struct ls2f_xbar_win bad_noncontig_mask[4] = {
+        { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+        { 0x80000000ULL, 0xFFFFFFFFA0000000ULL, 0x00000000ULL }, /* Non-contiguous mask */
+        { 0ULL, 0ULL, 0ULL }, { 0ULL, 0ULL, 0ULL }
+    };
+    CHECK(!ls2f_verify_highmem_windows(bad_noncontig_mask, 0x90000000ULL, 256u),
+          "P1-01: reject non-contiguous crossbar mask (§2.1.6)");
+
+    struct ls2f_xbar_win bad_cross_ddr_alias[4] = {
+        { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x90000000ULL }, /* Low 256M -> DDR 0x90000000 */
+        { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000000ULL }, /* High 0x90000000 -> DDR 0x90000000! */
+        { 0ULL, 0ULL, 0ULL }, { 0ULL, 0ULL, 0ULL }
+    };
+    CHECK(!ls2f_verify_highmem_windows(bad_cross_ddr_alias, 0x90000000ULL, 256u),
+          "P1-01: reject cross-window low/high DDR overlap");
+
+    /* Strict WIN3 takeover gating */
+    struct ls2f_xbar_win w3_empty = { 0ULL, 0ULL, 0ULL };
+    struct ls2f_xbar_win w3_ddr80 = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000000ULL };
+    struct ls2f_xbar_win w3_pci   = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000001ULL };
+    struct ls2f_xbar_win w3_other = { 0x40000000ULL, 0xFFFFFFFFC0000000ULL, 0x40000000ULL };
+    CHECK(ls2f_win3_safe_to_reprogram(&w3_empty),  "P1-01: allow WIN3 takeover when disabled");
+    CHECK(ls2f_win3_safe_to_reprogram(&w3_ddr80),  "P1-01: allow WIN3 takeover when 0x80000000 DDR");
+    CHECK(!ls2f_win3_safe_to_reprogram(&w3_pci),   "P1-01: refuse WIN3 takeover on PCI window");
+    CHECK(!ls2f_win3_safe_to_reprogram(&w3_other), "P1-01: refuse WIN3 takeover on non-0x80000000 window");
 
     /* === 2. P1-01b: M0_DIAG contract, 36-bit PA bounds & 4-pass all-pairs probe === */
     reset_mocks();

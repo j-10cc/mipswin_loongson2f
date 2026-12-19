@@ -184,12 +184,9 @@ static void ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
         : "memory");
 }
 
-static bool ls2f_probe_pa_u32(uint32_t phys_lo)
+static uint32_t ls2f_xkphys_read_u32(uint32_t phys_lo)
 {
-    uint32_t orig = 0u, got1 = 0u, got2 = 0u;
-    uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u, tmp = 0u;
-    const uint32_t pat1 = 0x5a3c96e1u;
-    const uint32_t pat2 = ~pat1;
+    uint32_t val = 0u, sr_old = 0u, sr_new = 0u, xk_reg = 0u, tmp = 0u;
     __asm__ volatile(
         ".set push\n\t"
         ".set noreorder\n\t"
@@ -205,76 +202,196 @@ static bool ls2f_probe_pa_u32(uint32_t phys_lo)
         "dsll32 %[tmp], %[pa], 0\n\t"
         "dsrl32 %[tmp], %[tmp], 0\n\t"
         "or     %[xk], %[xk], %[tmp]\n\t"
-        "lw     %[orig], 0(%[xk])\n\t"
-        "sw     %[p1], 0(%[xk])\n\t"
-        "sync\n\t"
-        "lw     %[g1], 0(%[xk])\n\t"
-        "sw     %[p2], 0(%[xk])\n\t"
-        "sync\n\t"
-        "lw     %[g2], 0(%[xk])\n\t"
-        "sw     %[orig], 0(%[xk])\n\t"
+        "lw     %[val], 0(%[xk])\n\t"
+        "mtc0   %[old], $12\n\t"
+        "or     $at, $at, $zero\n\t"
+        "or     $at, $at, $zero\n\t"
+        ".set pop\n\t"
+        : [val] "=&r"(val), [old] "=&r"(sr_old), [nw] "=&r"(sr_new),
+          [xk] "=&r"(xk_reg), [tmp] "=&r"(tmp)
+        : [pa] "r"(phys_lo)
+        : "memory");
+    return val;
+}
+
+static void ls2f_xkphys_write_u32(uint32_t phys_lo, uint32_t val)
+{
+    uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u, tmp = 0u;
+    __asm__ volatile(
+        ".set push\n\t"
+        ".set noreorder\n\t"
+        ".set noat\n\t"
+        "mfc0   %[old], $12\n\t"
+        "ori    %[nw], %[old], 0x81\n\t"
+        "xori   %[nw], %[nw], 0x01\n\t"
+        "mtc0   %[nw], $12\n\t"
+        "or     $at, $at, $zero\n\t"
+        "or     $at, $at, $zero\n\t"
+        "lui    %[xk], 0x9000\n\t"
+        "dsll32 %[xk], %[xk], 0\n\t"
+        "dsll32 %[tmp], %[pa], 0\n\t"
+        "dsrl32 %[tmp], %[tmp], 0\n\t"
+        "or     %[xk], %[xk], %[tmp]\n\t"
+        "sw     %[val], 0(%[xk])\n\t"
         "sync\n\t"
         "mtc0   %[old], $12\n\t"
         "or     $at, $at, $zero\n\t"
         "or     $at, $at, $zero\n\t"
         ".set pop\n\t"
-        : [orig] "=&r"(orig), [g1] "=&r"(got1), [g2] "=&r"(got2),
-          [old] "=&r"(sr_old), [nw] "=&r"(sr_new), [xk] "=&r"(xk_reg), [tmp] "=&r"(tmp)
-        : [pa] "r"(phys_lo), [p1] "r"(pat1), [p2] "r"(pat2)
+        : [old] "=&r"(sr_old), [nw] "=&r"(sr_new),
+          [xk] "=&r"(xk_reg), [tmp] "=&r"(tmp)
+        : [pa] "r"(phys_lo), [val] "r"(val)
         : "memory");
-    return (got1 == pat1 && got2 == pat2);
 }
 
+/* Simultaneous non-destructive 3-point probe (first, mid, last page) with dual complement
+ * patterns to detect unbacked bus, internal holes, and address-line aliasing/wrap. */
+static bool ls2f_probe_highmem_multipoint(uint32_t base_lo, uint32_t size_mb)
+{
+    if (size_mb < 3u || size_mb > 1792u)
+        return false;
+    const uint32_t addrs[3] = {
+        base_lo,
+        base_lo + ((size_mb >> 1) << 20),
+        base_lo + (size_mb << 20) - 4096u
+    };
+    const uint32_t pats[3] = { 0x5a3c96e1u, 0x6b4da7f2u, 0x7c5eb803u };
+    uint32_t orig[3];
+    for (unsigned i = 0u; i < 3u; ++i)
+        orig[i] = ls2f_xkphys_read_u32(addrs[i]);
+
+    bool ok = true;
+    for (unsigned i = 0u; i < 3u; ++i)
+        ls2f_xkphys_write_u32(addrs[i], pats[i]);
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (ls2f_xkphys_read_u32(addrs[i]) != pats[i])
+            ok = false;
+    }
+    if (ok) {
+        for (unsigned i = 0u; i < 3u; ++i)
+            ls2f_xkphys_write_u32(addrs[i], ~pats[i]);
+        for (unsigned i = 0u; i < 3u; ++i) {
+            if (ls2f_xkphys_read_u32(addrs[i]) != ~pats[i])
+                ok = false;
+        }
+    }
+    for (unsigned i = 3u; i > 0u; --i)
+        ls2f_xkphys_write_u32(addrs[i - 1u], orig[i - 1u]);
+    return ok;
+}
+
+/* Strict Loongson-2F Datasheet §2.1.6 single-MiB crossbar resolution:
+ *  - Window hit:  (PA & MASK) == BASE  (in hardware priority order WIN0..WIN3)
+ *  - Output addr: (PA & ~MASK) | (MMAP & ~0xFFFFFULL)
+ *  - Rejects non-contiguous masks, unaligned BASE, overlapping MMAP bits in ~MASK,
+ *    and non-DDR target ports. */
+static bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
+                                 uint64_t pa, uint64_t *ddr_out)
+{
+    unsigned w = 0u;
+    for (; w < 4u; ++w) {
+        if (wins[w].mask != 0ULL && (pa & wins[w].mask) == wins[w].base)
+            break;
+    }
+    if (w == 4u)
+        return false;
+    const uint64_t mask = wins[w].mask;
+    const uint64_t base = wins[w].base;
+    const uint64_t mmap = wins[w].mmap;
+    const uint64_t inv  = ~mask;
+    if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+        return false;
+    if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
+        return false;
+    if ((mmap & 3ULL) != 0ULL)
+        return false;
+    const uint64_t mmap_hi = mmap & ~0xfffffULL;
+    if ((mmap_hi & inv) != 0ULL)
+        return false;
+    *ddr_out = (pa & inv) | mmap_hi;
+    return true;
+}
+
+/* Verify BOTH low 256 MiB RAM [0, 0x10000000) and high RAM [cpu_base, cpu_base + size_mb):
+ *  - Low 256 MiB must resolve contiguously to DDR port 0 at [low_ddr_start, low_ddr_end).
+ *  - High RAM must resolve contiguously to DDR port 0 in [0x10000000, 0x100000000),
+ *    completely disjoint from the live low-RAM DDR range [low_ddr_start, low_ddr_end). */
 static bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4],
                                         uint64_t cpu_base, uint32_t size_mb)
 {
-    if (size_mb < 3u || size_mb > 3840u || (cpu_base & 0xFFFFFu) != 0u)
+    if (size_mb < 3u || size_mb > 1792u || (cpu_base & 0xfffffu) != 0u)
         return false;
 
-    uint64_t prev_ddr = 0u;
+    uint64_t low_ddr_start = 0ULL;
+    uint64_t prev_low = 0ULL;
+    for (uint32_t m = 0u; m < 256u; ++m) {
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, (uint64_t)m << 20, &ddr))
+            return false;
+        if (m == 0u)
+            low_ddr_start = ddr;
+        else if (ddr != prev_low + 0x100000ULL)
+            return false;
+        prev_low = ddr;
+    }
+    const uint64_t low_ddr_end = low_ddr_start + 0x10000000ULL;
+    if (low_ddr_end < low_ddr_start)
+        return false;
+
+    uint64_t prev_ddr = 0ULL;
     for (uint32_t m = 0u; m < size_mb; ++m) {
         const uint64_t pa = cpu_base + ((uint64_t)m << 20);
-        unsigned w = 0u;
-        for (; w < 4u; ++w) {
-            if (wins[w].mask != 0u && (pa & wins[w].mask) == (wins[w].base & wins[w].mask))
-                break;
-        }
-        if (w == 4u)
-            return false; /* Unmapped hole in crossbar */
-        if ((wins[w].mmap & 3ULL) != 0ULL)
-            return false; /* Target is not DDR controller (port 0) */
-        if ((wins[w].mask & 0xFFFFFULL) != 0ULL)
-            return false; /* Sub-1 MiB granularity unsupported */
-
-        const uint64_t ddr = (pa & ~wins[w].mask) | (wins[w].mmap & wins[w].mask & ~3ULL);
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, pa, &ddr))
+            return false;
         if (ddr < 0x10000000ULL || ddr >= 0x100000000ULL)
-            return false; /* Overlaps low 256 MiB RAM or exceeds 4 GiB DDR space */
+            return false;
+        if (ddr >= low_ddr_start && ddr < low_ddr_end)
+            return false; /* Cross-window alias with low 256 MiB RAM DDR range */
         if (m > 0u && ddr != prev_ddr + 0x100000ULL)
-            return false; /* Non-contiguous or aliased DDR mapping */
+            return false;
         prev_ddr = ddr;
     }
     return true;
 }
 
-/* Returns: 1 = PMON window already valid & live, 2 = programmed CPU_WIN3 & live, 0 = unavailable/QEMU. */
-static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem_mb)
+static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
-    struct ls2f_xbar_win wins[4];
+    if (w3->mask == 0ULL)
+        return true;
+    /* Only permit reprogramming WIN3 if it is already an 8089B 0x80000000 DDR window
+     * (never touch low-RAM, PCI, or unrelated active high-address windows). */
+    const uint64_t inv = ~w3->mask;
+    if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+        return false;
+    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
+        return false;
+    return (w3->mmap & 3ULL) == 0ULL;
+}
+
+static void ls2f_read_all_xbar_wins(struct ls2f_xbar_win wins[4])
+{
     for (unsigned i = 0u; i < 4u; ++i) {
         wins[i].base = ls2f_read_xbar_u64(0x3ff00000u + i * 8u);
         wins[i].mask = ls2f_read_xbar_u64(0x3ff00020u + i * 8u);
         wins[i].mmap = ls2f_read_xbar_u64(0x3ff00040u + i * 8u);
     }
+}
 
-    const uint32_t last_probe_pa = (highmem_mb <= 1792u)
-        ? (0x90000000u + (highmem_mb << 20) - 4096u)
-        : 0xfffff000u;
-
+/* Returns:
+ *   1 = PMON window already valid & live (XBAR=OK)
+ *   2 = programmed CPU_WIN3 & verified live (XBAR=SET)
+ *   0 = unavailable / verification failed, WIN3 untouched or verified cleanly restored (XBAR=OFF)
+ *   3 = WIN3 rollback readback mismatch (XBAR=ROLLBACK_FAIL; caller MUST abort boot) */
+static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem_mb)
+{
+    struct ls2f_xbar_win wins[4];
+    ls2f_read_all_xbar_wins(wins);
     if (ls2f_verify_highmem_windows(wins, 0x90000000ULL, highmem_mb) &&
-        ls2f_probe_pa_u32(0x90000000u) && ls2f_probe_pa_u32(last_probe_pa))
+        ls2f_probe_highmem_multipoint(0x90000000u, highmem_mb))
         return 1u;
 
-    if (highmem_mb > 1792u)
+    if (!ls2f_win3_safe_to_reprogram(&wins[3]))
         return 0u;
 
     /* Match Linux arch/mips/loongson2ef/common/mem.c: map CPU_WIN3 at 0x80000000
@@ -292,15 +409,26 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
         ls2f_write_xbar_u64(0x3ff00018u, 0x80000000ULL);       /* CPU_WIN3_BASE */
         ls2f_write_xbar_u64(0x3ff00058u, k_mmaps[t]);          /* CPU_WIN3_MMAP (port 0 = DDR) */
         ls2f_write_xbar_u64(0x3ff00038u, win_mask);            /* CPU_WIN3_MASK */
-        if (ls2f_probe_pa_u32(0x90000000u) && ls2f_probe_pa_u32(last_probe_pa))
+
+        /* Read back all 4 crossbar windows, verify exact WIN3 programming & full range. */
+        struct ls2f_xbar_win rb[4];
+        ls2f_read_all_xbar_wins(rb);
+        if (rb[3].base == 0x80000000ULL && rb[3].mask == win_mask && rb[3].mmap == k_mmaps[t] &&
+            ls2f_verify_highmem_windows(rb, 0x90000000ULL, highmem_mb) &&
+            ls2f_probe_highmem_multipoint(0x90000000u, highmem_mb))
             return 2u;
     }
 
-    /* Restore original WIN3 if hardware probe still failed (e.g., QEMU without highmem). */
+    /* Restore original WIN3 and verify all three registers (BASE/MASK/MMAP) on readback. */
     ls2f_write_xbar_u64(0x3ff00038u, 0ULL);
     ls2f_write_xbar_u64(0x3ff00018u, wins[3].base);
     ls2f_write_xbar_u64(0x3ff00058u, wins[3].mmap);
     ls2f_write_xbar_u64(0x3ff00038u, wins[3].mask);
+    const uint64_t rb_base = ls2f_read_xbar_u64(0x3ff00018u);
+    const uint64_t rb_mask = ls2f_read_xbar_u64(0x3ff00038u);
+    const uint64_t rb_mmap = ls2f_read_xbar_u64(0x3ff00058u);
+    if (rb_base != wins[3].base || rb_mask != wins[3].mask || rb_mmap != wins[3].mmap)
+        return 3u;
     return 0u;
 }
 
@@ -1070,17 +1198,19 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     if (pmon_console_open(firmware, &viewport))
         return;
     m2_init_cs5536_usb_cache();
-    /* P1-01 + Real-Hardware Fix: On Loongson-2F (PRId=0x6303) + CS5536 boards, verify PMON's
-     * CPU-to-DDR crossbar windows or actively program CPU_WIN3 (0x3FF00018/38/58, matching Linux
-     * arch/mips/loongson2ef/common/mem.c) and confirm live first+last page R/W before publishing. */
+    /* P1-01 + Loongson-2F §2.1.6 Crossbar Hardening: On PRId=0x6303 + CS5536 boards, verify
+     * both low 256 MiB and high RAM DDR disjointness, strictly gate CPU_WIN3 takeover, read back
+     * all 4 crossbar windows, and confirm simultaneous 3-point probe before publishing. */
     uint32_t hm_mb = 0u;
     uint32_t hm_base = 0u;
-    if (highmem >= 3 && highmem <= 3840) {
+    uint32_t xbar_rc = 0u;
+    if (highmem >= 3 && highmem <= 1792) {
         uint32_t prid = 0u;
         __asm__ volatile("mfc0 %0,$15" : "=r"(prid));
         const bool cs5536_ok = (M0_DIAG->cs5536_valid[0] != 0u || M0_DIAG->cs5536_valid[1] != 0u);
         if (prid == 0x6303u && cs5536_ok) {
-            if (ls2f_ensure_highmem_window((uint32_t)memsize, (uint32_t)highmem) != 0u) {
+            xbar_rc = ls2f_ensure_highmem_window((uint32_t)memsize, (uint32_t)highmem);
+            if (xbar_rc == 1u || xbar_rc == 2u) {
                 hm_mb   = (uint32_t)highmem;
                 hm_base = 0x90000000u;
             }
@@ -1095,5 +1225,7 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
     M0_DIAG->highmem_base_hi = 0u;
     M0_DIAG->highmem_csum    = m0_highmem_checksum(M0_HIGHMEM_MAGIC, M0_HIGHMEM_VER, M0_HIGHMEM_SIZE,
                                                    (uint32_t)memsize, hm_mb, hm_base, 0u);
+    if (xbar_rc == 3u)
+        return; /* WIN3 rollback readback mismatch: abort boot safely */
     (void)arc_qemu_main();
 }
