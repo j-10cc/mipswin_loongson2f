@@ -240,6 +240,17 @@ NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, UNICODE_STRING *ValueName,
 
 NTSTATUS ZwClose(HANDLE Handle) { (void)Handle; return STATUS_SUCCESS; }
 
+static ULONG g_diag_stage = 0xFFFFFFFFu;
+NTSTATUS RtlWriteRegistryValue(ULONG RelativeTo, const WCHAR *Path,
+                               const WCHAR *ValueName, ULONG ValueType,
+                               PVOID ValueData, ULONG ValueLength)
+{
+    (void)RelativeTo; (void)Path; (void)ValueType; (void)ValueLength;
+    if (ValueName && ValueName[8] == 'S' && ValueData)
+        g_diag_stage = *(ULONG *)ValueData;
+    return STATUS_SUCCESS;
+}
+
 /* Exact copy of boot_ram_range() & ls2f_verify_highmem_windows() from src/arc/pmon-m0-boot.c */
 static bool boot_ram_range(uint32_t address, uint32_t length)
 {
@@ -407,6 +418,15 @@ int main(void)
     CHECK(!ls2f_verify_highmem_windows(bad_low_alias, 0x90000000ULL, 256u),
           "P1-01: reject crossbar window aliasing low 256 MiB DDR [0, 0x10000000)");
 
+    struct ls2f_xbar_win linux_win3_1g[4] = {
+        { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+        { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+        { 0ULL, 0ULL, 0ULL },
+        { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000000ULL } /* Linux mem.c CPU_WIN3 1 GiB */
+    };
+    CHECK(ls2f_verify_highmem_windows(linux_win3_1g, 0x90000000ULL, 768u),
+          "P1-01: accept Linux mem.c CPU_WIN3 MMAP=0x80000000 for 1 GiB Yeeloong 8089B");
+
     struct ls2f_xbar_win bad_zero[4] = { {0,0,0},{0,0,0},{0,0,0},{0,0,0} };
     CHECK(!ls2f_verify_highmem_windows(bad_zero, 0x90000000ULL, 256u),
           "P1-01: reject all-zero/unconfigured crossbar windows");
@@ -474,8 +494,8 @@ int main(void)
     fill_valid_diag(256u, 4u, 0x90000000u, 0u);
     g_reg_open_ok   = 1;
     g_mock_drive_ch = 'z';
-    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS,
-          "DriverEntry succeeds on 4 MiB high RAM");
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS && g_diag_stage == 0u,
+          "DriverEntry succeeds on 4 MiB high RAM and records LastDiagStage=0");
     CHECK(g_ramd.drive_letter == 'Z' && g_active_maps == 0 && g_active_pool == 0,
           "DriverEntry honors DriveLetter override with 0 leaks");
 
