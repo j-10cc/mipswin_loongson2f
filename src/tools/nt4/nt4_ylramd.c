@@ -141,7 +141,7 @@ typedef struct {
 /* Resident M0_DIAG + signed HMEM handoff at ARC FirmwarePermanent KSEG1 0xA02FF000 */
 #define M0_DIAG_MAGIC                    0x44494147u
 #define M0_HMEM_MAGIC                    0x484D454Du
-#define M0_HMEM_VERSION                  0x00010000u
+#define M0_HMEM_VERSION                  0x00020000u
 #define M0_HMEM_FLAG_VALID               0x00000001u
 #define M0_DIAG_KSEG1_ADDR               0xA02FF000u
 #define M0_DIAG_OFF_MEMSIZE_MB           0x11Cu

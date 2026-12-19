@@ -12,7 +12,7 @@
 #define M0_DIAG_KSEG1_ADDR  0xa02ff000u
 
 #define M0_HMEM_MAGIC       0x484d454du /* 'HMEM' */
-#define M0_HMEM_VERSION     0x00010000u
+#define M0_HMEM_VERSION     0x00020000u
 #define M0_HMEM_FLAG_VALID  0x00000001u
 
 #define M0_REASON_NONE      0u
@@ -67,7 +67,7 @@ typedef struct {
     volatile uint32_t highmem_base_lo;  /* +0x124: High RAM physical base low 32 bits (0x90000000) */
     volatile uint32_t highmem_base_hi;  /* +0x128: High RAM physical base high 32 bits (0) */
     volatile uint32_t highmem_magic;    /* +0x12c: M0_HMEM_MAGIC ('HMEM') */
-    volatile uint32_t highmem_version;  /* +0x130: M0_HMEM_VERSION (0x00010000) */
+    volatile uint32_t highmem_version;  /* +0x130: M0_HMEM_VERSION (0x00020000) */
     volatile uint32_t highmem_flags;    /* +0x134: M0_HMEM_FLAG_VALID when validated */
     volatile uint32_t highmem_checksum; /* +0x138: Integrity checksum over HMEM fields */
 } M0_DIAG_BLOCK;

@@ -1341,32 +1341,52 @@ static BOOL logfont_eq(const BYTE *a, const BYTE *b)
 }
 
 /* Force NT 4.0 win32k to recreate system UI & icon font handles even when the target
- * LOGFONTW already matches what is stored in WindowMetrics (avoids win32k no-op skip). */
-static BOOL yl_apply_ncm_force(DWORD *ncm_words)
+ * LOGFONTW already matches what is stored in WindowMetrics (avoids win32k no-op skip).
+ * Only nudges product-owned slots (slot_mask) and rolls back to live_orig on SPI failure. */
+static BOOL yl_apply_ncm_force(DWORD *ncm_words, const DWORD *live_orig, DWORD slot_mask)
 {
     extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
     static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
+    if ((slot_mask & 0x1Fu) == 0u)
+        return 1u;
     DWORD tmp_words[125];
     for (DWORD i = 0u; i < 125u; ++i) tmp_words[i] = ncm_words[i];
     tmp_words[0] = 500u;
     for (DWORD fi = 0u; fi < 5u; ++fi) {
+        if ((slot_mask & (1u << fi)) == 0u)
+            continue;
         INT *ph = (INT *)(void *)((BYTE *)tmp_words + k_lf_offs[fi]);
         *ph = (*ph == -12) ? -11 : -12;
     }
-    (void)SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, tmp_words, 0u);
+    BOOL nudged = SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, tmp_words, 0u);
     ncm_words[0] = 500u;
-    return SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm_words, 3u);
+    if (SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, ncm_words, 3u))
+        return 1u;
+    if (nudged && live_orig) {
+        DWORD rb[125];
+        for (DWORD i = 0u; i < 125u; ++i) rb[i] = live_orig[i];
+        rb[0] = 500u;
+        (void)SystemParametersInfoW(0x002Au /* SPI_SETNONCLIENTMETRICS */, 500u, rb, 0u);
+    }
+    return 0u;
 }
 
-static BOOL yl_apply_ico_force(DWORD *ico_words)
+static BOOL yl_apply_ico_force(DWORD *ico_words, const DWORD *live_orig)
 {
     extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
     DWORD tmp_ico[23];
     for (DWORD i = 0u; i < 23u; ++i) tmp_ico[i] = ico_words[i];
     INT *ph = (INT *)(void *)tmp_ico;
     *ph = (*ph == -12) ? -11 : -12;
-    (void)SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, tmp_ico, 0u);
-    return SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_words, 3u);
+    BOOL nudged = SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, tmp_ico, 0u);
+    if (SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, ico_words, 3u))
+        return 1u;
+    if (nudged && live_orig) {
+        DWORD rb[23];
+        for (DWORD i = 0u; i < 23u; ++i) rb[i] = live_orig[i];
+        (void)SystemParametersInfoW(0x0022u /* SPI_SETICONTITLELOGFONT */, 92u, rb, 0u);
+    }
+    return 0u;
 }
 
 static BOOL step_install_chinese_display(void)
@@ -1474,6 +1494,7 @@ static BOOL step_install_chinese_display(void)
                 for (DWORD ci = 0u; ci < 7u; ++ci) ((WCHAR *)(void *)(lf + 28u))[ci] = k_face[ci];
             }
             BOOL ncm_bkup_ok = 0u;
+            DWORD owned_ncm_mask = 0x1Fu;
             HKEY hk_ui = 0;
             DWORD disp_ui = 0u;
             if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
@@ -1484,15 +1505,22 @@ static BOOL step_install_chinese_display(void)
                                        otyp == 3u && ocb == 500u);
                 BOOL have_prev_wr   = (RegQueryValueExW(hk_ui, u"WrittenNCM", 0, &wtyp, (BYTE *)prev_wr, &wcb) == 0 &&
                                        wtyp == 3u && wcb == 500u);
-                /* ZH-01: On reinstall, preserve any NCM font slot customized by the user */
+                DWORD prev_owned = 0x1Fu, omtyp = 0u, omcb = 4u;
+                if (RegQueryValueExW(hk_ui, u"OwnedNcmMask", 0, &omtyp, (BYTE *)&prev_owned, &omcb) != 0 ||
+                    omtyp != 4u || omcb != 4u)
+                    prev_owned = 0x1Fu;
+                /* ZH-01: On reinstall, preserve any NCM font slot customized by the user
+                 * and record exact product ownership in OwnedNcmMask. */
                 if (have_prev_orig && have_prev_wr) {
                     for (DWORD fi = 0u; fi < 5u; ++fi) {
                         DWORD off = k_lf_offs[fi];
                         const BYTE *cur_lf = (const BYTE *)orig_words + off;
                         const BYTE *po_lf  = (const BYTE *)prev_orig + off;
                         const BYTE *pw_lf  = (const BYTE *)prev_wr + off;
-                        if (!logfont_eq(cur_lf, po_lf) && !logfont_eq(cur_lf, pw_lf)) {
+                        BOOL was_owned = ((prev_owned & (1u << fi)) != 0u);
+                        if (!was_owned || (!logfont_eq(cur_lf, po_lf) && !logfont_eq(cur_lf, pw_lf))) {
                             for (DWORD b = 0u; b < 92u; ++b) (ncm + off)[b] = cur_lf[b];
+                            owned_ncm_mask &= ~(1u << fi);
                         }
                     }
                 }
@@ -1503,7 +1531,9 @@ static BOOL step_install_chinese_display(void)
                 }
                 BOOL wr_ok = (RegSetValueExW(hk_ui, u"WrittenNCM", 0u, 3u,
                                              (const BYTE *)ncm_words, 500u) == 0);
-                if (orig_ok && wr_ok) ncm_bkup_ok = 1u;
+                BOOL om_ok = (RegSetValueExW(hk_ui, u"OwnedNcmMask", 0u, 4u /* REG_DWORD */,
+                                             (const BYTE *)&owned_ncm_mask, 4u) == 0);
+                if (orig_ok && wr_ok && om_ok) ncm_bkup_ok = 1u;
                 else ui_ok = 0u;
 
                 /* Back up & update IconFont ONLY after OrigIconFont + WrittenIconFont both succeed */
@@ -1535,7 +1565,7 @@ static BOOL step_install_chinese_display(void)
                         BOOL ico_wr_ok = (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u,
                                                          (const BYTE *)ico_lf, 92u) == 0);
                         if (ico_orig_ok && ico_wr_ok) {
-                            if (!yl_apply_ico_force(ico_lf))
+                            if (!yl_apply_ico_force(ico_lf, orig_ico))
                                 ui_ok = 0u;
                         } else {
                             ui_ok = 0u;
@@ -1552,7 +1582,7 @@ static BOOL step_install_chinese_display(void)
                 ui_ok = 0u;
             }
             if (ncm_bkup_ok) {
-                if (!yl_apply_ncm_force(ncm_words))
+                if (owned_ncm_mask != 0u && !yl_apply_ncm_force(ncm_words, orig_words, owned_ncm_mask))
                     ui_ok = 0u;
                 /* ZH-03: Copy helper, verify success, and quote path in HKCU\...\Run only if needed */
                 WCHAR dst_setup[260], run_cmd[300];
@@ -1627,6 +1657,10 @@ static int yl_apply_zh_ui_fonts(void)
                          iotyp == 3u && iocb == 92u);
     BOOL has_wr_ico   = (RegQueryValueExW(hk, u"WrittenIconFont", 0, &iwtyp, (BYTE *)wr_ico, &iwcb) == 0 &&
                          iwtyp == 3u && iwcb == 92u);
+    DWORD owned_ncm_mask = 0x1Fu, omtyp = 0u, omcb = 4u;
+    if (RegQueryValueExW(hk, u"OwnedNcmMask", 0, &omtyp, (BYTE *)&owned_ncm_mask, &omcb) != 0 ||
+        omtyp != 4u || omcb != 4u)
+        owned_ncm_mask = 0x1Fu;
     if (has_wr_ncm) diag |= 0x02u;
     if (has_wr_ico) diag |= 0x04u;
     if (!has_wr_ncm && !has_wr_ico) { RegCloseKey(hk); return 0; }
@@ -1641,30 +1675,33 @@ static int yl_apply_zh_ui_fonts(void)
 
     BOOL applied = 1u;
     if (has_wr_ncm) {
-        DWORD cur_ncm[125];
+        DWORD cur_ncm[125], live_ncm[125];
         for (DWORD wi = 0u; wi < 125u; ++wi) cur_ncm[wi] = 0u;
         cur_ncm[0] = 500u;
         if (SystemParametersInfoW(0x0029u /* SPI_GETNONCLIENTMETRICS */, 500u, cur_ncm, 0u)) {
+            for (DWORD wi = 0u; wi < 125u; ++wi) live_ncm[wi] = cur_ncm[wi];
             diag |= 0x08u;
             const BYTE *cap = (const BYTE *)cur_ncm + 24u;
             diag |= ((DWORD)cap[23]) << 8;
             diag |= ((DWORD)(cap[28] & 0xffu)) << 16;
             diag |= ((DWORD)(cap[0] & 0xffu)) << 24;
             static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
-            BOOL any_ncm = 0u;
+            DWORD apply_mask = 0u;
             for (DWORD fi = 0u; fi < 5u; ++fi) {
+                if ((owned_ncm_mask & (1u << fi)) == 0u)
+                    continue;
                 DWORD off = k_lf_offs[fi];
                 BYTE *c_lf = (BYTE *)cur_ncm + off;
                 const BYTE *w_lf = (const BYTE *)wr_ncm + off;
                 const BYTE *o_lf = (const BYTE *)orig_ncm + off;
                 if (logfont_eq(c_lf, w_lf) || (has_orig_ncm && logfont_eq(c_lf, o_lf))) {
                     for (DWORD b = 0u; b < 92u; ++b) c_lf[b] = w_lf[b];
-                    any_ncm = 1u;
+                    apply_mask |= (1u << fi);
                 }
             }
-            if (any_ncm) {
+            if (apply_mask != 0u) {
                 diag |= 0x10u;
-                if (yl_apply_ncm_force(cur_ncm)) diag |= 0x20u;
+                if (yl_apply_ncm_force(cur_ncm, live_ncm, apply_mask)) diag |= 0x20u;
                 else applied = 0u;
             }
         } else {
@@ -1679,7 +1716,7 @@ static int yl_apply_zh_ui_fonts(void)
             if (logfont_eq((const BYTE *)cur_ico, (const BYTE *)wr_ico) ||
                 (has_orig_ico && logfont_eq((const BYTE *)cur_ico, (const BYTE *)orig_ico))) {
                 diag |= 0x40u;
-                if (yl_apply_ico_force(wr_ico)) diag |= 0x80u;
+                if (yl_apply_ico_force(wr_ico, cur_ico)) diag |= 0x80u;
                 else applied = 0u;
             }
         } else {
@@ -1717,12 +1754,18 @@ static int yl_restore_zh_ui_fonts(void)
 
     if (has_ncm) {
         did_any = 1u;
+        DWORD owned_ncm_mask = 0x1Fu, omtyp = 0u, omcb = 4u;
+        if (RegQueryValueExW(hk, u"OwnedNcmMask", 0, &omtyp, (BYTE *)&owned_ncm_mask, &omcb) != 0 ||
+            omtyp != 4u || omcb != 4u)
+            owned_ncm_mask = 0x1Fu;
         for (DWORD wi = 0u; wi < 125u; ++wi) cur_words[wi] = 0u;
         cur_words[0] = 500u;
         if (SystemParametersInfoW(0x0029u, 500u, cur_words, 0u)) {
             static const DWORD k_lf_offs[5] = { 24u, 124u, 224u, 316u, 408u };
             BOOL any = 0u;
             for (DWORD i = 0u; i < 5u; ++i) {
+                if ((owned_ncm_mask & (1u << i)) == 0u)
+                    continue;
                 DWORD off = k_lf_offs[i];
                 BYTE *c_lf = (BYTE *)cur_words + off;
                 const BYTE *w_lf = (const BYTE *)wr_words + off;
@@ -1735,6 +1778,7 @@ static int yl_restore_zh_ui_fonts(void)
             if (!any || SystemParametersInfoW(0x002Au, 500u, cur_words, 3u)) {
                 if (!reg_del_val_ok(hk, u"OrigNCM")) all_ok = 0u;
                 if (!reg_del_val_ok(hk, u"WrittenNCM")) all_ok = 0u;
+                if (!reg_del_val_ok(hk, u"OwnedNcmMask")) all_ok = 0u;
             } else {
                 all_ok = 0u;
             }
