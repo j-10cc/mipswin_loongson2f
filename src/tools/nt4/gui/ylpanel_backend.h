@@ -427,6 +427,7 @@ typedef struct {
     DWORD dir_off;
     BYTE  raw_83[11];
     char  name[128];
+    WCHAR wname[260];
 } YL_FAT_DIRENT;
 
 #define YL_MAX_DIR_ITEMS 128u
@@ -697,7 +698,9 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
                            YL_FAT_DIRENT *list_out, DWORD max_items, DWORD *cnt_out,
                            YL_FAT_DIRENT *single_out)
 {
-    char lfn[264];
+    WCHAR lfn_w[264];
+    char  lfn[264];
+    yl_zero(lfn_w, sizeof(lfn_w));
     yl_zero(lfn, sizeof(lfn));
     BOOL  lfn_valid = 0u;
     DWORD lfn_expect_ord = 0u;
@@ -728,6 +731,7 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
                 DWORD ord = de[0] & 0x1fu;
                 if (de[26] != 0u || de[27] != 0u || ord < 1u || ord > 20u) { lfn_valid = 0u; continue; }
                 if (de[0] & 0x40u) {
+                    yl_zero(lfn_w, sizeof(lfn_w));
                     yl_zero(lfn, sizeof(lfn));
                     lfn_valid = 1u; lfn_expect_ord = ord; lfn_chk = de[13];
                 } else if (!lfn_valid || ord != lfn_expect_ord || de[13] != lfn_chk) {
@@ -737,7 +741,12 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
                 DWORD base_idx = (ord - 1u) * 13u;
                 for (DWORD k = 0u; k < 13u && base_idx + k < 259u; ++k) {
                     WORD wc = yl_rd16(&de[offs[k]]);
-                    if (wc == 0x0000u || wc == 0xffffu) { lfn[base_idx + k] = 0; break; }
+                    if (wc == 0x0000u || wc == 0xffffu) {
+                        lfn_w[base_idx + k] = 0u;
+                        lfn[base_idx + k] = 0;
+                        break;
+                    }
+                    lfn_w[base_idx + k] = (WCHAR)wc;
                     lfn[base_idx + k] = (wc < 128u) ? (char)wc : '?';
                 }
                 lfn_expect_ord = ord - 1u;
@@ -748,7 +757,7 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
             char sname[16];
             yl_fmt_short_name(de, sname);
             BOOL use_lfn = (lfn_valid && lfn_expect_ord == 0u &&
-                            yl_fat_lfn_chk(de) == lfn_chk && lfn[0] != 0) ? 1u : 0u;
+                            yl_fat_lfn_chk(de) == lfn_chk && lfn_w[0] != 0u) ? 1u : 0u;
             const char *disp = use_lfn ? lfn : sname;
             lfn_valid = 0u;
 
@@ -773,6 +782,13 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
                 DWORD ni = 0u;
                 while (disp[ni] && ni < 126u) { it->name[ni] = disp[ni]; ni++; }
                 it->name[ni] = 0;
+                DWORD wi = 0u;
+                if (use_lfn) {
+                    while (lfn_w[wi] && wi < 258u) { it->wname[wi] = lfn_w[wi]; wi++; }
+                } else {
+                    while (sname[wi] && wi < 258u) { it->wname[wi] = (WCHAR)(BYTE)sname[wi]; wi++; }
+                }
+                it->wname[wi] = 0u;
             }
 
             BOOL hit = 0u;
@@ -794,6 +810,13 @@ static int yl_fat_scan_dir(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_clus,
                     DWORD ni = 0u;
                     while (disp[ni] && ni < 126u) { single_out->name[ni] = disp[ni]; ni++; }
                     single_out->name[ni] = 0;
+                    DWORD wi = 0u;
+                    if (use_lfn) {
+                        while (lfn_w[wi] && wi < 258u) { single_out->wname[wi] = lfn_w[wi]; wi++; }
+                    } else {
+                        while (sname[wi] && wi < 258u) { single_out->wname[wi] = (WCHAR)(BYTE)sname[wi]; wi++; }
+                    }
+                    single_out->wname[wi] = 0u;
                 }
                 if (cnt_out) *cnt_out = count;
                 return 1;
@@ -894,8 +917,8 @@ static void yl_vol_unlock_slot(HANDLE h_usb, DWORD slot)
     (void)DeviceIoControl(h_usb, IOCTL_USB8089_VOL_UNLOCK, &slot, 4u, 0, 0u, &ret, 0);
 }
 
-static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
-                              const WCHAR *loc_path, const char *leaf_ascii)
+static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
+                                const WCHAR *loc_path, const char *leaf_ascii, const WCHAR *leaf_w)
 {
     HANDLE hf = CreateFileW(loc_path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     if (hf == INVALID_HANDLE_VALUE) return -1;
@@ -1003,6 +1026,19 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
             (void)yl_fat_free_chain(h_usb, &v, existing.first_clus);
     } else {
         DWORD cur_c = dir_clus, placed = 0u, guard = 0u;
+        DWORD wlen = 0u, need_lfn = 0u;
+        if (leaf_w && leaf_w[0] != 0u) {
+            int has_non_ascii = 0;
+            while (leaf_w[wlen] != 0u && wlen < 130u) {
+                if (leaf_w[wlen] >= 0x80u) has_non_ascii = 1;
+                wlen++;
+            }
+            if (has_non_ascii || wlen > 12u) {
+                need_lfn = (wlen + 12u) / 13u;
+                if (need_lfn > 10u) need_lfn = 10u; /* fit cleanly within 1 sector */
+            }
+        }
+        BYTE lfn_chk = yl_fat_lfn_chk(n83);
         while (!placed && cur_c >= 2u && cur_c < 0x0ffffff8u && guard++ <= v.total_clus) {
             DWORD lba = yl_fat_clus_lba(&v, cur_c);
             for (DWORD s = 0u; s < v.sec_per_clus && !placed; ++s) {
@@ -1011,20 +1047,44 @@ static int yl_fat32_push_file(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
                     yl_vol_unlock_slot(h_usb, slot);
                     return -7;
                 }
-                for (DWORD off = 0u; off < 512u; off += 32u) {
-                    if (sec[off] == 0x00u || sec[off] == 0xE5u) {
-                        BYTE was_end = (sec[off] == 0x00u) ? 1u : 0u;
-                        yl_zero(&sec[off], 32u);
-                        yl_copy(&sec[off], n83, 11u);
-                        sec[off + 11u] = 0x20u;
-                        yl_wr16(&sec[off + 20u], (WORD)(new_first_clus >> 16));
-                        yl_wr16(&sec[off + 26u], (WORD)(new_first_clus & 0xffffu));
-                        yl_wr32(&sec[off + 28u], fsize);
-                        if (was_end && off + 32u < 512u) sec[off + 32u] = 0x00u;
+                DWORD need_slots = need_lfn + 1u;
+                for (DWORD off = 0u; off + need_slots * 32u <= 512u; off += 32u) {
+                    DWORD run = 0u, saw_end = 0u;
+                    for (DWORD k = 0u; k < need_slots; ++k) {
+                        BYTE b0 = sec[off + k * 32u];
+                        if (b0 == 0x00u) { saw_end = 1u; run++; }
+                        else if (b0 == 0xE5u || saw_end) { run++; }
+                        else break;
+                    }
+                    if (run == need_slots) {
+                        static const BYTE lfn_offs[13] = { 1,3,5,7,9, 14,16,18,20,22,24, 28,30 };
+                        for (DWORD li = 0u; li < need_lfn; ++li) {
+                            DWORD ord = need_lfn - li;
+                            BYTE *le = &sec[off + li * 32u];
+                            yl_zero(le, 32u);
+                            le[0] = (BYTE)(ord | ((li == 0u) ? 0x40u : 0x00u));
+                            le[11] = 0x0Fu;
+                            le[13] = lfn_chk;
+                            DWORD base_idx = (ord - 1u) * 13u;
+                            for (DWORD k = 0u; k < 13u; ++k) {
+                                WORD ch = 0xFFFFu;
+                                if (base_idx + k < wlen) ch = (WORD)leaf_w[base_idx + k];
+                                else if (base_idx + k == wlen) ch = 0x0000u;
+                                yl_wr16(&le[lfn_offs[k]], ch);
+                            }
+                        }
+                        DWORD sf_off = off + need_lfn * 32u;
+                        yl_zero(&sec[sf_off], 32u);
+                        yl_copy(&sec[sf_off], n83, 11u);
+                        sec[sf_off + 11u] = 0x20u;
+                        yl_wr16(&sec[sf_off + 20u], (WORD)(new_first_clus >> 16));
+                        yl_wr16(&sec[sf_off + 26u], (WORD)(new_first_clus & 0xffffu));
+                        yl_wr32(&sec[sf_off + 28u], fsize);
+                        if (saw_end && sf_off + 32u < 512u) sec[sf_off + 32u] = 0x00u;
                         if (!yl_raw_write_secs(h_usb, slot, lba + s, 1u, sec)) {
                             BYTE chk[512];
                             if (!yl_raw_read_secs(h_usb, slot, lba + s, 1u, chk) ||
-                                !yl_dirent_matches(&v, &chk[off], n83, new_first_clus, fsize)) {
+                                !yl_dirent_matches(&v, &chk[sf_off], n83, new_first_clus, fsize)) {
                                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
                                 yl_vol_unlock_slot(h_usb, slot);
                                 return -7;

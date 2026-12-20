@@ -306,7 +306,12 @@ static void select_active_fonts(void)
         g_lang      = LANG_EN;
         g_font      = g_font_en;
         g_font_bold = g_font_en_bold;
-        g_font_mono = g_font_en_mono;
+        if (g_zh_installed) {
+            ensure_zh_fonts_created();
+            g_font_mono = g_font_zh ? g_font_zh : g_font_en_mono;
+        } else {
+            g_font_mono = g_font_en_mono;
+        }
     }
 }
 
@@ -733,19 +738,18 @@ static void refresh_rem_dir(void)
     yl_fat_scan_dir(h, &v, dclus, 0, 0, g_rem_items, YL_MAX_DIR_ITEMS, &g_rem_cnt, 0);
     CloseHandle(h);
 
-    UINT cp = active_mb_cp();
     for (DWORD i = 0u; i < g_rem_cnt; ++i) {
-        WCHAR row[160], wn[128];
-        row[0] = 0u; wn[0] = 0u;
-        MultiByteToWideChar(cp, 0u, g_rem_items[i].name, -1, wn, 126);
+        WCHAR row[300];
+        row[0] = 0u;
+        const WCHAR *wn = g_rem_items[i].wname;
         if (g_rem_items[i].attr & 0x10u) {
-            yl_wcat(row, LTXT(u"[DIR] ", u"[目录] "), 160u);
-            yl_wcat(row, wn, 160u);
+            yl_wcat(row, LTXT(u"[DIR] ", u"[目录] "), 300u);
+            yl_wcat(row, wn, 300u);
         } else {
-            yl_wcat(row, wn, 160u);
-            yl_wcat_ascii(row, "  (", 160u);
-            yl_wcat_u32(row, g_rem_items[i].file_size, 160u);
-            yl_wcat_ascii(row, " B)", 160u);
+            yl_wcat(row, wn, 300u);
+            yl_wcat_ascii(row, "  (", 300u);
+            yl_wcat_u32(row, g_rem_items[i].file_size, 300u);
+            yl_wcat_ascii(row, " B)", 300u);
         }
         SendMessageW(g_lb_rem, LB_ADDSTRING, 0u, (LONG)(uintptr_t)row);
     }
@@ -2015,10 +2019,8 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             if (c_streq_cs(g_rem_items[(DWORD)sel].name, "..")) {
                 g_rem_dir_disp[g_cur_slot][0] = 0u;
             } else {
-                WCHAR wn[64]; yl_zero(wn, sizeof(wn));
-                MultiByteToWideChar(active_mb_cp(), 0u, g_rem_items[(DWORD)sel].name, -1, wn, 62);
                 yl_wcat_ascii(g_rem_dir_disp[g_cur_slot], "\\", 120u);
-                yl_wcat(g_rem_dir_disp[g_cur_slot], wn, 120u);
+                yl_wcat(g_rem_dir_disp[g_cur_slot], g_rem_items[(DWORD)sel].wname, 120u);
             }
             refresh_rem_dir();
             InvalidateRect(hwnd, 0, 0);
@@ -2075,13 +2077,11 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                                 u"请先在左侧列表选中要拷入本地的文件。"));
             return;
         }
-        WCHAR dst[260], wn[128];
-        yl_zero(wn, sizeof(wn));
-        MultiByteToWideChar(active_mb_cp(), 0u, g_rem_items[(DWORD)sel].name, -1, wn, 126);
+        WCHAR dst[260];
         yl_wcpy(dst, g_loc_dir, 260u);
         DWORD n = yl_wlen(dst);
         if (n > 0u && dst[n - 1u] != '\\') yl_wcat_ascii(dst, "\\", 260u);
-        yl_wcat(dst, wn, 260u);
+        yl_wcat(dst, g_rem_items[(DWORD)sel].wname, 260u);
 
         HCURSOR oc = SetCursor(LoadCursorW(0, IDC_WAIT));
         HANDLE h = open_drv("\\\\.\\USB8089");
@@ -2135,7 +2135,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             WideCharToMultiByte(active_mb_cp(), 0u, g_loc_items[(DWORD)sel].name, -1, leaf_a, 126, 0, 0);
             HANDLE h = open_drv("\\\\.\\USB8089");
             if (h != INVALID_HANDLE_VALUE) {
-                ok = (yl_fat32_push_file(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a) == 0);
+                ok = (yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, g_loc_items[(DWORD)sel].name) == 0);
                 CloseHandle(h);
             }
         }

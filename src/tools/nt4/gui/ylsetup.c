@@ -97,7 +97,7 @@ static const WCHAR * const g_item_names[ITEM_COUNT] = {
     u"KB3310B EC Power, Battery, Backlight && Soft-Off",
     u"USB 1.1/2.0 Stack (Wheel Mouse, S: Card, U:/V:)",
     u"RTL8139 Ethernet && RTL8187B WPA2 Wi-Fi Drivers",
-    u"Simplified Chinese Display Support (SimSun + CP936)",
+    u"Simplified Chinese Support (SimSun, CP936 && Pinyin IME)",
     u"8089B Control Center && Start Menu Shortcuts",
     u"High-Memory RAM Disk Driver (R: >256MB RAM)"
 };
@@ -1391,14 +1391,17 @@ static BOOL yl_apply_ico_force(DWORD *ico_words, const DWORD *live_orig)
 
 static BOOL step_install_chinese_display(void)
 {
-    WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_nls[260];
+    WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_nls[260], f_nls_mac[260], f_prc[260], f_prcp[260];
     build_path2(fonts_dir, g_win_dir, u"Fonts");
     BOOL dir_ok = ensure_dir_w(fonts_dir);
     build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
     build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
     build_path2(f_nls,     g_win_dir, u"System32\\c_936.nls");
+    build_path2(f_nls_mac, g_win_dir, u"System32\\c_10008.nls");
+    build_path2(f_prc,     g_win_dir, u"System32\\prc.nls");
+    build_path2(f_prcp,    g_win_dir, u"System32\\prcp.nls");
 
-    BOOL ok_s1 = 0u, ok_s2 = 0u, ok_nls = 0u;
+    BOOL ok_s1 = 0u, ok_s2 = 0u, ok_nls = 0u, ok_extra_nls = 1u;
 
     /* Extract SIMSUN + reconstruct NSIMSUN in a single shared pass */
     INT i_s1 = find_pkg_entry("SIMSUN.TTF");
@@ -1432,11 +1435,42 @@ static BOOL step_install_chinese_display(void)
         ok_s2 = extract_pkg_file("NSIMSUN.TTF", f_nsimsun);
     }
 
-    /* Preserve any pre-existing c_936.nls; otherwise install verified C_936.NLS */
+    /* Preserve any pre-existing NLS files; otherwise install verified Simplified Chinese NLS tables */
     if (file_exists_w(f_nls)) {
         ok_nls = 1u;
     } else {
         ok_nls = extract_pkg_file("C_936.NLS", f_nls);
+    }
+    if (!file_exists_w(f_nls_mac) && find_pkg_entry("C_10008.NLS") >= 0) {
+        if (!extract_pkg_file("C_10008.NLS", f_nls_mac)) ok_extra_nls = 0u;
+    }
+    if (!file_exists_w(f_prc) && find_pkg_entry("PRC.NLS") >= 0) {
+        if (!extract_pkg_file("PRC.NLS", f_prc)) ok_extra_nls = 0u;
+    }
+    if (!file_exists_w(f_prcp) && find_pkg_entry("PRCP.NLS") >= 0) {
+        if (!extract_pkg_file("PRCP.NLS", f_prcp)) ok_extra_nls = 0u;
+    }
+
+    /* Deploy native MIPS Smart Pinyin IME (YLIME.EXE + YLIMEHK.DLL) when bundled */
+    BOOL ime_ok = 1u;
+    if (find_pkg_entry("YLIME.EXE") >= 0 && find_pkg_entry("YLIMEHK.DLL") >= 0) {
+        WCHAR d_ime_exe[260], d_ime_dll[260];
+        build_path2(d_ime_exe, g_win_dir, u"System32\\YLIME.EXE");
+        build_path2(d_ime_dll, g_win_dir, u"System32\\YLIMEHK.DLL");
+        if (!extract_pkg_file("YLIMEHK.DLL", d_ime_dll)) ime_ok = 0u;
+        if (!extract_pkg_file("YLIME.EXE", d_ime_exe)) ime_ok = 0u;
+        if (ime_ok) {
+            HKEY hk_run = 0;
+            DWORD disp_run = 0u;
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                                u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_run, &disp_run) == 0 && hk_run) {
+                if (!reg_set_sz(hk_run, u"Yeeloong8089B_PinyinIME", d_ime_exe)) ime_ok = 0u;
+                RegCloseKey(hk_run);
+            } else {
+                ime_ok = 0u;
+            }
+        }
     }
 
     BOOL reg_ok = 1u;
@@ -1453,18 +1487,146 @@ static BOOL step_install_chinese_display(void)
     } else {
         reg_ok = 0u;
     }
+
+    /* Enable full Simplified Chinese system locale (ACP=936, OEMCP=936, Default=0804,
+     * MS Shell Dlg -> SimSun) directly upon installing Chinese Support, with backup for rollback. */
+    HKEY hk_bk = 0;
+    DWORD disp_bk = 0u;
+    (void)RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                          u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
+                          0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_bk, &disp_bk);
+
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
         BYTE existing[128];
         DWORD typ = 0u, cb = sizeof(existing);
+        if (hk_bk) {
+            DWORD btyp = 0u, bcb = sizeof(existing);
+            if (RegQueryValueExW(hk_bk, u"OrigACP", 0, &btyp, existing, &bcb) != 0) {
+                cb = sizeof(existing);
+                if (RegQueryValueExW(hk, u"ACP", 0, &typ, existing, &cb) == 0 && typ == REG_SZ)
+                    (void)RegSetValueExW(hk_bk, u"OrigACP", 0u, REG_SZ, existing, cb);
+            }
+            bcb = sizeof(existing);
+            if (RegQueryValueExW(hk_bk, u"OrigOEMCP", 0, &btyp, existing, &bcb) != 0) {
+                cb = sizeof(existing);
+                if (RegQueryValueExW(hk, u"OEMCP", 0, &typ, existing, &cb) == 0 && typ == REG_SZ)
+                    (void)RegSetValueExW(hk_bk, u"OrigOEMCP", 0u, REG_SZ, existing, cb);
+            }
+            bcb = sizeof(existing);
+            if (RegQueryValueExW(hk_bk, u"OrigMACCP", 0, &btyp, existing, &bcb) != 0) {
+                cb = sizeof(existing);
+                if (RegQueryValueExW(hk, u"MACCP", 0, &typ, existing, &cb) == 0 && typ == REG_SZ)
+                    (void)RegSetValueExW(hk_bk, u"OrigMACCP", 0u, REG_SZ, existing, cb);
+            }
+        }
+        cb = sizeof(existing);
         if (RegQueryValueExW(hk, u"936", 0, &typ, existing, &cb) != 0 || cb <= 2u) {
             if (!reg_set_sz(hk, u"936", u"c_936.nls")) reg_ok = 0u;
         }
-        /* Deliberately DO NOT modify ACP or OEMCP so English NT 4.0 UI stays untouched */
+        cb = sizeof(existing);
+        if (RegQueryValueExW(hk, u"10008", 0, &typ, existing, &cb) != 0 || cb <= 2u) {
+            if (!reg_set_sz(hk, u"10008", u"c_10008.nls")) reg_ok = 0u;
+        }
+        if (!reg_set_sz(hk, u"ACP", u"936")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"OEMCP", u"936")) reg_ok = 0u;
+        if (file_exists_w(f_nls_mac)) {
+            if (!reg_set_sz(hk, u"MACCP", u"10008")) reg_ok = 0u;
+        }
         RegCloseKey(hk);
     } else {
         reg_ok = 0u;
+    }
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        BYTE existing[128];
+        DWORD typ = 0u, cb = sizeof(existing);
+        if (hk_bk) {
+            DWORD btyp = 0u, bcb = sizeof(existing);
+            if (RegQueryValueExW(hk_bk, u"OrigLangDefault", 0, &btyp, existing, &bcb) != 0) {
+                cb = sizeof(existing);
+                if (RegQueryValueExW(hk, u"Default", 0, &typ, existing, &cb) == 0 && typ == REG_SZ)
+                    (void)RegSetValueExW(hk_bk, u"OrigLangDefault", 0u, REG_SZ, existing, cb);
+            }
+        }
+        if (!reg_set_sz(hk, u"0804", u"l_intl.nls")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"1004", u"l_intl.nls")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"Default", u"0804")) reg_ok = 0u;
+        RegCloseKey(hk);
+    } else {
+        reg_ok = 0u;
+    }
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        if (!reg_set_sz(hk, u"00000804", u"1")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"00001004", u"1")) reg_ok = 0u;
+        RegCloseKey(hk);
+    }
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        u"Control Panel\\International",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        (void)reg_set_sz(hk, u"Locale", u"00000804");
+        RegCloseKey(hk);
+    }
+
+    /* Map MS Shell Dlg / MS Shell Dlg 2 -> SimSun so native MIPS dialogs (APPWIZ.CPL,
+     * COMDLG32, Task Manager, Explorer properties) render crisp Chinese via SimSun's Unicode cmap. */
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        BYTE existing[128];
+        DWORD typ = 0u, cb = sizeof(existing);
+        if (hk_bk) {
+            DWORD btyp = 0u, bcb = sizeof(existing);
+            if (RegQueryValueExW(hk_bk, u"OrigMsShellDlg", 0, &btyp, existing, &bcb) != 0) {
+                cb = sizeof(existing);
+                if (RegQueryValueExW(hk, u"MS Shell Dlg", 0, &typ, existing, &cb) == 0 && typ == REG_SZ)
+                    (void)RegSetValueExW(hk_bk, u"OrigMsShellDlg", 0u, REG_SZ, existing, cb);
+            }
+        }
+        if (!reg_set_sz(hk, u"MS Shell Dlg", u"SimSun")) reg_ok = 0u;
+        if (!reg_set_sz(hk, u"MS Shell Dlg 2", u"SimSun")) reg_ok = 0u;
+        RegCloseKey(hk);
+    } else {
+        reg_ok = 0u;
+    }
+
+    if (hk_bk) RegCloseKey(hk_bk);
+
+    /* Configure native NT4 MIPS Notepad default font (NSimSun, GB2312_CHARSET) if unset or Fixedsys */
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        u"Software\\Microsoft\\Notepad",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        WCHAR cur_face[64];
+        DWORD ftyp = 0u, fcb = sizeof(cur_face);
+        BOOL set_np = 1u;
+        if (RegQueryValueExW(hk, u"lfFaceName", 0, &ftyp, (BYTE *)cur_face, &fcb) == 0 &&
+            ftyp == REG_SZ && fcb >= 4u && cur_face[0] != 0u) {
+            if (!yl_weq_ci(cur_face, u"Fixedsys") && !yl_weq_ci(cur_face, u"Lucida Console"))
+                set_np = 0u;
+        }
+        if (set_np) {
+            (void)reg_set_sz(hk, u"lfFaceName", u"NSimSun");
+            (void)reg_set_dword(hk, u"lfCharSet", 134u);
+            (void)reg_set_dword(hk, u"iPointSize", 100u);
+        }
+        RegCloseKey(hk);
+    }
+
+    /* Configure native IE3 International CP936 fonts (per NT4 LANGPACK convention) */
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        u"Software\\Microsoft\\Internet Explorer\\International\\936",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
+        (void)reg_set_sz(hk, u"IEPropFontName", u"SimSun");
+        (void)reg_set_sz(hk, u"IEFixedFontName", u"NSimSun");
+        (void)reg_set_sz(hk, u"Script", u"Simplified Chinese");
+        RegCloseKey(hk);
     }
 
     if (ok_s1) AddFontResourceW(f_simsun);
@@ -1575,8 +1737,8 @@ static BOOL step_install_chinese_display(void)
                     ui_ok = 0u;
                 }
 
-                /* ZH-02: Migrate legacy MS Shell Dlg -> SimSun safely */
-                (void)migrate_legacy_ms_shell_dlg(hk_ui);
+                /* Legacy HKCU OrigMsShellDlg key no longer needed once global Chinese mode owns MS Shell Dlg */
+                (void)reg_del_val_ok(hk_ui, u"OrigMsShellDlg");
                 RegCloseKey(hk_ui);
             } else {
                 ui_ok = 0u;
@@ -1626,7 +1788,7 @@ static BOOL step_install_chinese_display(void)
         }
     }
 
-    return dir_ok && ok_s1 && ok_s2 && ok_nls && reg_ok && ui_ok;
+    return dir_ok && ok_s1 && ok_s2 && ok_nls && ok_extra_nls && ime_ok && reg_ok && ui_ok;
 }
 
 /* ZH-01: Read live desktop settings at logon and update ONLY product-owned font fields
@@ -2329,6 +2491,11 @@ static void recover_all_interrupted_targets(void)
         u"System32\\drivers\\rtl8187b.sys",
         u"System32\\drivers\\rtl8139.sys",
         u"System32\\c_936.nls",
+        u"System32\\c_10008.nls",
+        u"System32\\prc.nls",
+        u"System32\\prcp.nls",
+        u"System32\\YLIME.EXE",
+        u"System32\\YLIMEHK.DLL",
         u"Fonts\\YLCHS01.TTF",
         u"Fonts\\YLCHS02.TTF",
         u"System32\\ylpanel.exe",

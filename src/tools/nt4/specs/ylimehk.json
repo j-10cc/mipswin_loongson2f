@@ -1,0 +1,34 @@
+[
+  [
+    "KERNEL32.dll",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    [
+      "CloseHandle",
+      "GetCurrentThreadId",
+      "MapViewOfFile",
+      "OpenFileMappingW",
+      "UnmapViewOfFile",
+      "WideCharToMultiByte"
+    ]
+  ],
+  [
+    "USER32.dll",
+    "../tools/nt4/refs/user32_ref.dll",
+    [
+      "CallNextHookEx",
+      "ClientToScreen",
+      "GetCaretPos",
+      "GetFocus",
+      "GetForegroundWindow",
+      "GetKeyState",
+      "GetWindowRect",
+      "IsWindow",
+      "IsWindowUnicode",
+      "PostMessageA",
+      "PostMessageW",
+      "SendMessageW",
+      "SetWindowsHookExW",
+      "UnhookWindowsHookEx"
+    ]
+  ]
+]
