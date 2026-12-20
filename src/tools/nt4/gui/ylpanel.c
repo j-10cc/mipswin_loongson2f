@@ -2088,28 +2088,41 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         DWORD n = yl_wlen(dst);
         if (n > 0u && dst[n - 1u] != '\\') yl_wcat_ascii(dst, "\\", 260u);
         yl_wcat(dst, g_rem_items[(DWORD)sel].wname, 260u);
-        if (GetFileAttributesW(dst) != 0xFFFFFFFFu) {
-            if (MessageBoxW(hwnd,
-                            LTXT(u"A local file with the same name already exists. Overwrite it?",
-                                 u"本地目录已存在同名文件，是否覆盖？"),
-                            LTXT(u"Confirm Overwrite", u"确认覆盖"),
-                            MB_YESNO | MB_ICONQUESTION) != IDYES) {
-                set_status_bar(LTXT(u"Copy cancelled.", u"已取消覆盖。"));
-                return;
-            }
-        }
 
         HCURSOR oc = SetCursor(LoadCursorW(0, IDC_WAIT));
         HANDLE h = open_drv("\\\\.\\USB8089");
         int rc = -1;
+        BOOL cancelled = 0u;
         if (h != INVALID_HANDLE_VALUE) {
-            rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_items[(DWORD)sel], dst);
+            YL_LOCAL_OVERWRITE_TOKEN ltok;
+            yl_zero(&ltok, sizeof(ltok));
+            rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_items[(DWORD)sel], dst, 0u, &ltok);
+            if (rc == YL_FAT_ERR_EXISTS) {
+                SetCursor(oc);
+                if (MessageBoxW(hwnd,
+                                LTXT(u"A local file with the same name already exists. Overwrite it?",
+                                     u"本地目录已存在同名文件，是否覆盖？"),
+                                LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                                MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    oc = SetCursor(LoadCursorW(0, IDC_WAIT));
+                    rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_items[(DWORD)sel], dst, 1u, &ltok);
+                } else {
+                    cancelled = 1u;
+                }
+            }
             CloseHandle(h);
         }
         SetCursor(oc);
         refresh_loc_dir();
-        set_status_bar((rc == 0) ? LTXT(u"File copied to local folder.", u"文件已成功拷入本地目录。")
-                                 : LTXT(u"Copy failed; check removable media.", u"拷入本地失败，请检查介质连接。"));
+        if (cancelled) {
+            set_status_bar(LTXT(u"Copy cancelled.", u"已取消覆盖。"));
+        } else if (rc == 0) {
+            set_status_bar(LTXT(u"File copied to local folder.", u"文件已成功拷入本地目录。"));
+        } else if (rc == YL_FAT_ERR_CHANGED) {
+            set_status_bar(LTXT(u"Local target file changed; overwrite cancelled.", u"本地目标文件已变更，已取消覆盖。"));
+        } else {
+            set_status_bar(LTXT(u"Copy failed; check removable media or local disk.", u"拷入本地失败，请检查介质连接或本地磁盘。"));
+        }
         return;
     }
     if (id == ID_USB_PUSH) {
@@ -2135,46 +2148,18 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         yl_wcat(src, push_leaf, 260u);
 
         HCURSOR oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-        BOOL ok = 0u;
+        int prc = -1;
         BOOL cancelled = 0u;
-        if (!g_usb_slot_fat32[g_cur_slot]) {
-            WCHAR dst16[260];
-            dst16[0] = (g_cur_slot == 0u) ? 'S' : ((g_cur_slot == 1u) ? 'U' : 'V');
-            dst16[1] = ':'; dst16[2] = '\\'; dst16[3] = 0u;
-            yl_wcat(dst16, push_leaf, 260u);
-            /* ZH-R2: Refuse overwrite on first attempt; prompt only if actual destination exists */
-            ok = CopyFileW(src, dst16, 1);
-            if (!ok) {
-                DWORD le = GetLastError();
-                if (le == 80u /* ERROR_FILE_EXISTS */ || le == 183u /* ERROR_ALREADY_EXISTS */) {
-                    SetCursor(oc);
-                    if (MessageBoxW(hwnd,
-                                    LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
-                                         u"移动介质上已存在同名文件，是否覆盖？"),
-                                    LTXT(u"Confirm Overwrite", u"确认覆盖"),
-                                    MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                        oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-                        ok = CopyFileW(src, dst16, 0);
-                    } else {
-                        cancelled = 1u;
-                    }
-                }
-            }
-            if (ok) {
-                HANDLE h = open_drv("\\\\.\\USB8089");
-                if (h != INVALID_HANDLE_VALUE) {
-                    if (yl_flush_slot_volume(h, g_cur_slot) < 0)
-                        ok = 0u;
-                    CloseHandle(h);
-                }
-            }
-        } else {
-            char leaf_a[128];
-            yl_zero(leaf_a, sizeof(leaf_a));
-            WideCharToMultiByte(active_mb_cp(), 0u, push_leaf, -1, leaf_a, 126, 0, 0);
-            HANDLE h = open_drv("\\\\.\\USB8089");
-            if (h != INVALID_HANDLE_VALUE) {
-                int prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 0u);
+        HANDLE h = open_drv("\\\\.\\USB8089");
+        if (h != INVALID_HANDLE_VALUE) {
+            if (!g_usb_slot_fat32[g_cur_slot]) {
+                WCHAR dst16[260];
+                dst16[0] = (g_cur_slot == 0u) ? 'S' : ((g_cur_slot == 1u) ? 'U' : 'V');
+                dst16[1] = ':'; dst16[2] = '\\'; dst16[3] = 0u;
+                yl_wcat(dst16, push_leaf, 260u);
+                YL_FAT16_OVERWRITE_TOKEN tok16;
+                yl_zero(&tok16, sizeof(tok16));
+                prc = yl_fat16_push_file_w(h, g_cur_slot, src, dst16, 0u, &tok16);
                 if (prc == YL_FAT_ERR_EXISTS) {
                     SetCursor(oc);
                     if (MessageBoxW(hwnd,
@@ -2183,20 +2168,50 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                                     LTXT(u"Confirm Overwrite", u"确认覆盖"),
                                     MB_YESNO | MB_ICONQUESTION) == IDYES) {
                         oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-                        prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 1u);
+                        prc = yl_fat16_push_file_w(h, g_cur_slot, src, dst16, 1u, &tok16);
                     } else {
                         cancelled = 1u;
                     }
                 }
-                ok = (prc == 0) ? 1u : 0u;
-                CloseHandle(h);
+            } else {
+                char leaf_a[128];
+                yl_zero(leaf_a, sizeof(leaf_a));
+                WideCharToMultiByte(active_mb_cp(), 0u, push_leaf, -1, leaf_a, 126, 0, 0);
+                YL_FAT_OVERWRITE_TOKEN tok32;
+                yl_zero(&tok32, sizeof(tok32));
+                prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 0u, &tok32);
+                if (prc == YL_FAT_ERR_EXISTS) {
+                    SetCursor(oc);
+                    if (MessageBoxW(hwnd,
+                                    LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
+                                         u"移动介质上已存在同名文件，是否覆盖？"),
+                                    LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                                    MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                        oc = SetCursor(LoadCursorW(0, IDC_WAIT));
+                        prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 1u, &tok32);
+                    } else {
+                        cancelled = 1u;
+                    }
+                }
             }
+            CloseHandle(h);
         }
         SetCursor(oc);
         refresh_rem_dir();
-        set_status_bar(cancelled ? LTXT(u"Write cancelled.", u"已取消写入。")
-                                 : (ok ? LTXT(u"File written to removable storage.", u"文件已安全写入存储介质。")
-                                       : LTXT(u"Write failed (check write-protect or free space).", u"写入失败（请检查写保护或剩余空间）。")));
+        if (cancelled) {
+            set_status_bar(LTXT(u"Write cancelled.", u"已取消写入。"));
+        } else if (prc == 0) {
+            set_status_bar(LTXT(u"File written to removable storage.", u"文件已安全写入存储介质。"));
+        } else if (prc == YL_FAT_ERR_CHANGED) {
+            set_status_bar(LTXT(u"Media or target file changed; overwrite cancelled.",
+                                u"存储介质或目标文件已变更，已取消覆盖。"));
+        } else if (prc == YL_FAT_ERR_UNKNOWN) {
+            set_status_bar(LTXT(u"Write state uncertain; reload media to verify result.",
+                                u"写入状态未确认，请重新加载介质核对结果。"));
+        } else {
+            set_status_bar(LTXT(u"Write failed (check write-protect or free space).",
+                                u"写入失败（请检查写保护或剩余空间）。"));
+        }
         return;
     }
 

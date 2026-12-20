@@ -1399,8 +1399,229 @@ static BOOL file_nonempty_w(const WCHAR *path)
     return (lo != 0xFFFFFFFFu && (lo > 0u || hi > 0u)) ? 1u : 0u;
 }
 
-static BOOL yl_reg_backup_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_src, const WCHAR *src_name)
+static WORD yl_rd_le16(const BYTE *p)
 {
+    return (WORD)((WORD)p[0] | ((WORD)p[1] << 8));
+}
+
+static WORD yl_parse_cp_str_w(const WCHAR *s)
+{
+    if (!s || s[0] == 0u) return 0u;
+    DWORD v = 0u;
+    for (DWORD i = 0u; s[i] != 0u; ++i) {
+        if (s[i] < '0' || s[i] > '9') return 0u;
+        v = v * 10u + (DWORD)(s[i] - '0');
+        if (v > 65535u) return 0u;
+    }
+    return (WORD)v;
+}
+
+/* ZH-R1: Structural & bounds verification of NT CPTABLEINFO NLS files (ntoskrnl RtlInitCodePageTable).
+ * Rejects truncated files (e.g. 64-byte c_936.nls), wrong codepage/MaxCharSize, and out-of-bounds tables. */
+static BOOL yl_verify_cp_nls_file(const WCHAR *path, WORD expected_cp, WORD expected_max_cs)
+{
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0u;
+    DWORD hi = 0u;
+    DWORD fsize = GetFileSize(hf, &hi);
+    if (fsize == 0xFFFFFFFFu || hi != 0u || (fsize & 1u) != 0u || fsize < 66082u || fsize > 1048576u) {
+        CloseHandle(hf);
+        return 0u;
+    }
+    BYTE *buf = (BYTE *)VirtualAlloc(0, fsize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) {
+        CloseHandle(hf);
+        return 0u;
+    }
+    DWORD rd = 0u;
+    BOOL rok = ReadFile(hf, buf, fsize, &rd, 0);
+    CloseHandle(hf);
+    if (!rok || rd != fsize) {
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return 0u;
+    }
+
+    DWORD nw = fsize >> 1;
+    BOOL ok = 1u;
+    WORD hdr_sz = yl_rd_le16(buf + 0u);
+    WORD cp     = yl_rd_le16(buf + 2u);
+    WORD max_cs = yl_rd_le16(buf + 4u);
+    if (hdr_sz != 0x000Du || cp == 0u || (max_cs != 1u && max_cs != 2u)) ok = 0u;
+    if (expected_cp != 0u && cp != expected_cp) ok = 0u;
+    if (expected_max_cs != 0u && max_cs != expected_max_cs) ok = 0u;
+
+    if (ok) {
+        if (14u + 256u >= nw) {
+            ok = 0u;
+        } else {
+            DWORD wc_rel = (DWORD)yl_rd_le16(buf + 13u * 2u);
+            DWORD wc_pos = 13u + wc_rel;
+            DWORD glyph_words = (DWORD)yl_rd_le16(buf + (14u + 256u) * 2u);
+            if (glyph_words != 0u && glyph_words != 256u) ok = 0u;
+            DWORD dbcs_pos = 14u + 256u + 1u + glyph_words;
+            if (ok && (wc_rel == 0u || dbcs_pos >= wc_pos || wc_pos >= nw)) ok = 0u;
+            if (ok) {
+                DWORD num_ranges = (DWORD)yl_rd_le16(buf + dbcs_pos * 2u);
+                if (max_cs == 1u) {
+                    if (num_ranges != 0u || dbcs_pos + 1u != wc_pos) ok = 0u;
+                    if (ok && (nw - (wc_pos + 1u)) < 32768u) ok = 0u;
+                } else {
+                    /* DBCS must declare at least one lead-byte range and fit all 256-word subtables */
+                    BYTE lb0 = buf[7u * 2u];
+                    BYTE lb1 = buf[7u * 2u + 1u];
+                    if (num_ranges == 0u || lb0 == 0u || lb0 > lb1) ok = 0u;
+                    if (ok && dbcs_pos + 1u + 256u > wc_pos) ok = 0u;
+                    if (ok) {
+                        DWORD has_sub = 0u;
+                        for (DWORD lead = 0u; lead < 256u; ++lead) {
+                            DWORD d_off = (DWORD)yl_rd_le16(buf + (dbcs_pos + 1u + lead) * 2u);
+                            if (d_off != 0u) {
+                                has_sub = 1u;
+                                if (d_off < 256u || dbcs_pos + 1u + d_off + 256u > wc_pos) {
+                                    ok = 0u;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!has_sub) ok = 0u;
+                    }
+                    if (ok && (nw - (wc_pos + 1u)) < 65536u) ok = 0u;
+                }
+            }
+        }
+    }
+
+    VirtualFree(buf, 0u, MEM_RELEASE);
+    return ok;
+}
+
+static BOOL yl_verify_sort_nls_file(const WCHAR *path)
+{
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0u;
+    DWORD hi = 0u;
+    DWORD fsize = GetFileSize(hf, &hi);
+    BYTE hdr[8];
+    DWORD rd = 0u;
+    BOOL rok = 0u;
+    if (fsize != 0xFFFFFFFFu && hi == 0u && (fsize & 3u) == 0u && fsize >= 8192u && fsize <= 1048576u) {
+        rok = ReadFile(hf, hdr, 8u, &rd, 0);
+    }
+    CloseHandle(hf);
+    if (!rok || rd != 8u) return 0u;
+    return (yl_rd_le16(hdr) == 0x51C7u) ? 1u : 0u;
+}
+
+static BOOL yl_verify_lang_nls_file(const WCHAR *path)
+{
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0u;
+    DWORD hi = 0u;
+    DWORD fsize = GetFileSize(hf, &hi);
+    BYTE hdr[8];
+    DWORD rd = 0u;
+    BOOL rok = 0u;
+    if (fsize != 0xFFFFFFFFu && hi == 0u && (fsize & 1u) == 0u && fsize >= 1024u && fsize <= 1048576u) {
+        rok = ReadFile(hf, hdr, 8u, &rd, 0);
+    }
+    CloseHandle(hf);
+    if (!rok || rd != 8u) return 0u;
+    return (yl_rd_le16(hdr) == 0x0001u) ? 1u : 0u;
+}
+
+static BOOL yl_prepare_cp_nls(const char *pkg_name, const WCHAR *dst_path, WORD expected_cp, WORD expected_max_cs)
+{
+    INT idx = find_pkg_entry(pkg_name);
+    if (idx >= 0) {
+        const YLPK_ENTRY_V2 *e = &g_pk_entries[(DWORD)idx];
+        if (file_matches_crc(dst_path, e->raw_size, e->crc32) &&
+            yl_verify_cp_nls_file(dst_path, expected_cp, expected_max_cs)) {
+            return 1u;
+        }
+    }
+    if (yl_verify_cp_nls_file(dst_path, expected_cp, expected_max_cs)) {
+        return 1u;
+    }
+    if (!extract_pkg_file(pkg_name, dst_path)) {
+        return 0u;
+    }
+    return yl_verify_cp_nls_file(dst_path, expected_cp, expected_max_cs);
+}
+
+static BOOL yl_prepare_sort_nls(const char *pkg_name, const WCHAR *dst_path)
+{
+    INT idx = find_pkg_entry(pkg_name);
+    if (idx >= 0) {
+        const YLPK_ENTRY_V2 *e = &g_pk_entries[(DWORD)idx];
+        if (file_matches_crc(dst_path, e->raw_size, e->crc32) &&
+            yl_verify_sort_nls_file(dst_path)) {
+            return 1u;
+        }
+    }
+    if (yl_verify_sort_nls_file(dst_path)) {
+        return 1u;
+    }
+    if (idx < 0) {
+        return 1u; /* optional sort table when not bundled and not present */
+    }
+    if (!extract_pkg_file(pkg_name, dst_path)) {
+        return 0u;
+    }
+    return yl_verify_sort_nls_file(dst_path);
+}
+
+static BOOL yl_reg_read_sz_checked(HKEY hk, const WCHAR *val_name, WCHAR *out_w, DWORD cch_max)
+{
+    if (!hk || !val_name || !out_w || cch_max < 2u) return 0u;
+    DWORD typ = 0u, cb = cch_max * 2u;
+    LONG rc = RegQueryValueExW(hk, val_name, 0, &typ, (BYTE *)out_w, &cb);
+    if (rc != 0 || typ != REG_SZ || cb < 2u || (cb & 1u) != 0u || cb > cch_max * 2u) return 0u;
+    DWORD wlen = cb >> 1;
+    if (wlen == cch_max && out_w[wlen - 1u] != 0u) return 0u;
+    out_w[(wlen < cch_max) ? wlen : (cch_max - 1u)] = 0u;
+    return (out_w[0] != 0u) ? 1u : 0u;
+}
+
+static BOOL yl_verify_reg_cp_mapping(HKEY hk_cp, const WCHAR *cp_str, WORD expected_max_cs, BOOL require_disk_file)
+{
+    WORD cp_num = yl_parse_cp_str_w(cp_str);
+    if (cp_num == 0u) return 0u;
+    WCHAR nls_leaf[128];
+    if (!yl_reg_read_sz_checked(hk_cp, cp_str, nls_leaf, 128u)) return 0u;
+    if (g_win_dir[0] == 0u) return require_disk_file ? 0u : 1u;
+    WCHAR sys_rel[192], nls_path[260];
+    yl_wcpy(sys_rel, u"System32\\", 192u);
+    yl_wcat(sys_rel, nls_leaf, 192u);
+    build_path2(nls_path, g_win_dir, sys_rel);
+    if (!require_disk_file && !file_exists_w(nls_path)) {
+        WCHAR ntos_path[260];
+        build_path2(ntos_path, g_win_dir, u"System32\\ntoskrnl.exe");
+        if (!file_exists_w(ntos_path)) return 1u; /* synthetic host registry mock without System32 OS tree */
+    }
+    return yl_verify_cp_nls_file(nls_path, cp_num, expected_max_cs);
+}
+
+static BOOL yl_verify_reg_lang_mapping(HKEY hk_lg, const WCHAR *lang_str)
+{
+    if (!lang_str || lang_str[0] == 0u) return 0u;
+    WCHAR nls_leaf[128];
+    if (!yl_reg_read_sz_checked(hk_lg, lang_str, nls_leaf, 128u)) return 0u;
+    if (g_win_dir[0] == 0u) return 1u;
+    WCHAR sys_rel[192], nls_path[260];
+    yl_wcpy(sys_rel, u"System32\\", 192u);
+    yl_wcat(sys_rel, nls_leaf, 192u);
+    build_path2(nls_path, g_win_dir, sys_rel);
+    if (!file_exists_w(nls_path)) {
+        WCHAR ntos_path[260];
+        build_path2(ntos_path, g_win_dir, u"System32\\ntoskrnl.exe");
+        if (!file_exists_w(ntos_path)) return 1u;
+    }
+    return yl_verify_lang_nls_file(nls_path);
+}
+
+static BOOL yl_reg_backup_val_ex(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_src, const WCHAR *src_name, BOOL *out_created)
+{
+    if (out_created) *out_created = 0u;
     WCHAR k_ex[64], k_ty[64];
     yl_wcpy(k_ex, bk_name, 52u); yl_wcat_ascii(k_ex, "_Existed", 64u);
     yl_wcpy(k_ty, bk_name, 52u); yl_wcat_ascii(k_ty, "_Type", 64u);
@@ -1413,7 +1634,7 @@ static BOOL yl_reg_backup_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_src, con
     if (qrc != 2 /* ERROR_FILE_NOT_FOUND */) {
         return 0u; /* refuse to overwrite or proceed on access/buffer error */
     }
-    BYTE buf[260];
+    BYTE buf[540];
     DWORD typ = 0u, cb = sizeof(buf);
     LONG rc = RegQueryValueExW(hk_src, src_name, 0, &typ, buf, &cb);
     if (rc == 0 && cb <= sizeof(buf)) {
@@ -1421,17 +1642,62 @@ static BOOL yl_reg_backup_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_src, con
         if (RegSetValueExW(hk_bk, bk_name, 0u, typ, buf, cb) != 0) return 0u;
         if (RegSetValueExW(hk_bk, k_ty, 0u, 4u, (const BYTE *)&typ, 4u) != 0) return 0u;
         if (RegSetValueExW(hk_bk, k_ex, 0u, 4u, (const BYTE *)&one, 4u) != 0) return 0u;
+        if (out_created) *out_created = 1u;
         return 1u;
     }
     if (rc == 2 /* ERROR_FILE_NOT_FOUND */) {
         DWORD zero = 0u;
-        return (RegSetValueExW(hk_bk, k_ex, 0u, 4u, (const BYTE *)&zero, 4u) == 0) ? 1u : 0u;
+        if (RegSetValueExW(hk_bk, k_ex, 0u, 4u, (const BYTE *)&zero, 4u) != 0) return 0u;
+        if (out_created) *out_created = 1u;
+        return 1u;
     }
     /* ZH-R1: ERROR_MORE_DATA (234), ERROR_ACCESS_DENIED (5), etc. MUST fail backup — never treat as absent! */
     return 0u;
 }
 
-static BOOL yl_reg_restore_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_dst, const WCHAR *dst_name)
+static BOOL yl_reg_consume_backup_val(HKEY hk_bk, const WCHAR *bk_name)
+{
+    WCHAR k_ex[64], k_ty[64];
+    yl_wcpy(k_ex, bk_name, 52u); yl_wcat_ascii(k_ex, "_Existed", 64u);
+    yl_wcpy(k_ty, bk_name, 52u); yl_wcat_ascii(k_ty, "_Type", 64u);
+    BOOL ok = 1u;
+    if (!reg_del_val_ok(hk_bk, k_ex)) ok = 0u;
+    if (!reg_del_val_ok(hk_bk, k_ty)) ok = 0u;
+    if (!reg_del_val_ok(hk_bk, bk_name)) ok = 0u;
+    return ok;
+}
+
+/* Peek backed-up string metadata without modifying destination or consuming backup */
+static BOOL yl_reg_peek_backup_sz(HKEY hk_bk, const WCHAR *bk_name, BOOL *out_present, BOOL *out_existed,
+                                  WCHAR *out_sz, DWORD cch_max)
+{
+    *out_present = 0u;
+    *out_existed = 0u;
+    if (out_sz && cch_max > 0u) out_sz[0] = 0u;
+
+    WCHAR k_ex[64], k_ty[64];
+    yl_wcpy(k_ex, bk_name, 52u); yl_wcat_ascii(k_ex, "_Existed", 64u);
+    yl_wcpy(k_ty, bk_name, 52u); yl_wcat_ascii(k_ty, "_Type", 64u);
+
+    DWORD existed = 0u, ftyp = 0u, fcb = 4u;
+    LONG qrc = RegQueryValueExW(hk_bk, k_ex, 0, &ftyp, (BYTE *)&existed, &fcb);
+    if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u;
+    if (qrc != 0 || ftyp != 4u || fcb != 4u) return 0u;
+
+    *out_present = 1u;
+    *out_existed = (existed != 0u) ? 1u : 0u;
+    if (existed == 0u) return 1u;
+
+    DWORD typ = 0u, tcb = 4u;
+    if (RegQueryValueExW(hk_bk, k_ty, 0, &ftyp, (BYTE *)&typ, &tcb) != 0 ||
+        ftyp != 4u || tcb != 4u || typ != REG_SZ)
+        return 0u;
+    if (!out_sz || cch_max < 2u) return 1u;
+    return yl_reg_read_sz_checked(hk_bk, bk_name, out_sz, cch_max);
+}
+
+/* Phase 1/2 restore helper: writes/deletes target AND reads back to verify, WITHOUT consuming backup markers */
+static BOOL yl_reg_apply_restore_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_dst, const WCHAR *dst_name)
 {
     extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
     WCHAR k_ex[64], k_ty[64];
@@ -1443,23 +1709,105 @@ static BOOL yl_reg_restore_val(HKEY hk_bk, const WCHAR *bk_name, HKEY hk_dst, co
     if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u; /* not backed up */
     if (qrc != 0 || ftyp != 4u || fcb != 4u) return 0u;
 
-    BOOL ok = 0u;
     if (existed == 0u) {
         LONG rc = RegDeleteValueW(hk_dst, dst_name);
-        ok = (rc == 0 || rc == 2) ? 1u : 0u;
-    } else {
-        BYTE buf[260];
-        DWORD typ = 0u, tcb = 4u, vtyp = 0u, vcb = sizeof(buf);
-        if (RegQueryValueExW(hk_bk, k_ty, 0, &ftyp, (BYTE *)&typ, &tcb) == 0 &&
-            RegQueryValueExW(hk_bk, bk_name, 0, &vtyp, buf, &vcb) == 0) {
-            ok = (RegSetValueExW(hk_dst, dst_name, 0u, typ, buf, vcb) == 0) ? 1u : 0u;
-        }
+        if (rc != 0 && rc != 2) return 0u;
+        DWORD ctyp = 0u, ccb = 0u;
+        LONG vrc = RegQueryValueExW(hk_dst, dst_name, 0, &ctyp, 0, &ccb);
+        return (vrc == 2 /* ERROR_FILE_NOT_FOUND */) ? 1u : 0u;
     }
-    if (ok) {
-        /* Clear consumed backup markers so a future install cycle captures fresh originals */
-        (void)RegDeleteValueW(hk_bk, k_ex);
-        (void)RegDeleteValueW(hk_bk, k_ty);
-        (void)RegDeleteValueW(hk_bk, bk_name);
+
+    BYTE buf[540], chk[540];
+    DWORD typ = 0u, tcb = 4u, vtyp = 0u, vcb = sizeof(buf);
+    if (RegQueryValueExW(hk_bk, k_ty, 0, &ftyp, (BYTE *)&typ, &tcb) != 0 || ftyp != 4u || tcb != 4u)
+        return 0u;
+    if (RegQueryValueExW(hk_bk, bk_name, 0, &vtyp, buf, &vcb) != 0 || vcb > sizeof(buf))
+        return 0u;
+    if (RegSetValueExW(hk_dst, dst_name, 0u, typ, buf, vcb) != 0)
+        return 0u;
+    DWORD rtyp = 0u, rcb = sizeof(chk);
+    if (RegQueryValueExW(hk_dst, dst_name, 0, &rtyp, chk, &rcb) != 0 || rtyp != typ || rcb != vcb)
+        return 0u;
+    for (DWORD i = 0u; i < vcb; ++i) {
+        if (chk[i] != buf[i]) return 0u;
+    }
+    return 1u;
+}
+
+typedef struct {
+    HKEY         hk;
+    const WCHAR *val_name;
+    BOOL         captured;
+    BOOL         existed;
+    BOOL         touched;
+    DWORD        typ;
+    DWORD        cb;
+    BYTE         data[540];
+} YL_REG_TX_SLOT;
+
+static BOOL yl_tx_capture(YL_REG_TX_SLOT *s, HKEY hk, const WCHAR *val_name)
+{
+    yl_zero(s, sizeof(*s));
+    s->hk = hk;
+    s->val_name = val_name;
+    if (!hk) return 1u;
+    DWORD typ = 0u, cb = sizeof(s->data);
+    LONG rc = RegQueryValueExW(hk, val_name, 0, &typ, s->data, &cb);
+    if (rc == 0 && cb <= sizeof(s->data)) {
+        s->captured = 1u;
+        s->existed  = 1u;
+        s->typ      = typ;
+        s->cb       = cb;
+        return 1u;
+    }
+    if (rc == 2 /* ERROR_FILE_NOT_FOUND */) {
+        s->captured = 1u;
+        s->existed  = 0u;
+        return 1u;
+    }
+    return 0u;
+}
+
+static BOOL yl_tx_set_sz(YL_REG_TX_SLOT *s, const WCHAR *val)
+{
+    if (!s || !s->hk || !s->captured) return 0u;
+    s->touched = 1u;
+    if (!reg_set_sz(s->hk, s->val_name, val)) return 0u;
+    WCHAR chk[270];
+    return (yl_reg_read_sz_checked(s->hk, s->val_name, chk, 270u) && yl_weq_ci(chk, val)) ? 1u : 0u;
+}
+
+static BOOL yl_tx_set_dword(YL_REG_TX_SLOT *s, DWORD v)
+{
+    if (!s || !s->hk || !s->captured) return 0u;
+    s->touched = 1u;
+    if (!reg_set_dword(s->hk, s->val_name, v)) return 0u;
+    DWORD rd = 0u, rtyp = 0u, rcb = 4u;
+    return (RegQueryValueExW(s->hk, s->val_name, 0, &rtyp, (BYTE *)&rd, &rcb) == 0 &&
+            rtyp == REG_DWORD && rcb == 4u && rd == v) ? 1u : 0u;
+}
+
+static BOOL yl_tx_del(YL_REG_TX_SLOT *s)
+{
+    if (!s || !s->hk || !s->captured) return 1u;
+    if (!s->existed) return 1u;
+    s->touched = 1u;
+    return reg_del_val_ok(s->hk, s->val_name);
+}
+
+static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
+{
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    BOOL ok = 1u;
+    for (DWORD rev = count; rev > 0u; --rev) {
+        YL_REG_TX_SLOT *s = &slots[rev - 1u];
+        if (!s->touched || !s->hk || !s->captured) continue;
+        if (s->existed) {
+            if (RegSetValueExW(s->hk, s->val_name, 0u, s->typ, s->data, s->cb) != 0) ok = 0u;
+        } else {
+            LONG rc = RegDeleteValueW(s->hk, s->val_name);
+            if (rc != 0 && rc != 2) ok = 0u;
+        }
     }
     return ok;
 }
@@ -1478,9 +1826,10 @@ static BOOL step_install_chinese_display(void)
     build_path2(f_prc,     g_win_dir, u"System32\\prc.nls");
     build_path2(f_prcp,    g_win_dir, u"System32\\prcp.nls");
 
-    BOOL ok_s1 = 0u, ok_s2 = 0u, ok_nls = 0u, ok_extra_nls = 1u;
+    if (!dir_ok) return 0u;
 
-    /* Extract SIMSUN + reconstruct NSIMSUN in a single shared pass */
+    BOOL ok_s1 = 0u, ok_s2 = 0u;
+    /* Stage 1a: Extract & CRC-verify SIMSUN + NSIMSUN before touching any registry keys */
     INT i_s1 = find_pkg_entry("SIMSUN.TTF");
     INT i_s2 = find_pkg_entry("NSIMSUN.TTF");
     if (i_s1 >= 0 && i_s2 >= 0) {
@@ -1508,147 +1857,188 @@ static BOOL step_install_chinese_display(void)
             }
         }
     } else {
-        ok_s1 = extract_pkg_file("SIMSUN.TTF", f_simsun);
-        ok_s2 = extract_pkg_file("NSIMSUN.TTF", f_nsimsun);
+        ok_s1 = extract_pkg_file("SIMSUN.TTF", f_simsun) && file_nonempty_w(f_simsun);
+        ok_s2 = extract_pkg_file("NSIMSUN.TTF", f_nsimsun) && file_nonempty_w(f_nsimsun);
     }
 
-    /* Preserve any pre-existing non-empty NLS files; otherwise install verified Simplified Chinese NLS tables */
-    if (file_nonempty_w(f_nls)) {
-        ok_nls = 1u;
-    } else {
-        ok_nls = extract_pkg_file("C_936.NLS", f_nls) && file_nonempty_w(f_nls);
+    /* Stage 1b: Structural + CRC/bounds verification & self-repair of NLS tables (ZH-R1) */
+    BOOL ok_nls = yl_prepare_cp_nls("C_936.NLS", f_nls, 936u, 2u);
+    BOOL ok_mac = 1u;
+    BOOL have_mac_nls = 0u;
+    if (find_pkg_entry("C_10008.NLS") >= 0 || file_exists_w(f_nls_mac)) {
+        ok_mac = yl_prepare_cp_nls("C_10008.NLS", f_nls_mac, 10008u, 2u);
+        have_mac_nls = ok_mac;
     }
-    if (!file_nonempty_w(f_nls_mac) && find_pkg_entry("C_10008.NLS") >= 0) {
-        if (!extract_pkg_file("C_10008.NLS", f_nls_mac) || !file_nonempty_w(f_nls_mac)) ok_extra_nls = 0u;
-    }
-    if (!file_nonempty_w(f_prc) && find_pkg_entry("PRC.NLS") >= 0) {
-        if (!extract_pkg_file("PRC.NLS", f_prc) || !file_nonempty_w(f_prc)) ok_extra_nls = 0u;
-    }
-    if (!file_nonempty_w(f_prcp) && find_pkg_entry("PRCP.NLS") >= 0) {
-        if (!extract_pkg_file("PRCP.NLS", f_prcp) || !file_nonempty_w(f_prcp)) ok_extra_nls = 0u;
-    }
+    BOOL ok_extra_nls = ok_mac &&
+                        yl_prepare_sort_nls("PRC.NLS", f_prc) &&
+                        yl_prepare_sort_nls("PRCP.NLS", f_prcp);
 
-    /* Deploy native MIPS Smart Pinyin IME (YLIME.EXE + YLIMEHK.DLL) when bundled.
-     * ZH-R4: write quoted path under HKCU\...\Run (user-controllable, space-safe). */
-    BOOL ime_ok = 1u;
-    if (find_pkg_entry("YLIME.EXE") >= 0 && find_pkg_entry("YLIMEHK.DLL") >= 0) {
-        WCHAR d_ime_exe[260], d_ime_dll[260], d_ime_quoted[268];
-        build_path2(d_ime_exe, g_win_dir, u"System32\\YLIME.EXE");
-        build_path2(d_ime_dll, g_win_dir, u"System32\\YLIMEHK.DLL");
-        if (!extract_pkg_file("YLIMEHK.DLL", d_ime_dll) || !file_nonempty_w(d_ime_dll)) ime_ok = 0u;
-        if (!extract_pkg_file("YLIME.EXE", d_ime_exe) || !file_nonempty_w(d_ime_exe)) ime_ok = 0u;
-        if (ime_ok) {
-            d_ime_quoted[0] = '"'; d_ime_quoted[1] = 0u;
-            yl_wcat(d_ime_quoted, d_ime_exe, 266u);
-            yl_wcat_ascii(d_ime_quoted, "\"", 268u);
-            HKEY hk_run = 0;
-            DWORD disp_run = 0u;
-            if (RegCreateKeyExW(HKEY_CURRENT_USER,
-                                u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                                0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_run, &disp_run) == 0 && hk_run) {
-                if (!reg_set_sz(hk_run, u"Yeeloong8089B_PinyinIME", d_ime_quoted)) ime_ok = 0u;
-                RegCloseKey(hk_run);
-            } else {
-                ime_ok = 0u;
-            }
-            /* Clean any legacy unquoted HKLM\...\Run entry */
-            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                              u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-                              0u, KEY_ALL_ACCESS, &hk_run) == 0 && hk_run) {
-                extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
-                (void)RegDeleteValueW(hk_run, u"Yeeloong8089B_PinyinIME");
-                RegCloseKey(hk_run);
-            }
+    /* Verify l_intl.nls if present on disk (or on live NT4 tree) */
+    BOOL ok_lintl = 1u;
+    if (g_win_dir[0] != 0u) {
+        WCHAR f_lintl[260], f_ntos[260];
+        build_path2(f_lintl, g_win_dir, u"System32\\l_intl.nls");
+        build_path2(f_ntos,  g_win_dir, u"System32\\ntoskrnl.exe");
+        if (file_exists_w(f_lintl) || file_exists_w(f_ntos)) {
+            ok_lintl = yl_verify_lang_nls_file(f_lintl);
         }
     }
 
-    BOOL reg_ok = 1u;
-    DWORD disp = 0u;
+    /* Stage 1c: Extract & verify YLIME binaries ONLY (defer HKCU\Run write until Stage 3 commit!) */
+    BOOL has_ime_pkg = (find_pkg_entry("YLIME.EXE") >= 0 && find_pkg_entry("YLIMEHK.DLL") >= 0) ? 1u : 0u;
+    BOOL ime_files_ok = 1u;
+    WCHAR d_ime_exe[260], d_ime_dll[260], d_ime_quoted[268];
+    d_ime_quoted[0] = 0u;
+    if (has_ime_pkg) {
+        build_path2(d_ime_exe, g_win_dir, u"System32\\YLIME.EXE");
+        build_path2(d_ime_dll, g_win_dir, u"System32\\YLIMEHK.DLL");
+        if (!extract_pkg_file("YLIMEHK.DLL", d_ime_dll) || !file_nonempty_w(d_ime_dll)) ime_files_ok = 0u;
+        if (!extract_pkg_file("YLIME.EXE", d_ime_exe) || !file_nonempty_w(d_ime_exe)) ime_files_ok = 0u;
+        if (ime_files_ok) {
+            d_ime_quoted[0] = '"'; d_ime_quoted[1] = 0u;
+            yl_wcat(d_ime_quoted, d_ime_exe, 266u);
+            yl_wcat_ascii(d_ime_quoted, "\"", 268u);
+        }
+    }
 
-    /* ZH-R1: Gate ALL machine & user registry commits behind verified C_936.NLS +
-     * separate HKLM (ZhLocaleBackup) and HKCU (ZhUserBackup) backups. Roll back on partial failure! */
+    /* Gate ALL registry mutations behind complete, verified font + NLS + IME file payloads */
+    if (!ok_s1 || !ok_s2 || !ok_nls || !ok_extra_nls || !ok_lintl || !ime_files_ok) {
+        return 0u;
+    }
+
+    static const WCHAR * const k_bk_m_names[15] = {
+        u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
+        u"CP936", u"CP10008", u"ACP", u"OEMCP",
+        u"Lang0804", u"Lang1004", u"LangDefault",
+        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2"
+    };
+    static const WCHAR * const k_bk_u_names[10] = {
+        u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
+        u"ConCP", u"ConFace", u"IeProp", u"IeFixed", u"IeScript", u"ImeRun"
+    };
+
+    DWORD created_m_mask = 0u, created_u_mask = 0u;
+    BOOL reg_ok = 0u;
+    DWORD disp = 0u, disp_bk = 0u;
     HKEY hk_bk_m = 0, hk_bk_u = 0;
-    DWORD disp_bk = 0u;
-    BOOL bk_ok = 0u;
-    if (ok_nls && file_nonempty_w(f_nls) &&
-        RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_bk_m, &disp_bk) == 0 && hk_bk_m &&
         RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\ZhUserBackup",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_bk_u, &disp_bk) == 0 && hk_bk_u) {
-        bk_ok = 1u;
-    }
-
-    if (bk_ok) {
-        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_cu_int = 0, hk_fs = 0, hk_np = 0, hk_con = 0, hk_ie = 0;
+        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_cu_int = 0, hk_fs = 0;
+        HKEY hk_np = 0, hk_con = 0, hk_ie = 0, hk_run_cu = 0, hk_run_lm = 0;
         BOOL prep_ok = 1u;
+
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_fnt, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_cp, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_lg, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_lc, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Control Panel\\International", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_cu_int, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_fs, &disp) != 0) prep_ok = 0u;
+        if (has_ime_pkg) {
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_run_cu, &disp) != 0) prep_ok = 0u;
+            (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run_lm);
+        }
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Notepad", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_np, &disp);
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Console", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_con, &disp);
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ie, &disp);
 
-        /* Step 1: Backup ALL machine values to HKLM\ZhLocaleBackup and ALL user values to HKCU\ZhUserBackup */
-        if (prep_ok) {
-            if (!yl_reg_backup_val(hk_bk_m, u"FontSimSun", hk_fnt, u"SimSun (TrueType)")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"FontNSimSun", hk_fnt, u"NSimSun (TrueType)")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"CP936", hk_cp, u"936")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"CP10008", hk_cp, u"10008")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"ACP", hk_cp, u"ACP")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"OEMCP", hk_cp, u"OEMCP")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"Lang0804", hk_lg, u"0804")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"Lang1004", hk_lg, u"1004")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"LangDefault", hk_lg, u"Default")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"Loc0804", hk_lc, u"00000804")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"Loc1004", hk_lc, u"00001004")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"MsShellDlg", hk_fs, u"MS Shell Dlg")) prep_ok = 0u;
-            if (!yl_reg_backup_val(hk_bk_m, u"MsShellDlg2", hk_fs, u"MS Shell Dlg 2")) prep_ok = 0u;
+        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 26u * sizeof(YL_REG_TX_SLOT),
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!tx) prep_ok = 0u;
 
-            if (!yl_reg_backup_val(hk_bk_u, u"CuLocale", hk_cu_int, u"Locale")) prep_ok = 0u;
-            if (hk_np) {
-                if (!yl_reg_backup_val(hk_bk_u, u"NpFace", hk_np, u"lfFaceName")) prep_ok = 0u;
-                if (!yl_reg_backup_val(hk_bk_u, u"NpCharset", hk_np, u"lfCharSet")) prep_ok = 0u;
-                if (!yl_reg_backup_val(hk_bk_u, u"NpPtSize", hk_np, u"iPointSize")) prep_ok = 0u;
+        /* Stage 2: Backup ALL machine & user values + capture pre-run transaction snapshots */
+        if (prep_ok) {
+            HKEY m_src_hks[15] = {
+                hk_fnt, hk_fnt, hk_fnt, hk_fnt,
+                hk_cp, hk_cp, hk_cp, hk_cp,
+                hk_lg, hk_lg, hk_lg,
+                hk_lc, hk_lc, hk_fs, hk_fs
+            };
+            static const WCHAR * const k_m_src_vals[15] = {
+                u"SimSun (TrueType)", u"NSimSun (TrueType)",
+                u"Yeeloong 8089B SimSun (TrueType)", u"Yeeloong 8089B NSimSun (TrueType)",
+                u"936", u"10008", u"ACP", u"OEMCP",
+                u"0804", u"1004", u"Default",
+                u"00000804", u"00001004", u"MS Shell Dlg", u"MS Shell Dlg 2"
+            };
+            for (DWORD i = 0u; i < 15u; ++i) {
+                BOOL cr = 0u;
+                if (!yl_reg_backup_val_ex(hk_bk_m, k_bk_m_names[i], m_src_hks[i], k_m_src_vals[i], &cr)) {
+                    prep_ok = 0u;
+                    break;
+                }
+                if (cr) created_m_mask |= (1u << i);
+                if (!yl_tx_capture(&tx[i], m_src_hks[i], k_m_src_vals[i])) {
+                    prep_ok = 0u;
+                    break;
+                }
             }
-            if (hk_con) {
-                if (!yl_reg_backup_val(hk_bk_u, u"ConCP", hk_con, u"CodePage")) prep_ok = 0u;
-                if (!yl_reg_backup_val(hk_bk_u, u"ConFace", hk_con, u"FaceName")) prep_ok = 0u;
+
+            HKEY u_src_hks[10] = {
+                hk_cu_int, hk_np, hk_np, hk_np,
+                hk_con, hk_con, hk_ie, hk_ie, hk_ie, hk_run_cu
+            };
+            static const WCHAR * const k_u_src_vals[10] = {
+                u"Locale", u"lfFaceName", u"lfCharSet", u"iPointSize",
+                u"CodePage", u"FaceName", u"IEPropFontName", u"IEFixedFontName", u"Script",
+                u"Yeeloong8089B_PinyinIME"
+            };
+            for (DWORD i = 0u; prep_ok && i < 10u; ++i) {
+                if (u_src_hks[i]) {
+                    BOOL cr = 0u;
+                    if (!yl_reg_backup_val_ex(hk_bk_u, k_bk_u_names[i], u_src_hks[i], k_u_src_vals[i], &cr)) {
+                        prep_ok = 0u;
+                        break;
+                    }
+                    if (cr) created_u_mask |= (1u << i);
+                }
+                if (!yl_tx_capture(&tx[15u + i], u_src_hks[i], k_u_src_vals[i])) {
+                    prep_ok = 0u;
+                    break;
+                }
             }
-            if (hk_ie) {
-                if (!yl_reg_backup_val(hk_bk_u, u"IeProp", hk_ie, u"IEPropFontName")) prep_ok = 0u;
-                if (!yl_reg_backup_val(hk_bk_u, u"IeFixed", hk_ie, u"IEFixedFontName")) prep_ok = 0u;
-                if (!yl_reg_backup_val(hk_bk_u, u"IeScript", hk_ie, u"Script")) prep_ok = 0u;
+            if (prep_ok && !yl_tx_capture(&tx[25u], hk_run_lm, u"Yeeloong8089B_PinyinIME")) {
+                prep_ok = 0u;
             }
-            if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0 || RegFlushKey(HKEY_CURRENT_USER) != 0) prep_ok = 0u;
+            if (prep_ok && (RegFlushKey(HKEY_LOCAL_MACHINE) != 0 || RegFlushKey(HKEY_CURRENT_USER) != 0)) {
+                prep_ok = 0u;
+            }
         }
 
-        /* Step 2: Commit fonts + CodePage 936 mapping FIRST; only commit ACP/OEMCP/Default
-         * when 936 mapping succeeded. Roll back on ANY partial write failure! */
+        /* Stage 3: Commit mappings FIRST, re-verify live target NLS mapping, then switch ACP/OEMCP/Default.
+         * On any failure, roll back ONLY values touched in this run (preserving prior active installs!). */
         if (prep_ok) {
             BOOL commit_ok = 1u;
-            if (!reg_set_sz(hk_fnt, u"SimSun (TrueType)", u"YLCHS01.TTF")) commit_ok = 0u;
-            if (!reg_set_sz(hk_fnt, u"NSimSun (TrueType)", u"YLCHS02.TTF")) commit_ok = 0u;
-            if (!reg_set_sz(hk_fnt, u"Yeeloong 8089B SimSun (TrueType)", u"YLCHS01.TTF")) commit_ok = 0u;
-            if (!reg_set_sz(hk_fnt, u"Yeeloong 8089B NSimSun (TrueType)", u"YLCHS02.TTF")) commit_ok = 0u;
+            if (!yl_tx_set_sz(&tx[0], u"YLCHS01.TTF")) commit_ok = 0u;
+            if (commit_ok && !yl_tx_set_sz(&tx[1], u"YLCHS02.TTF")) commit_ok = 0u;
+            if (commit_ok && !yl_tx_set_sz(&tx[2], u"YLCHS01.TTF")) commit_ok = 0u;
+            if (commit_ok && !yl_tx_set_sz(&tx[3], u"YLCHS02.TTF")) commit_ok = 0u;
 
-            if (commit_ok && !reg_set_sz(hk_cp, u"936", u"c_936.nls")) commit_ok = 0u;
-            if (commit_ok && file_nonempty_w(f_nls_mac)) {
-                if (!reg_set_sz(hk_cp, u"10008", u"c_10008.nls")) commit_ok = 0u;
+            if (commit_ok && !yl_tx_set_sz(&tx[4], u"c_936.nls")) commit_ok = 0u;
+            if (commit_ok && !yl_verify_reg_cp_mapping(hk_cp, u"936", 2u, 1u)) commit_ok = 0u;
+
+            if (commit_ok && have_mac_nls) {
+                if (!yl_tx_set_sz(&tx[5], u"c_10008.nls")) commit_ok = 0u;
+                if (commit_ok && !yl_verify_reg_cp_mapping(hk_cp, u"10008", 2u, 1u)) commit_ok = 0u;
             }
             if (commit_ok) {
-                if (!reg_set_sz(hk_cp, u"ACP", u"936")) commit_ok = 0u;
-                if (!reg_set_sz(hk_cp, u"OEMCP", u"936")) commit_ok = 0u;
-                if (!reg_set_sz(hk_lg, u"0804", u"l_intl.nls")) commit_ok = 0u;
-                if (!reg_set_sz(hk_lg, u"1004", u"l_intl.nls")) commit_ok = 0u;
-                if (!reg_set_sz(hk_lg, u"Default", u"0804")) commit_ok = 0u;
-                if (!reg_set_sz(hk_lc, u"00000804", u"1")) commit_ok = 0u;
-                if (!reg_set_sz(hk_lc, u"00001004", u"1")) commit_ok = 0u;
-                if (!reg_set_sz(hk_cu_int, u"Locale", u"00000804")) commit_ok = 0u;
-                if (!reg_set_sz(hk_fs, u"MS Shell Dlg", u"SimSun")) commit_ok = 0u;
-                if (!reg_set_sz(hk_fs, u"MS Shell Dlg 2", u"SimSun")) commit_ok = 0u;
+                if (!yl_tx_set_sz(&tx[8], u"l_intl.nls")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[9], u"l_intl.nls")) commit_ok = 0u;
+                if (commit_ok && !yl_verify_reg_lang_mapping(hk_lg, u"0804")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[6], u"936")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[7], u"936")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[10], u"0804")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[11], u"1")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[12], u"1")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[15], u"00000804")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[13], u"SimSun")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[14], u"SimSun")) commit_ok = 0u;
+            }
+            if (commit_ok && has_ime_pkg && hk_run_cu) {
+                if (!yl_tx_set_sz(&tx[24], d_ime_quoted)) commit_ok = 0u;
+                if (commit_ok && hk_run_lm) (void)yl_tx_del(&tx[25]);
             }
             if (commit_ok && hk_np) {
                 WCHAR cur_face[64];
@@ -1660,27 +2050,44 @@ static BOOL step_install_chinese_display(void)
                         set_np = 0u;
                 }
                 if (set_np) {
-                    (void)reg_set_sz(hk_np, u"lfFaceName", u"NSimSun");
-                    (void)reg_set_dword(hk_np, u"lfCharSet", 134u);
-                    (void)reg_set_dword(hk_np, u"iPointSize", 100u);
+                    if (!yl_tx_set_sz(&tx[16], u"NSimSun")) commit_ok = 0u;
+                    if (commit_ok && !yl_tx_set_dword(&tx[17], 134u)) commit_ok = 0u;
+                    if (commit_ok && !yl_tx_set_dword(&tx[18], 100u)) commit_ok = 0u;
                 }
             }
             if (commit_ok && hk_con) {
-                (void)reg_set_dword(hk_con, u"CodePage", 936u);
-                (void)reg_set_sz(hk_con, u"FaceName", u"NSimSun");
+                if (!yl_tx_set_dword(&tx[19], 936u)) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[20], u"NSimSun")) commit_ok = 0u;
             }
             if (commit_ok && hk_ie) {
-                (void)reg_set_sz(hk_ie, u"IEPropFontName", u"SimSun");
-                (void)reg_set_sz(hk_ie, u"IEFixedFontName", u"NSimSun");
-                (void)reg_set_sz(hk_ie, u"Script", u"Simplified Chinese");
+                if (!yl_tx_set_sz(&tx[21], u"SimSun")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[22], u"NSimSun")) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[23], u"Simplified Chinese")) commit_ok = 0u;
             }
-            if (!commit_ok) {
-                reg_ok = 0u;
+            if (commit_ok && (RegFlushKey(HKEY_LOCAL_MACHINE) != 0 || RegFlushKey(HKEY_CURRENT_USER) != 0)) {
+                commit_ok = 0u;
             }
-        } else {
-            reg_ok = 0u;
+
+            if (commit_ok) {
+                reg_ok = 1u;
+            } else {
+                if (!yl_tx_rollback(tx, 26u)) g_rollback_failed = 1u;
+            }
         }
 
+        if (!reg_ok) {
+            /* Clean ONLY backup markers newly created during this failed run */
+            for (DWORD i = 0u; i < 15u; ++i) {
+                if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
+            }
+            for (DWORD i = 0u; i < 10u; ++i) {
+                if (created_u_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_u, k_bk_u_names[i]);
+            }
+            (void)RegFlushKey(HKEY_LOCAL_MACHINE);
+            (void)RegFlushKey(HKEY_CURRENT_USER);
+        }
+
+        if (tx) VirtualFree(tx, 0u, MEM_RELEASE);
         if (hk_fnt) RegCloseKey(hk_fnt);
         if (hk_cp) RegCloseKey(hk_cp);
         if (hk_lg) RegCloseKey(hk_lg);
@@ -1690,20 +2097,19 @@ static BOOL step_install_chinese_display(void)
         if (hk_np) RegCloseKey(hk_np);
         if (hk_con) RegCloseKey(hk_con);
         if (hk_ie) RegCloseKey(hk_ie);
-        RegCloseKey(hk_bk_m);
-        RegCloseKey(hk_bk_u);
-        if (!reg_ok) {
-            /* Atomic rollback on any partial registry commit failure */
-            (void)yl_restore_zh_locale();
-        }
-    } else {
-        if (hk_bk_m) RegCloseKey(hk_bk_m);
-        if (hk_bk_u) RegCloseKey(hk_bk_u);
-        reg_ok = 0u;
+        if (hk_run_cu) RegCloseKey(hk_run_cu);
+        if (hk_run_lm) RegCloseKey(hk_run_lm);
+    }
+    if (hk_bk_m) RegCloseKey(hk_bk_m);
+    if (hk_bk_u) RegCloseKey(hk_bk_u);
+
+    /* Never load fonts or apply desktop NCM/UiFonts Run entry if registry commit failed! */
+    if (!reg_ok) {
+        return 0u;
     }
 
-    if (ok_s1) AddFontResourceW(f_simsun);
-    if (ok_s2) AddFontResourceW(f_nsimsun);
+    AddFontResourceW(f_simsun);
+    AddFontResourceW(f_nsimsun);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
     /* Persist proportional SimSun (-12px, GB2312_CHARSET) in NONCLIENTMETRICS & IconFont with
@@ -1861,7 +2267,7 @@ static BOOL step_install_chinese_display(void)
         }
     }
 
-    return dir_ok && ok_s1 && ok_s2 && ok_nls && ok_extra_nls && ime_ok && reg_ok && ui_ok;
+    return dir_ok && ok_s1 && ok_s2 && ok_nls && ok_extra_nls && ok_lintl && ime_files_ok && reg_ok && ui_ok;
 }
 
 /* ZH-01: Read live desktop settings at logon and update ONLY product-owned font fields
@@ -1964,84 +2370,234 @@ static int yl_apply_zh_ui_fonts(void)
     return applied ? 1 : -1;
 }
 
-/* ZH-01 & ZH-02: Independently restore NCM fonts, IconFont, and legacy MS Shell Dlg,
- * checking live values against Written* and deleting each backup ONLY after SPI/registry success. */
+static BOOL yl_restore_optional_subkey_val(HKEY hk_root, const WCHAR *subkey, HKEY hk_bk,
+                                           const WCHAR *bk_name, const WCHAR *dst_name)
+{
+    WCHAR k_ex[64];
+    yl_wcpy(k_ex, bk_name, 52u);
+    yl_wcat_ascii(k_ex, "_Existed", 64u);
+    DWORD existed = 0u, ftyp = 0u, fcb = 4u;
+    LONG qrc = RegQueryValueExW(hk_bk, k_ex, 0, &ftyp, (BYTE *)&existed, &fcb);
+    if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u;
+    if (qrc != 0 || ftyp != 4u || fcb != 4u) return 0u;
+
+    HKEY hk = 0;
+    LONG orc = RegOpenKeyExW(hk_root, subkey, 0u, KEY_ALL_ACCESS, &hk);
+    if (orc == 2 /* ERROR_FILE_NOT_FOUND */) {
+        if (existed == 0u) return 1u;
+        DWORD disp = 0u;
+        if (RegCreateKeyExW(hk_root, subkey, 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0 || !hk)
+            return 0u;
+    } else if (orc != 0 || !hk) {
+        return 0u;
+    }
+    BOOL ok = yl_reg_apply_restore_val(hk_bk, bk_name, hk, dst_name);
+    RegCloseKey(hk);
+    return ok;
+}
+
+/* ZH-R1: Phased dependency-safe locale & codepage restore:
+ *   1. Distinguish ERROR_FILE_NOT_FOUND (2) from ERROR_ACCESS_DENIED / read failures.
+ *   2. Verify target ACP/OEMCP/Language\Default mappings & NLS payloads BEFORE mutating active pointers.
+ *   3. Restore & read-back verify active pointers (ACP, OEMCP, Default, MS Shell Dlg) FIRST;
+ *      ONLY after all active pointers succeed, restore/delete dependent mappings (936, 10008, 0804, Fonts).
+ *   4. Persist via RegFlushKey BEFORE consuming backup markers so failed runs remain bootable & retryable. */
 static int yl_restore_zh_locale(void)
 {
-    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
     int rc = 0;
     HKEY hk_bk_m = 0, hk_bk_u = 0;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
-                      0u, KEY_ALL_ACCESS, &hk_bk_m) == 0 && hk_bk_m) {
-        HKEY hk = 0;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_m, u"FontSimSun", hk, u"SimSun (TrueType)")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"FontNSimSun", hk, u"NSimSun (TrueType)")) rc = -1;
-            RegCloseKey(hk);
-        } else rc = -1;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_m, u"ACP", hk, u"ACP")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"OEMCP", hk, u"OEMCP")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"CP936", hk, u"936")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"CP10008", hk, u"10008")) rc = -1;
-            RegCloseKey(hk);
-        } else rc = -1;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_m, u"LangDefault", hk, u"Default")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"Lang0804", hk, u"0804")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"Lang1004", hk, u"1004")) rc = -1;
-            RegCloseKey(hk);
-        } else rc = -1;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_m, u"Loc0804", hk, u"00000804")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"Loc1004", hk, u"00001004")) rc = -1;
-            RegCloseKey(hk);
-        } else rc = -1;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_m, u"MsShellDlg", hk, u"MS Shell Dlg")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_m, u"MsShellDlg2", hk, u"MS Shell Dlg 2")) rc = -1;
-            RegCloseKey(hk);
-        } else rc = -1;
+    LONG morc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
+                              0u, KEY_ALL_ACCESS, &hk_bk_m);
+    if (morc != 0 && morc != 2 /* ERROR_FILE_NOT_FOUND */) {
+        return -1;
+    }
+    LONG uorc = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\ZhUserBackup",
+                              0u, KEY_ALL_ACCESS, &hk_bk_u);
+    if (uorc != 0 && uorc != 2 /* ERROR_FILE_NOT_FOUND */) {
+        if (hk_bk_m) RegCloseKey(hk_bk_m);
+        return -1;
+    }
+
+    static const WCHAR * const k_bk_m_names[15] = {
+        u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
+        u"CP936", u"CP10008", u"ACP", u"OEMCP",
+        u"Lang0804", u"Lang1004", u"LangDefault",
+        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2"
+    };
+    static const WCHAR * const k_bk_u_names[10] = {
+        u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
+        u"ConCP", u"ConFace", u"IeProp", u"IeFixed", u"IeScript", u"ImeRun"
+    };
+
+    if (morc == 0 && hk_bk_m) {
+        BOOL m_ok = 1u;
+        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_fs = 0;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0u, KEY_ALL_ACCESS, &hk_fnt) != 0 || !hk_fnt) m_ok = 0u;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", 0u, KEY_ALL_ACCESS, &hk_cp) != 0 || !hk_cp) m_ok = 0u;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", 0u, KEY_ALL_ACCESS, &hk_lg) != 0 || !hk_lg) m_ok = 0u;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, KEY_ALL_ACCESS, &hk_lc) != 0 || !hk_lc) m_ok = 0u;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, KEY_ALL_ACCESS, &hk_fs) != 0 || !hk_fs) m_ok = 0u;
+
+        /* Preflight: verify backed-up ACP, OEMCP, and Language\Default targets & their dependent mappings */
+        BOOL p_acp = 0u, ex_acp = 0u, p_oem = 0u, ex_oem = 0u, p_ldg = 0u, ex_ldg = 0u;
+        BOOL p_936 = 0u, ex_936 = 0u, p_mac = 0u, ex_mac = 0u, p_l804 = 0u, ex_l804 = 0u, p_l1004 = 0u, ex_l1004 = 0u;
+        WCHAR v_acp[32], v_oem[32], v_ldg[32], v_936[128], v_mac[128];
+        if (m_ok) {
+            if (!yl_reg_peek_backup_sz(hk_bk_m, u"ACP", &p_acp, &ex_acp, v_acp, 32u)) m_ok = 0u;
+            if (m_ok && p_acp && (!ex_acp || !yl_verify_reg_cp_mapping(hk_cp, v_acp, 0u, 0u))) m_ok = 0u;
+
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"OEMCP", &p_oem, &ex_oem, v_oem, 32u)) m_ok = 0u;
+            if (m_ok && p_oem && (!ex_oem || !yl_verify_reg_cp_mapping(hk_cp, v_oem, 0u, 0u))) m_ok = 0u;
+
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"LangDefault", &p_ldg, &ex_ldg, v_ldg, 32u)) m_ok = 0u;
+            if (m_ok && p_ldg && (!ex_ldg || !yl_verify_reg_lang_mapping(hk_lg, v_ldg))) m_ok = 0u;
+
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"CP936", &p_936, &ex_936, v_936, 128u)) m_ok = 0u;
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"CP10008", &p_mac, &ex_mac, v_mac, 128u)) m_ok = 0u;
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"Lang0804", &p_l804, &ex_l804, 0, 0u)) m_ok = 0u;
+            if (m_ok && !yl_reg_peek_backup_sz(hk_bk_m, u"Lang1004", &p_l1004, &ex_l1004, 0, 0u)) m_ok = 0u;
+        }
+
+        /* Phase 1: Restore active pointers FIRST (abort immediately before deleting 936/0804/Fonts on failure!) */
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"ACP", hk_cp, u"ACP")) m_ok = 0u;
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"OEMCP", hk_cp, u"OEMCP")) m_ok = 0u;
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"LangDefault", hk_lg, u"Default")) m_ok = 0u;
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"MsShellDlg", hk_fs, u"MS Shell Dlg")) m_ok = 0u;
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"MsShellDlg2", hk_fs, u"MS Shell Dlg 2")) m_ok = 0u;
+
+        /* Phase 2: Confirm active pointers no longer depend on mappings to be removed, then restore dependents */
+        if (m_ok) {
+            WCHAR live_acp[32], live_oem[32], live_def[32];
+            if (!yl_reg_read_sz_checked(hk_cp, u"ACP", live_acp, 32u) ||
+                !yl_reg_read_sz_checked(hk_cp, u"OEMCP", live_oem, 32u) ||
+                !yl_reg_read_sz_checked(hk_lg, u"Default", live_def, 32u)) {
+                m_ok = 0u;
+            }
+            if (m_ok && p_936 && !ex_936 &&
+                (yl_weq_ci(live_acp, u"936") || yl_weq_ci(live_oem, u"936"))) {
+                m_ok = 0u;
+            }
+            if (m_ok && p_936 && ex_936 &&
+                (yl_weq_ci(live_acp, u"936") || yl_weq_ci(live_oem, u"936")) && g_win_dir[0] != 0u) {
+                WCHAR srel[192], np[260], ntp[260];
+                yl_wcpy(srel, u"System32\\", 192u); yl_wcat(srel, v_936, 192u);
+                build_path2(np, g_win_dir, srel);
+                build_path2(ntp, g_win_dir, u"System32\\ntoskrnl.exe");
+                if ((file_exists_w(np) || file_exists_w(ntp)) && !yl_verify_cp_nls_file(np, 936u, 2u))
+                    m_ok = 0u;
+            }
+            if (m_ok && p_mac && !ex_mac &&
+                (yl_weq_ci(live_acp, u"10008") || yl_weq_ci(live_oem, u"10008"))) {
+                m_ok = 0u;
+            }
+            if (m_ok && p_mac && ex_mac &&
+                (yl_weq_ci(live_acp, u"10008") || yl_weq_ci(live_oem, u"10008")) && g_win_dir[0] != 0u) {
+                WCHAR srel[192], np[260], ntp[260];
+                yl_wcpy(srel, u"System32\\", 192u); yl_wcat(srel, v_mac, 192u);
+                build_path2(np, g_win_dir, srel);
+                build_path2(ntp, g_win_dir, u"System32\\ntoskrnl.exe");
+                if ((file_exists_w(np) || file_exists_w(ntp)) && !yl_verify_cp_nls_file(np, 10008u, 2u))
+                    m_ok = 0u;
+            }
+            if (m_ok && p_l804 && !ex_l804 && yl_weq_ci(live_def, u"0804")) m_ok = 0u;
+            if (m_ok && p_l1004 && !ex_l1004 && yl_weq_ci(live_def, u"1004")) m_ok = 0u;
+
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"CP936", hk_cp, u"936")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"CP10008", hk_cp, u"10008")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"Lang0804", hk_lg, u"0804")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"Lang1004", hk_lg, u"1004")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"Loc0804", hk_lc, u"00000804")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"Loc1004", hk_lc, u"00001004")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontSimSun", hk_fnt, u"SimSun (TrueType)")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontNSimSun", hk_fnt, u"NSimSun (TrueType)")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlSimSun", hk_fnt, u"Yeeloong 8089B SimSun (TrueType)")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlNSimSun", hk_fnt, u"Yeeloong 8089B NSimSun (TrueType)")) m_ok = 0u;
+        }
+
+        /* Phase 3: Flush entire HKLM group BEFORE consuming backup markers */
+        if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
+        if (m_ok) {
+            for (DWORD i = 0u; i < 15u; ++i) {
+                if (!yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i])) m_ok = 0u;
+            }
+            if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
+        }
+        if (!m_ok) rc = -1;
+
+        if (hk_fnt) RegCloseKey(hk_fnt);
+        if (hk_cp) RegCloseKey(hk_cp);
+        if (hk_lg) RegCloseKey(hk_lg);
+        if (hk_lc) RegCloseKey(hk_lc);
+        if (hk_fs) RegCloseKey(hk_fs);
         RegCloseKey(hk_bk_m);
     }
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\ZhUserBackup",
-                      0u, KEY_ALL_ACCESS, &hk_bk_u) == 0 && hk_bk_u) {
+
+    BOOL had_imerun_bk = 0u;
+    if (uorc == 0 && hk_bk_u) {
+        BOOL u_ok = 1u;
+        DWORD imerun_ex = 0u, ftyp = 0u, fcb = 4u;
+        if (RegQueryValueExW(hk_bk_u, u"ImeRun_Existed", 0, &ftyp, (BYTE *)&imerun_ex, &fcb) == 0 &&
+            ftyp == 4u && fcb == 4u) {
+            had_imerun_bk = 1u;
+        }
         HKEY hk = 0;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Control Panel\\International", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_u, u"CuLocale", hk, u"Locale")) rc = -1;
+            if (!yl_reg_apply_restore_val(hk_bk_u, u"CuLocale", hk, u"Locale")) u_ok = 0u;
             RegCloseKey(hk);
-        } else rc = -1;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Notepad", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_u, u"NpFace", hk, u"lfFaceName")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_u, u"NpCharset", hk, u"lfCharSet")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_u, u"NpPtSize", hk, u"iPointSize")) rc = -1;
-            RegCloseKey(hk);
+        } else {
+            u_ok = 0u;
         }
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Console", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_u, u"ConCP", hk, u"CodePage")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_u, u"ConFace", hk, u"FaceName")) rc = -1;
-            RegCloseKey(hk);
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Notepad",
+                                                    hk_bk_u, u"NpFace", u"lfFaceName")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Notepad",
+                                                    hk_bk_u, u"NpCharset", u"lfCharSet")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Notepad",
+                                                    hk_bk_u, u"NpPtSize", u"iPointSize")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Console",
+                                                    hk_bk_u, u"ConCP", u"CodePage")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Console",
+                                                    hk_bk_u, u"ConFace", u"FaceName")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936",
+                                                    hk_bk_u, u"IeProp", u"IEPropFontName")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936",
+                                                    hk_bk_u, u"IeFixed", u"IEFixedFontName")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936",
+                                                    hk_bk_u, u"IeScript", u"Script")) u_ok = 0u;
+        if (u_ok && !yl_restore_optional_subkey_val(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                                    hk_bk_u, u"ImeRun", u"Yeeloong8089B_PinyinIME")) u_ok = 0u;
+
+        if (u_ok && RegFlushKey(HKEY_CURRENT_USER) != 0) u_ok = 0u;
+        if (u_ok) {
+            for (DWORD i = 0u; i < 10u; ++i) {
+                if (!yl_reg_consume_backup_val(hk_bk_u, k_bk_u_names[i])) u_ok = 0u;
+            }
+            if (u_ok && RegFlushKey(HKEY_CURRENT_USER) != 0) u_ok = 0u;
         }
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936", 0u, KEY_ALL_ACCESS, &hk) == 0 && hk) {
-            if (!yl_reg_restore_val(hk_bk_u, u"IeProp", hk, u"IEPropFontName")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_u, u"IeFixed", hk, u"IEFixedFontName")) rc = -1;
-            if (!yl_reg_restore_val(hk_bk_u, u"IeScript", hk, u"Script")) rc = -1;
-            RegCloseKey(hk);
-        }
+        if (!u_ok) rc = -1;
         RegCloseKey(hk_bk_u);
     }
-    /* Remove YLIME auto-start from both HKCU and legacy HKLM */
+
+    /* Clean YLIME auto-start when no ImeRun backup record existed (legacy cycle) and from legacy HKLM\Run */
     HKEY hk_run = 0;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run) == 0 && hk_run) {
-        (void)RegDeleteValueW(hk_run, u"Yeeloong8089B_PinyinIME");
-        RegCloseKey(hk_run);
+    if (!had_imerun_bk) {
+        LONG rcu = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run);
+        if (rcu == 0 && hk_run) {
+            if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_PinyinIME")) rc = -1;
+            RegCloseKey(hk_run);
+            if (RegFlushKey(HKEY_CURRENT_USER) != 0) rc = -1;
+        } else if (rcu != 2 /* ERROR_FILE_NOT_FOUND */) {
+            rc = -1;
+        }
     }
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run) == 0 && hk_run) {
-        (void)RegDeleteValueW(hk_run, u"Yeeloong8089B_PinyinIME");
+    hk_run = 0;
+    LONG rlm = RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run);
+    if (rlm == 0 && hk_run) {
+        if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_PinyinIME")) rc = -1;
         RegCloseKey(hk_run);
+        if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0) rc = -1;
+    } else if (rlm != 2 /* ERROR_FILE_NOT_FOUND */) {
+        rc = -1;
     }
-    if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0) rc = -1;
-    if (RegFlushKey(HKEY_CURRENT_USER) != 0) rc = -1;
     return rc;
 }
 
@@ -2050,8 +2606,10 @@ static int yl_restore_zh_ui_fonts(void)
     extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
     extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
     HKEY hk = 0;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
-                      0u, KEY_ALL_ACCESS, &hk) != 0 || !hk) return 0;
+    LONG orc = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                             0u, KEY_ALL_ACCESS, &hk);
+    if (orc == 2 /* ERROR_FILE_NOT_FOUND */) return 0;
+    if (orc != 0 || !hk) return -1;
 
     DWORD orig_words[125], wr_words[125], cur_words[125];
     DWORD otyp = 0u, ocb = 500u, wtyp = 0u, wcb = 500u;

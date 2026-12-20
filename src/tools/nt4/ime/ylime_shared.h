@@ -19,6 +19,9 @@
 #define YLIME_FLAG_CN_PUNCT   0x0004u /* 1 = Chinese punctuation, 0 = ASCII */
 #define YLIME_FLAG_COMPOSING  0x0008u /* 1 = actively composing Pinyin */
 
+/* Return-value flag for YlImeCommitWide when an ANSI DBCS lead byte was posted but its trail byte failed */
+#define YLIME_COMMIT_PARTIAL_DBCS 0x80000000u
+
 typedef struct {
     unsigned int magic;
     unsigned int version;

@@ -896,23 +896,175 @@ static BOOL yl_dirent_matches(const YL_FAT_VOL *v, const BYTE *de, const BYTE ex
     return (dc == nclus && yl_rd32(&de[28]) == fsz) ? 1u : 0u;
 }
 
+#ifndef CREATE_NEW
+#define CREATE_NEW         1u
+#endif
+
 #define YL_FAT_ERR_EXISTS  (-11)
 #define YL_FAT_ERR_UNKNOWN (-12)
+#define YL_FAT_ERR_CHANGED (-13)
 
-static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent, const WCHAR *loc_path)
+typedef struct {
+    BOOL  valid;
+    DWORD slot;
+    DWORD media_id;
+    DWORD dir_clus;
+    DWORD dir_lba;
+    DWORD dir_off;
+    DWORD first_clus;
+    DWORD file_size;
+    BYTE  attr;
+    BYTE  raw_83[11];
+} YL_FAT_OVERWRITE_TOKEN;
+
+typedef struct {
+    BOOL  valid;
+    BOOL  has_stat;
+    DWORD slot;
+    DWORD media_id;
+    DWORD attr;
+    DWORD size_hi;
+    DWORD size_lo;
+    DWORD mtime_lo;
+    DWORD mtime_hi;
+} YL_FAT16_OVERWRITE_TOKEN;
+
+typedef struct {
+    BOOL  valid;
+    BOOL  has_find;
+    DWORD attr;
+    DWORD size_hi;
+    DWORD size_lo;
+    DWORD mtime_lo;
+    DWORD mtime_hi;
+    DWORD ctime_lo;
+    DWORD ctime_hi;
+} YL_LOCAL_OVERWRITE_TOKEN;
+
+static BOOL yl_stat_path_w(const WCHAR *path, YL_LOCAL_OVERWRITE_TOKEN *out)
 {
+    yl_zero(out, sizeof(*out));
+    if (!path || path[0] == 0u) return 0u;
+    WIN32_FIND_DATAW fd;
+    yl_zero(&fd, sizeof(fd));
+    HANDLE hf = FindFirstFileW(path, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        FindClose(hf);
+        out->valid    = 1u;
+        out->has_find = 1u;
+        out->attr     = fd.dwFileAttributes;
+        out->size_hi  = fd.nFileSizeHigh;
+        out->size_lo  = fd.nFileSizeLow;
+        out->mtime_lo = fd.ftLastWriteTime[0];
+        out->mtime_hi = fd.ftLastWriteTime[1];
+        out->ctime_lo = fd.ftCreationTime[0];
+        out->ctime_hi = fd.ftCreationTime[1];
+        return 1u;
+    }
+    DWORD attr = GetFileAttributesW(path);
+    if (attr != 0xFFFFFFFFu) {
+        out->valid    = 1u;
+        out->has_find = 0u;
+        out->attr     = attr;
+        return 1u;
+    }
+    return 0u;
+}
+
+static BOOL yl_local_tok_matches(const YL_LOCAL_OVERWRITE_TOKEN *a, const YL_LOCAL_OVERWRITE_TOKEN *b)
+{
+    if (!a || !b || !a->valid || !b->valid) return 0u;
+    if (a->has_find != b->has_find || a->attr != b->attr) return 0u;
+    if (a->has_find) {
+        if (a->size_hi != b->size_hi || a->size_lo != b->size_lo) return 0u;
+        if (a->mtime_lo != b->mtime_lo || a->mtime_hi != b->mtime_hi) return 0u;
+        if (a->ctime_lo != b->ctime_lo || a->ctime_hi != b->ctime_hi) return 0u;
+    }
+    return 1u;
+}
+
+static HANDLE yl_create_unique_sibling_tmp(const WCHAR *loc_path, WCHAR tmp_out[260])
+{
+    tmp_out[0] = 0u;
+    if (!loc_path || loc_path[0] == 0u) return INVALID_HANDLE_VALUE;
+    DWORD lp_len = 0u;
+    DWORD dir_pfx = 0u;
+    while (loc_path[lp_len] != 0u) {
+        if (lp_len >= 259u) return INVALID_HANDLE_VALUE;
+        if (loc_path[lp_len] == '\\' || loc_path[lp_len] == '/') {
+            dir_pfx = lp_len + 1u;
+        }
+        lp_len++;
+    }
+    if (lp_len == 0u || dir_pfx == lp_len) return INVALID_HANDLE_VALUE;
+
+    /* Normal directory depth: <parent>\~YLT0001.TMP .. ~YLT9999.TMP.
+     * Near-MAX_PATH directory depth (>=248 chars): <parent>\~1 .. ~9 so all <259 paths work. */
+    BOOL compact = (dir_pfx + 12u >= 260u) ? 1u : 0u;
+    if (compact && dir_pfx + 2u >= 260u) return INVALID_HANDLE_VALUE;
+    DWORD max_seq = compact ? 9u : 9999u;
+
+    for (DWORD seq = 1u; seq <= max_seq; ++seq) {
+        for (DWORD i = 0u; i < dir_pfx; ++i) tmp_out[i] = loc_path[i];
+        DWORD p = dir_pfx;
+        if (compact) {
+            tmp_out[p++] = '~';
+            tmp_out[p++] = (WCHAR)('0' + seq);
+            tmp_out[p]   = 0u;
+        } else {
+            tmp_out[p++] = '~';
+            tmp_out[p++] = 'Y';
+            tmp_out[p++] = 'L';
+            tmp_out[p++] = 'T';
+            tmp_out[p++] = (WCHAR)('0' + ((seq / 1000u) % 10u));
+            tmp_out[p++] = (WCHAR)('0' + ((seq / 100u) % 10u));
+            tmp_out[p++] = (WCHAR)('0' + ((seq / 10u) % 10u));
+            tmp_out[p++] = (WCHAR)('0' + (seq % 10u));
+            tmp_out[p++] = '.';
+            tmp_out[p++] = 'T';
+            tmp_out[p++] = 'M';
+            tmp_out[p++] = 'P';
+            tmp_out[p]   = 0u;
+        }
+        HANDLE hf = CreateFileW(tmp_out, GENERIC_WRITE, 0u, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+        if (hf != INVALID_HANDLE_VALUE) {
+            return hf;
+        }
+        DWORD le = GetLastError();
+        if (le != 80u /* ERROR_FILE_EXISTS */ && le != 183u /* ERROR_ALREADY_EXISTS */) {
+            tmp_out[0] = 0u;
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    tmp_out[0] = 0u;
+    return INVALID_HANDLE_VALUE;
+}
+
+static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent, const WCHAR *loc_path,
+                             BOOL allow_overwrite, YL_LOCAL_OVERWRITE_TOKEN *io_tok)
+{
+    if (!ent || !loc_path || loc_path[0] == 0u) return -2;
+
+    YL_LOCAL_OVERWRITE_TOKEN cur_tok;
+    BOOL dst_exists = yl_stat_path_w(loc_path, &cur_tok);
+    if (!allow_overwrite) {
+        if (dst_exists) {
+            if (cur_tok.attr & FILE_ATTRIBUTE_DIRECTORY) return -2;
+            if (io_tok) yl_copy(io_tok, &cur_tok, sizeof(cur_tok));
+            return YL_FAT_ERR_EXISTS;
+        }
+    } else {
+        if (!io_tok || !io_tok->valid || !dst_exists) return YL_FAT_ERR_CHANGED;
+        if (cur_tok.attr & FILE_ATTRIBUTE_DIRECTORY) return -2;
+        if (!yl_local_tok_matches(io_tok, &cur_tok)) return YL_FAT_ERR_CHANGED;
+    }
+
     YL_FAT_VOL v;
     if (!yl_fat_mount_vol(h_usb, slot, &v)) return -1;
 
-    /* ZH-R5: Write to sibling .yltmp first so mid-copy USB read errors never clobber existing local file */
-    WCHAR tmp_path[268];
-    DWORD lp_len = 0u;
-    while (loc_path[lp_len] && lp_len < 252u) { tmp_path[lp_len] = loc_path[lp_len]; lp_len++; }
-    if (loc_path[lp_len] != 0u) return -2;
-    static const WCHAR k_tmp_suf[] = u".yltmp";
-    for (DWORD i = 0u; i < 7u; ++i) tmp_path[lp_len + i] = k_tmp_suf[i];
-
-    HANDLE hf = CreateFileW(tmp_path, GENERIC_WRITE, 0u, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    /* ZH-R5: Unique sibling temp file with CREATE_NEW — never touches pre-existing .yltmp/.TMP files */
+    WCHAR tmp_path[260];
+    HANDLE hf = yl_create_unique_sibling_tmp(loc_path, tmp_path);
     if (hf == INVALID_HANDLE_VALUE) return -2;
 
     DWORD rem = ent->file_size, clus = ent->first_clus;
@@ -942,8 +1094,37 @@ static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent,
             return -4;
         }
     }
-    (void)FlushFileBuffers(hf);
-    CloseHandle(hf);
+    if (!FlushFileBuffers(hf)) {
+        CloseHandle(hf);
+        (void)DeleteFileW(tmp_path);
+        return -5;
+    }
+    if (!CloseHandle(hf)) {
+        (void)DeleteFileW(tmp_path);
+        return -5;
+    }
+
+    if (!allow_overwrite) {
+        /* Publish WITHOUT MOVEFILE_REPLACE_EXISTING so concurrent creation of loc_path cannot be clobbered */
+        if (!MoveFileExW(tmp_path, loc_path, 0u)) {
+            DWORD le = GetLastError();
+            (void)DeleteFileW(tmp_path);
+            if (le == 80u || le == 183u || yl_stat_path_w(loc_path, &cur_tok)) {
+                if (yl_stat_path_w(loc_path, &cur_tok) && io_tok) {
+                    yl_copy(io_tok, &cur_tok, sizeof(cur_tok));
+                }
+                return YL_FAT_ERR_EXISTS;
+            }
+            return -5;
+        }
+        return 0;
+    }
+
+    /* Re-verify confirmed local destination identity right before replacement */
+    if (!yl_stat_path_w(loc_path, &cur_tok) || !yl_local_tok_matches(io_tok, &cur_tok)) {
+        (void)DeleteFileW(tmp_path);
+        return YL_FAT_ERR_CHANGED;
+    }
     if (!MoveFileExW(tmp_path, loc_path, 0x00000001u /* MOVEFILE_REPLACE_EXISTING */)) {
         (void)DeleteFileW(tmp_path);
         return -5;
@@ -1030,9 +1211,102 @@ static BOOL yl_make_unique_83_name(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_
     return 0u;
 }
 
+static BOOL yl_query_slot_media_id(HANDLE h_usb, DWORD slot, DWORD *out_mid)
+{
+    if (out_mid) *out_mid = 0u;
+    if (h_usb == INVALID_HANDLE_VALUE || slot >= USB8089_MAX_SLOTS || !out_mid) return 0u;
+    USB8089_SLOT_INFO slots[USB8089_MAX_SLOTS];
+    DWORD ret = 0u;
+    yl_zero(slots, sizeof(slots));
+    if (DeviceIoControl(h_usb, IOCTL_USB8089_GET_SLOTS, 0, 0u, slots, sizeof(slots), &ret, 0) &&
+        ret >= sizeof(slots)) {
+        if (!slots[slot].dev_present || !slots[slot].media_present || slots[slot].media_id == 0u)
+            return 0u;
+        *out_mid = slots[slot].media_id;
+        return 1u;
+    }
+    DWORD mid = 0u;
+    USB8089_VOL_LOCK_REQ lreq = { slot, 5000u };
+    if (DeviceIoControl(h_usb, IOCTL_USB8089_VOL_LOCK, &lreq, sizeof(lreq), &mid, sizeof(mid), &ret, 0) &&
+        ret >= 4u && mid != 0u) {
+        yl_vol_unlock_slot(h_usb, slot);
+        *out_mid = mid;
+        return 1u;
+    }
+    return 0u;
+}
+
+/* ZH-R2: Media-ID & target-file-bound FAT16 push helper (prevents wrong-disk overwrite on swap) */
+static int yl_fat16_push_file_w(HANDLE h_usb, DWORD slot, const WCHAR *src, const WCHAR *dst16,
+                                BOOL allow_overwrite, YL_FAT16_OVERWRITE_TOKEN *io_tok)
+{
+    if (h_usb == INVALID_HANDLE_VALUE || !src || !dst16) return -1;
+    DWORD mid = 0u;
+    if (!yl_query_slot_media_id(h_usb, slot, &mid)) return -2;
+
+    if (!allow_overwrite) {
+        if (CopyFileW(src, dst16, 1u)) {
+            DWORD mid_after = 0u;
+            if (!yl_query_slot_media_id(h_usb, slot, &mid_after) || mid_after != mid) return YL_FAT_ERR_CHANGED;
+            return (yl_flush_slot_volume(h_usb, slot) < 0) ? -9 : 0;
+        }
+        DWORD le = GetLastError();
+        if (le == 80u /* ERROR_FILE_EXISTS */ || le == 183u /* ERROR_ALREADY_EXISTS */) {
+            DWORD mid2 = 0u;
+            if (!yl_query_slot_media_id(h_usb, slot, &mid2) || mid2 != mid) return YL_FAT_ERR_CHANGED;
+            if (io_tok) {
+                yl_zero(io_tok, sizeof(*io_tok));
+                io_tok->valid    = 1u;
+                io_tok->slot     = slot;
+                io_tok->media_id = mid;
+                WIN32_FIND_DATAW fd;
+                yl_zero(&fd, sizeof(fd));
+                HANDLE hff = FindFirstFileW(dst16, &fd);
+                if (hff != INVALID_HANDLE_VALUE) {
+                    FindClose(hff);
+                    if (fd.dwFileAttributes & (0x10u | 0x01u | 0x04u | 0x08u)) return -4;
+                    io_tok->has_stat = 1u;
+                    io_tok->attr     = fd.dwFileAttributes;
+                    io_tok->size_hi  = fd.nFileSizeHigh;
+                    io_tok->size_lo  = fd.nFileSizeLow;
+                    io_tok->mtime_lo = fd.ftLastWriteTime[0];
+                    io_tok->mtime_hi = fd.ftLastWriteTime[1];
+                }
+            }
+            return YL_FAT_ERR_EXISTS;
+        }
+        return -6;
+    }
+
+    if (!io_tok || !io_tok->valid || io_tok->slot != slot || io_tok->media_id != mid)
+        return YL_FAT_ERR_CHANGED;
+
+    WIN32_FIND_DATAW fd;
+    yl_zero(&fd, sizeof(fd));
+    HANDLE hff = FindFirstFileW(dst16, &fd);
+    BOOL got_stat = (hff != INVALID_HANDLE_VALUE) ? 1u : 0u;
+    if (hff != INVALID_HANDLE_VALUE) FindClose(hff);
+    if (got_stat != io_tok->has_stat) return YL_FAT_ERR_CHANGED;
+    if (got_stat) {
+        if (fd.dwFileAttributes != io_tok->attr ||
+            fd.nFileSizeHigh != io_tok->size_hi ||
+            fd.nFileSizeLow != io_tok->size_lo ||
+            fd.ftLastWriteTime[0] != io_tok->mtime_lo ||
+            fd.ftLastWriteTime[1] != io_tok->mtime_hi) {
+            return YL_FAT_ERR_CHANGED;
+        }
+    }
+    DWORD mid_pre = 0u;
+    if (!yl_query_slot_media_id(h_usb, slot, &mid_pre) || mid_pre != io_tok->media_id)
+        return YL_FAT_ERR_CHANGED;
+
+    if (!CopyFileW(src, dst16, 0u)) return -6;
+    return (yl_flush_slot_volume(h_usb, slot) < 0) ? -9 : 0;
+}
+
 static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
                                 const WCHAR *loc_path, const char *leaf_ascii, const WCHAR *leaf_w,
-                                BOOL allow_overwrite)
+                                BOOL allow_overwrite, YL_FAT_OVERWRITE_TOKEN *io_tok)
 {
     WCHAR wname_buf[260];
     const WCHAR *eff_w = leaf_w;
@@ -1048,6 +1322,7 @@ static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         if (wlen > 255u) return -10; /* ZH-R5: explicitly reject >255 UTF-16 LFN instead of truncating */
     }
     if (wlen == 0u) return -10;
+    if (allow_overwrite && (!io_tok || !io_tok->valid)) return YL_FAT_ERR_CHANGED;
 
     HANDLE hf = CreateFileW(loc_path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     if (hf == INVALID_HANDLE_VALUE) return -1;
@@ -1086,10 +1361,50 @@ static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
     }
     BOOL exists = (sr == 1) ? 1u : 0u;
     if (exists && !allow_overwrite) {
-        /* ZH-R2: Refuse overwrite unless caller explicitly authorized it (works for 129th+ items too!) */
+        if (existing.attr & (0x10u | 0x01u | 0x04u | 0x08u)) {
+            CloseHandle(hf);
+            yl_vol_unlock_slot(h_usb, slot);
+            return -4;
+        }
+        /* ZH-R2: Capture media_id + exact directory entry identity before releasing volume lock */
+        if (io_tok) {
+            yl_zero(io_tok, sizeof(*io_tok));
+            io_tok->valid      = 1u;
+            io_tok->slot       = slot;
+            io_tok->media_id   = locked_mid;
+            io_tok->dir_clus   = dir_clus;
+            io_tok->dir_lba    = existing.dir_lba;
+            io_tok->dir_off    = existing.dir_off;
+            io_tok->first_clus = existing.first_clus;
+            io_tok->file_size  = existing.file_size;
+            io_tok->attr       = existing.attr;
+            yl_copy(io_tok->raw_83, existing.raw_83, 11u);
+        }
         CloseHandle(hf);
         yl_vol_unlock_slot(h_usb, slot);
         return YL_FAT_ERR_EXISTS;
+    }
+    if (allow_overwrite) {
+        /* ZH-R2: Re-verify media_id + directory + dirent identity under the newly acquired volume lock! */
+        BOOL match_83 = 1u;
+        if (exists) {
+            for (DWORD k = 0u; k < 11u; ++k) {
+                if (existing.raw_83[k] != io_tok->raw_83[k]) { match_83 = 0u; break; }
+            }
+        }
+        if (!exists || !match_83 ||
+            io_tok->slot != slot ||
+            io_tok->media_id != locked_mid ||
+            io_tok->dir_clus != dir_clus ||
+            io_tok->dir_lba != existing.dir_lba ||
+            io_tok->dir_off != existing.dir_off ||
+            io_tok->first_clus != existing.first_clus ||
+            io_tok->file_size != existing.file_size ||
+            io_tok->attr != existing.attr) {
+            CloseHandle(hf);
+            yl_vol_unlock_slot(h_usb, slot);
+            return YL_FAT_ERR_CHANGED;
+        }
     }
     if (exists && (existing.attr & (0x10u | 0x01u | 0x04u | 0x08u))) {
         CloseHandle(hf);

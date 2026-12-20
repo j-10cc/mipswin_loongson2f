@@ -233,13 +233,17 @@ DWORD YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
         return len;
     }
 
-    /* Path 3: ANSI window -> convert UTF-16LE per character to CP936 bytes and post WM_CHAR */
+    /* Path 3: ANSI window -> convert UTF-16LE per character to CP936 bytes and post WM_CHAR.
+     * ZH-R7: If lead byte (k == 0) succeeded and trail byte (k > 0) failed, set YLIME_COMMIT_PARTIAL_DBCS
+     * so YLIME clears composition instead of keeping it and re-queueing a duplicate lead byte (D6 D6 D0). */
     for (DWORD i = 0u; i < len; ++i) {
         char mb[4];
         int bn = WideCharToMultiByte(936u, 0u, &text[i], 1, mb, 4, (const char *)0, (BOOL *)0);
         if (bn > 0) {
             for (int k = 0; k < bn; ++k) {
-                if (!PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[k], 1)) return i;
+                if (!PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[k], 1)) {
+                    return (k > 0) ? (YLIME_COMMIT_PARTIAL_DBCS | i) : i;
+                }
             }
         } else {
             if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return i;

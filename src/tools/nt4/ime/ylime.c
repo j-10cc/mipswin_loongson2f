@@ -214,6 +214,7 @@ static DWORD  g_page     = 0u;
 static int    g_quote_dbl_open = 0;
 static int    g_quote_sgl_open = 0;
 static int    g_usr_dirty = 0;  /* ZH-R4: defer disk flush out of synchronous hook path */
+static int    g_partial_warn = 0; /* ZH-R7: surface visible bar feedback on partial commit */
 
 /* User frequency memory (persisted to %SystemRoot%\ylime_usr.dat) */
 #define MAX_USR_ITEMS 64u
@@ -476,6 +477,13 @@ static void yl_commit_cand(DWORD idx)
     if (sent == 0u) return;
     if (sent == (DWORD)g_cands[idx].len) {
         yl_usr_record(g_py, g_cands[idx].text, g_cands[idx].len);
+        if (g_partial_warn) {
+            g_partial_warn = 0;
+            InvalidateRect(g_hwnd_bar, (const RECT *)0, 1);
+        }
+    } else {
+        g_partial_warn = 1;
+        InvalidateRect(g_hwnd_bar, (const RECT *)0, 1);
     }
     g_py_len = 0u;
     g_py[0] = '\0';
@@ -517,13 +525,22 @@ static int yl_handle_cn_punct(UINT vk, int shift_down)
     else return 0;
 
     HWND target = (HWND)(uintptr_t)(g_shm ? g_shm->target_hwnd : 0u);
-    return (yl_commit_text_to(target, out, n) == n) ? 1 : 0;
+    DWORD psent = yl_commit_text_to(target, out, n);
+    if (psent != 0u && psent != n) {
+        g_partial_warn = 1;
+        InvalidateRect(g_hwnd_bar, (const RECT *)0, 1);
+    }
+    return (psent != 0u) ? 1 : 0;
 }
 
 static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
 {
     int shift_down = ((kflags & 1u) != 0u) ? 1 : 0;
     int ctrl_down  = ((kflags & 2u) != 0u) ? 1 : 0;
+    if (g_partial_warn) {
+        g_partial_warn = 0;
+        InvalidateRect(g_hwnd_bar, (const RECT *)0, 1);
+    }
 
     /* Ctrl+Space: toggle Chinese / English */
     if (ctrl_down && !shift_down && vk == 0x20u) {
@@ -579,7 +596,14 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
             WCHAR raw[MAX_PY_LEN + 2u];
             for (DWORD i = 0u; i < g_py_len; ++i) raw[i] = (WCHAR)(BYTE)g_py[i];
             HWND target = (HWND)(uintptr_t)(g_comp_hwnd ? g_comp_hwnd : g_shm->target_hwnd);
-            if (yl_commit_text_to(target, raw, g_py_len) > 0u) yl_cancel_comp();
+            DWORD rsent = yl_commit_text_to(target, raw, g_py_len);
+            if (rsent != 0u) {
+                if (rsent != g_py_len) {
+                    g_partial_warn = 1;
+                    InvalidateRect(g_hwnd_bar, (const RECT *)0, 1);
+                }
+                yl_cancel_comp();
+            }
             return 1;
         }
         if (vk == 0x20u /* SPACE: commit 1st candidate on current page */) {
@@ -631,6 +655,7 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_TIMER && wp == 1u) {
         if (g_usr_dirty) { g_usr_dirty = 0; yl_usr_save(); }
+        if (g_partial_warn) { g_partial_warn = 0; InvalidateRect(hwnd, (const RECT *)0, 1); }
         return 0;
     }
     if (msg == WM_MOUSEACTIVATE) {
@@ -657,7 +682,9 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT r2 = { 84, 3, 110, 23 };
         RECT r3 = { 112, 3, 138, 23 };
 
-        DrawTextW(hdc, u"拼音", -1, &r0, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, g_partial_warn ? 0x000000A0u : 0x00000000u);
+        DrawTextW(hdc, g_partial_warn ? u"未全" : u"拼音", -1, &r0, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, 0x00000000u);
         DrawEdge(hdc, &r1, is_cn ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
         DrawTextW(hdc, is_cn ? u"中" : u"英", -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         DrawEdge(hdc, &r2, is_fw ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT);
