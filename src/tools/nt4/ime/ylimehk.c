@@ -36,7 +36,9 @@ typedef struct { LONG left; LONG top; LONG right; LONG bottom; } RECT;
 #define VK_SHIFT           0x10u
 #define VK_CONTROL         0x11u
 #define VK_MENU            0x12u
+#define VK_CAPITAL         0x14u
 #define VK_SPACE           0x20u
+#define VK_NUMLOCK         0x90u
 #define VK_OEM_PERIOD      0xBEu
 
 /* Imports resolved via ylimehk.json */
@@ -128,7 +130,8 @@ static void yl_update_target_caret(YlImeShm *shm)
     }
 }
 
-static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down, int alt_down)
+static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down, int alt_down,
+                              int caps_on, int numlock_on)
 {
     if (alt_down) return 0;
     /* ZH-R4: In English mode, ONLY intercept Ctrl+Space (toggle Chinese/English) so
@@ -142,8 +145,9 @@ static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down
 
     int composing = ((flags & YLIME_FLAG_COMPOSING) != 0u) ? 1 : 0;
     if (vk >= 'A' && vk <= 'Z') {
-        /* Unshifted a-z starts/continues Pinyin; shifted A-Z passes through unless composing */
-        return (!shift_down || composing) ? 1 : 0;
+        if (composing) return 1;
+        if (!shift_down && !caps_on) return 1; /* starts Pinyin composition */
+        return ((flags & YLIME_FLAG_FULLWIDTH) != 0u) ? 1 : 0;
     }
     if (composing) {
         if (vk >= '1' && vk <= '9') return 1;
@@ -153,14 +157,14 @@ static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down
             vk == 0x21u /* PGUP */ || vk == 0x22u /* PGDN */) {
             return 1;
         }
-    } else if ((flags & YLIME_FLAG_CN_PUNCT) != 0u) {
-        /* Chinese punctuation keys when Chinese mode is open and idle */
-        if (vk == 0xBCu /* , */ || vk == 0xBEu /* . */ || vk == 0xBAu /* ; */ ||
-            vk == 0xDEu /* ' */ || vk == 0xBFu /* /? */ || vk == 0xDBu /* [ */ ||
-            vk == 0xDDu /* ] */ || vk == 0xDCu /* \ */ ||
-            (shift_down && (vk == '1' || vk == '4' || vk == '6' || vk == '9' || vk == '0'))) {
-            return 1;
-        }
+        return 0;
+    }
+    if ((flags & YLIME_FLAG_CN_PUNCT) != 0u && yl_is_cn_punct_vk(vk, shift_down)) {
+        return 1;
+    }
+    if ((flags & YLIME_FLAG_FULLWIDTH) != 0u &&
+        yl_vk_to_fullwidth_ascii(vk, shift_down, caps_on, numlock_on) != 0u) {
+        return 1;
     }
     return 0;
 }
@@ -175,9 +179,16 @@ static LRESULT yl_kbd_proc(int nCode, WPARAM wParam, LPARAM lParam)
             int shift_down = ((GetKeyState((int)VK_SHIFT) & (int16_t)0x8000) != 0) ? 1 : 0;
             int ctrl_down  = ((GetKeyState((int)VK_CONTROL) & (int16_t)0x8000) != 0) ? 1 : 0;
             int alt_down   = ((GetKeyState((int)VK_MENU) & (int16_t)0x8000) != 0) ? 1 : 0;
-            if (!is_keyup && yl_is_intercept_vk((UINT)wParam, shm->flags, shift_down, ctrl_down, alt_down)) {
+            int caps_on    = ((GetKeyState((int)VK_CAPITAL) & (int16_t)0x0001) != 0) ? 1 : 0;
+            int numlock_on = ((GetKeyState((int)VK_NUMLOCK) & (int16_t)0x0001) != 0) ? 1 : 0;
+            if (!is_keyup && yl_is_intercept_vk((UINT)wParam, shm->flags, shift_down, ctrl_down, alt_down,
+                                                caps_on, numlock_on)) {
                 yl_update_target_caret(shm);
-                LPARAM kflags = (LPARAM)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
+                LPARAM kflags = (LPARAM)((shift_down ? YLIME_KFLAG_SHIFT : 0u) |
+                                         (ctrl_down  ? YLIME_KFLAG_CTRL  : 0u) |
+                                         (alt_down   ? YLIME_KFLAG_ALT   : 0u) |
+                                         (caps_on    ? YLIME_KFLAG_CAPS  : 0u) |
+                                         (numlock_on ? YLIME_KFLAG_NUMLOCK : 0u));
                 DWORD handled = 0u;
                 /* ZH-R4: Bounded 120ms timeout with SMTO_ABORTIFHUNG|SMTO_BLOCK; pass key through on timeout/hang */
                 if (SendMessageTimeoutW((HWND)(uintptr_t)shm->hwnd_ime, WM_YLIME_KEY, wParam, kflags,

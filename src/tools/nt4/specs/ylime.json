@@ -23,20 +23,21 @@
     "USER32.dll",
     "../tools/nt4/refs/user32_ref.dll",
     [
-      "AppendMenuW",
       "BeginPaint",
-      "CreatePopupMenu",
+      "CreateIconFromResourceEx",
       "CreateWindowExW",
       "DefWindowProcW",
-      "DestroyMenu",
+      "DestroyIcon",
       "DestroyWindow",
       "DispatchMessageW",
-      "DrawEdge",
+      "DrawIconEx",
       "DrawTextW",
       "EndPaint",
       "FillRect",
+      "GetAsyncKeyState",
       "GetClientRect",
       "GetCursorPos",
+      "GetDC",
       "GetMessageW",
       "GetSysColorBrush",
       "GetSystemMetrics",
@@ -46,12 +47,14 @@
       "LoadCursorW",
       "PostQuitMessage",
       "RegisterClassW",
+      "RegisterWindowMessageW",
       "ReleaseCapture",
+      "ReleaseDC",
       "SetCapture",
       "SetTimer",
       "SetWindowPos",
       "ShowWindow",
-      "TrackPopupMenu",
+      "SystemParametersInfoW",
       "TranslateMessage"
     ]
   ],
@@ -62,9 +65,17 @@
       "CreateFontW",
       "CreateSolidBrush",
       "DeleteObject",
+      "GetTextExtentPoint32W",
       "SelectObject",
       "SetBkMode",
       "SetTextColor"
+    ]
+  ],
+  [
+    "SHELL32.dll",
+    "../tools/nt4/refs/shell32_ref.dll",
+    [
+      "Shell_NotifyIconW"
     ]
   ]
 ]
