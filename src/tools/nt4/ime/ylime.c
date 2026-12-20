@@ -88,6 +88,7 @@ typedef struct {
 #define WM_CLOSE             0x0010u
 #define WM_MOUSEACTIVATE     0x0021u
 #define WM_COMMAND           0x0111u
+#define WM_TIMER             0x0113u
 #define WM_LBUTTONDOWN       0x0201u
 #define WM_LBUTTONUP         0x0202u
 #define WM_MOUSEMOVE         0x0200u
@@ -159,6 +160,8 @@ extern BOOL    TranslateMessage(const MSG *lpMsg);
 extern LRESULT DispatchMessageW(const MSG *lpMsg);
 extern void    PostQuitMessage(int nExitCode);
 extern BOOL    DestroyWindow(HWND hWnd);
+extern UINT    SetTimer(HWND hWnd, UINT nIDEvent, UINT uElapse, void *lpTimerFunc);
+extern BOOL    KillTimer(HWND hWnd, UINT uIDEvent);
 
 extern HFONT   CreateFontW(int cHeight, int cWidth, int cEsc, int cOri, int cWeight, DWORD bItalic,
                            DWORD bUnder, DWORD bStrike, DWORD iCharSet, DWORD iOutPrec, DWORD iClipPrec,
@@ -204,11 +207,13 @@ typedef struct {
 
 static char   g_py[MAX_PY_LEN + 2u];
 static DWORD  g_py_len   = 0u;
+static DWORD  g_comp_hwnd = 0u; /* ZH-R7: bind active composition to originating window */
 static YlCand g_cands[MAX_CANDS];
 static DWORD  g_cand_cnt = 0u;
 static DWORD  g_page     = 0u;
 static int    g_quote_dbl_open = 0;
 static int    g_quote_sgl_open = 0;
+static int    g_usr_dirty = 0;  /* ZH-R4: defer disk flush out of synchronous hook path */
 
 /* User frequency memory (persisted to %SystemRoot%\ylime_usr.dat) */
 #define MAX_USR_ITEMS 64u
@@ -335,7 +340,7 @@ static void yl_usr_record(const char *py, const WCHAR *txt, WORD len)
                     for (DWORD k = 0u; k < (DWORD)sizeof(YlUsrEntry); ++k) { t[k] = a[k]; a[k] = b[k]; b[k] = t[k]; }
                     i--;
                 }
-                yl_usr_save();
+                g_usr_dirty = 1;
                 return;
             }
         }
@@ -347,7 +352,7 @@ static void yl_usr_record(const char *py, const WCHAR *txt, WORD len)
     for (WORD k = 0u; k < len; ++k) g_usr[slot].text[k] = txt[k];
     g_usr[slot].len = len;
     g_usr[slot].freq = 1u;
-    yl_usr_save();
+    g_usr_dirty = 1;
 }
 
 static void yl_ime_query(void)
@@ -455,20 +460,23 @@ static void yl_sync_cand_window(void)
     InvalidateRect(g_hwnd_cand, (const RECT *)0, 1);
 }
 
-static void yl_commit_text(const WCHAR *txt, DWORD len)
+static BOOL yl_commit_text(const WCHAR *txt, DWORD len)
 {
-    if (!g_shm || !g_pCommitWide || len == 0u) return;
+    if (!g_shm || !g_pCommitWide || len == 0u) return 0;
     HWND target = (HWND)(uintptr_t)g_shm->target_hwnd;
-    if (target) g_pCommitWide(target, txt, len);
+    if (!target) return 0;
+    return g_pCommitWide(target, txt, len) ? 1 : 0;
 }
 
 static void yl_commit_cand(DWORD idx)
 {
     if (idx >= g_cand_cnt) return;
+    /* ZH-R7: Only clear composition and record frequency if commit actually succeeded */
+    if (!yl_commit_text(g_cands[idx].text, (DWORD)g_cands[idx].len)) return;
     yl_usr_record(g_py, g_cands[idx].text, g_cands[idx].len);
-    yl_commit_text(g_cands[idx].text, (DWORD)g_cands[idx].len);
     g_py_len = 0u;
     g_py[0] = '\0';
+    g_comp_hwnd = 0u;
     g_cand_cnt = 0u;
     g_page = 0u;
     yl_sync_cand_window();
@@ -478,6 +486,7 @@ static void yl_cancel_comp(void)
 {
     g_py_len = 0u;
     g_py[0] = '\0';
+    g_comp_hwnd = 0u;
     g_cand_cnt = 0u;
     g_page = 0u;
     yl_sync_cand_window();
@@ -535,8 +544,14 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
 
     if (!g_shm || (g_shm->flags & YLIME_FLAG_OPEN) == 0u) return 0;
 
+    /* ZH-R7: If focus moved to another window mid-composition, cancel stale composition first */
+    if (g_py_len > 0u && g_comp_hwnd != 0u && g_shm->target_hwnd != g_comp_hwnd) {
+        yl_cancel_comp();
+    }
+
     /* Letter a-z */
     if (vk >= 'A' && vk <= 'Z') {
+        if (g_py_len == 0u) g_comp_hwnd = g_shm->target_hwnd;
         if (g_py_len < MAX_PY_LEN) {
             g_py[g_py_len++] = (char)('a' + (vk - 'A'));
             g_py[g_py_len] = '\0';
@@ -560,8 +575,7 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
         if (vk == 0x0Du /* RETURN: commit raw English letters */) {
             WCHAR raw[MAX_PY_LEN + 2u];
             for (DWORD i = 0u; i < g_py_len; ++i) raw[i] = (WCHAR)(BYTE)g_py[i];
-            yl_commit_text(raw, g_py_len);
-            yl_cancel_comp();
+            if (yl_commit_text(raw, g_py_len)) yl_cancel_comp();
             return 1;
         }
         if (vk == 0x20u /* SPACE: commit 1st candidate on current page */) {
@@ -606,6 +620,14 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_YLIME_KEY) {
         return yl_on_ime_key((UINT)wp, (UINT)lp);
+    }
+    if (msg == WM_YLIME_SYNC) {
+        InvalidateRect(hwnd, (const RECT *)0, 1);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == 1u) {
+        if (g_usr_dirty) { g_usr_dirty = 0; yl_usr_save(); }
+        return 0;
     }
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;
@@ -814,22 +836,31 @@ void mainCRTStartup(void)
         g_shm->hwnd_cand = (uint32_t)(uintptr_t)g_hwnd_cand;
     }
 
-    /* Load global hook DLL and install keyboard hook */
-    HMODULE hhk_dll = LoadLibraryW(u"YLIMEHK.DLL");
-    if (hhk_dll) {
-        g_pInstallHook = (PFN_YlImeInstallHook)GetProcAddress(hhk_dll, "YlImeInstallHook");
-        g_pRemoveHook  = (PFN_YlImeRemoveHook)GetProcAddress(hhk_dll, "YlImeRemoveHook");
-        g_pCommitWide  = (PFN_YlImeCommitWide)GetProcAddress(hhk_dll, "YlImeCommitWide");
-        if (g_pInstallHook && g_hwnd_bar) g_pInstallHook(g_hwnd_bar);
+    /* Load global hook DLL and install keyboard hook (ZH-R4: fail cleanly if SHM/DLL/hook unavailable) */
+    BOOL hook_ok = 0;
+    if (g_shm && g_hwnd_bar) {
+        HMODULE hhk_dll = LoadLibraryW(u"YLIMEHK.DLL");
+        if (hhk_dll) {
+            g_pInstallHook = (PFN_YlImeInstallHook)GetProcAddress(hhk_dll, "YlImeInstallHook");
+            g_pRemoveHook  = (PFN_YlImeRemoveHook)GetProcAddress(hhk_dll, "YlImeRemoveHook");
+            g_pCommitWide  = (PFN_YlImeCommitWide)GetProcAddress(hhk_dll, "YlImeCommitWide");
+            if (g_pInstallHook && g_pCommitWide && g_pInstallHook(g_hwnd_bar)) hook_ok = 1;
+        }
     }
 
-    MSG msg;
-    while (GetMessageW(&msg, (HWND)0, 0u, 0u) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    if (hook_ok) {
+        SetTimer(g_hwnd_bar, 1u, 15000u, (void *)0);
+        MSG msg;
+        while (GetMessageW(&msg, (HWND)0, 0u, 0u) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        KillTimer(g_hwnd_bar, 1u);
     }
 
+    if (g_usr_dirty) { g_usr_dirty = 0; yl_usr_save(); }
     if (g_pRemoveHook) g_pRemoveHook();
+    if (g_hwnd_bar) DestroyWindow(g_hwnd_bar);
     if (g_hwnd_cand) DestroyWindow(g_hwnd_cand);
     if (g_font) DeleteObject(g_font);
     if (g_br_cand) DeleteObject(g_br_cand);

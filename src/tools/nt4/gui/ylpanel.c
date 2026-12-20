@@ -2078,10 +2078,26 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             return;
         }
         WCHAR dst[260];
+        DWORD dir_n = yl_wlen(g_loc_dir);
+        DWORD leaf_n = yl_wlen(g_rem_items[(DWORD)sel].wname);
+        if (leaf_n == 0u || dir_n + 1u + leaf_n >= 259u) {
+            set_status_bar(LTXT(u"Target path too long; copy aborted.", u"目标路径过长，已取消拷入本地。"));
+            return;
+        }
         yl_wcpy(dst, g_loc_dir, 260u);
         DWORD n = yl_wlen(dst);
         if (n > 0u && dst[n - 1u] != '\\') yl_wcat_ascii(dst, "\\", 260u);
         yl_wcat(dst, g_rem_items[(DWORD)sel].wname, 260u);
+        if (GetFileAttributesW(dst) != 0xFFFFFFFFu) {
+            if (MessageBoxW(hwnd,
+                            LTXT(u"A local file with the same name already exists. Overwrite it?",
+                                 u"本地目录已存在同名文件，是否覆盖？"),
+                            LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                            MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                set_status_bar(LTXT(u"Copy cancelled.", u"已取消覆盖。"));
+                return;
+            }
+        }
 
         HCURSOR oc = SetCursor(LoadCursorW(0, IDC_WAIT));
         HANDLE h = open_drv("\\\\.\\USB8089");
@@ -2106,6 +2122,24 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         if (!g_usb_ok || !g_usb_slots[g_cur_slot].media_present) {
             set_status_bar(LTXT(u"No storage media in the selected slot.", u"当前槽位未插入存储介质。"));
             return;
+        }
+        const WCHAR *push_leaf = g_loc_items[(DWORD)sel].name;
+        if (yl_wlen(push_leaf) > 255u) {
+            set_status_bar(LTXT(u"Filename exceeds 255 characters; write aborted.", u"文件名超过 255 字符，已取消写入。"));
+            return;
+        }
+        for (DWORD ri = 0u; ri < g_rem_cnt; ++ri) {
+            if (yl_weq_ci(g_rem_items[ri].wname, push_leaf)) {
+                if (MessageBoxW(hwnd,
+                                LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
+                                     u"移动介质上已存在同名文件，是否覆盖？"),
+                                LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                                MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                    set_status_bar(LTXT(u"Write cancelled.", u"已取消写入。"));
+                    return;
+                }
+                break;
+            }
         }
         WCHAR src[260];
         yl_wcpy(src, g_loc_dir, 260u);

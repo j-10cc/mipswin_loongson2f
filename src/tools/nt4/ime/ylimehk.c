@@ -58,7 +58,7 @@ extern BOOL    GetWindowRect(HWND hWnd, RECT *lpRect);
 extern BOOL    IsWindow(HWND hWnd);
 extern BOOL    IsWindowUnicode(HWND hWnd);
 extern int16_t GetKeyState(int nVirtKey);
-extern LRESULT SendMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
+extern LRESULT SendMessageTimeoutW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, UINT fuFlags, UINT uTimeout, DWORD *lpdwResult);
 extern BOOL    PostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 extern BOOL    PostMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 
@@ -100,7 +100,7 @@ static void yl_update_target_caret(YlImeShm *shm)
     shm->target_tid  = GetCurrentThreadId();
     shm->target_is_unicode = IsWindowUnicode(hw) ? 1u : 0u;
 
-    /* Prefer LX86 IMM32 caret position if active for this window */
+    /* Prefer external IMM32 client caret position if active for this window */
     if (shm->imm_active && shm->imm_hwnd == shm->target_hwnd &&
         (shm->imm_caret_x != 0 || shm->imm_caret_y != 0)) {
         POINT pt;
@@ -131,13 +131,14 @@ static void yl_update_target_caret(YlImeShm *shm)
 static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down, int alt_down)
 {
     if (alt_down) return 0;
-    /* Hotkeys: Ctrl+Space (toggle Chinese/English), Shift+Space (full/half), Ctrl+. (punct) */
+    /* ZH-R4: In English mode, ONLY intercept Ctrl+Space (toggle Chinese/English) so
+     * Shift+Space and Ctrl+. remain 100% available to native editors and apps! */
     if (ctrl_down && !shift_down && vk == VK_SPACE) return 1;
+    if ((flags & YLIME_FLAG_OPEN) == 0u) return 0;
+
     if (shift_down && !ctrl_down && vk == VK_SPACE) return 1;
     if (ctrl_down && !shift_down && vk == VK_OEM_PERIOD) return 1;
     if (ctrl_down) return 0;
-
-    if ((flags & YLIME_FLAG_OPEN) == 0u) return 0;
 
     int composing = ((flags & YLIME_FLAG_COMPOSING) != 0u) ? 1 : 0;
     if (vk >= 'A' && vk <= 'Z') {
@@ -177,8 +178,13 @@ static LRESULT yl_kbd_proc(int nCode, WPARAM wParam, LPARAM lParam)
             if (!is_keyup && yl_is_intercept_vk((UINT)wParam, shm->flags, shift_down, ctrl_down, alt_down)) {
                 yl_update_target_caret(shm);
                 LPARAM kflags = (LPARAM)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
-                LRESULT handled = SendMessageW((HWND)(uintptr_t)shm->hwnd_ime, WM_YLIME_KEY, wParam, kflags);
-                if (handled != 0) return 1;
+                DWORD handled = 0u;
+                /* ZH-R4: Bounded 120ms timeout with SMTO_ABORTIFHUNG|SMTO_BLOCK; pass key through on timeout/hang */
+                if (SendMessageTimeoutW((HWND)(uintptr_t)shm->hwnd_ime, WM_YLIME_KEY, wParam, kflags,
+                                        0x0003u /* SMTO_BLOCK | SMTO_ABORTIFHUNG */, 120u, &handled) != 0 &&
+                    handled != 0u) {
+                    return 1;
+                }
             }
         }
     }
@@ -207,21 +213,20 @@ BOOL YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
     if (!hwnd_target || !text || len == 0u || !IsWindow(hwnd_target)) return 0;
     YlImeShm *shm = yl_get_shm();
 
-    /* Path 1: LX86 IMM32-aware window -> deliver via shared memory + WM_IME_COMPOSITION */
+    /* Path 1: External IMM32-aware window -> deliver via shared memory + WM_IME_COMPOSITION */
     if (shm && shm->imm_active && shm->imm_hwnd == (uint32_t)(uintptr_t)hwnd_target) {
         DWORD n = (len < 63u) ? len : 63u;
         for (DWORD i = 0u; i < n; ++i) shm->result_w[i] = text[i];
         shm->result_w[n] = 0u;
         shm->result_len = n;
         shm->imm_seq++;
-        PostMessageW(hwnd_target, WM_IME_COMPOSITION, (WPARAM)text[0], (LPARAM)GCS_RESULTSTR);
-        return 1;
+        return PostMessageW(hwnd_target, WM_IME_COMPOSITION, (WPARAM)text[0], (LPARAM)GCS_RESULTSTR) ? 1 : 0;
     }
 
-    /* Path 2: Native Unicode window (Notepad, YLPANEL, promoted lx86 W windows) */
+    /* Path 2: Native Unicode window (Notepad, YLPANEL, etc.) — ZH-R7: verify every PostMessage succeeds */
     if (IsWindowUnicode(hwnd_target)) {
         for (DWORD i = 0u; i < len; ++i) {
-            PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1);
+            if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return 0;
         }
         return 1;
     }
@@ -231,12 +236,12 @@ BOOL YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
     int bn = WideCharToMultiByte(936u, 0u, text, (int)len, mb, 128, (const char *)0, (BOOL *)0);
     if (bn > 0) {
         for (int i = 0; i < bn; ++i) {
-            PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[i], 1);
+            if (!PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[i], 1)) return 0;
         }
         return 1;
     }
     for (DWORD i = 0u; i < len; ++i) {
-        PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1);
+        if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return 0;
     }
     return 1;
 }

@@ -26,7 +26,7 @@
       "IsWindowUnicode",
       "PostMessageA",
       "PostMessageW",
-      "SendMessageW",
+      "SendMessageTimeoutW",
       "SetWindowsHookExW",
       "UnhookWindowsHookEx"
     ]

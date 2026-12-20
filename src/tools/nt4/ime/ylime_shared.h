@@ -1,5 +1,5 @@
 /*
- * ylime_shared.h - Shared memory protocol between YLIME.EXE, YLIMEHK.DLL, and LX86 IMM32 bridge
+ * ylime_shared.h - Shared memory protocol between YLIME.EXE, YLIMEHK.DLL, and external IMM32 clients
  * Strict freestanding NT 4.0 MIPS C (no libgcc, no struct assignment).
  */
 #ifndef YLIME_SHARED_H
@@ -33,7 +33,7 @@ typedef struct {
     int          caret_x;       /* screen X of caret */
     int          caret_y;       /* screen Y of caret */
 
-    /* Updated by LX86 IMM32 bridge (when an x86 app calls ImmSetCompositionWindow / ImmSetOpenStatus) */
+    /* Updated by external IMM32 clients (when an app calls ImmSetCompositionWindow / ImmSetOpenStatus) */
     unsigned int imm_hwnd;
     unsigned int imm_active;
     int          imm_caret_x;
