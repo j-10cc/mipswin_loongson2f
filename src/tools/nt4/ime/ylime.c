@@ -99,9 +99,14 @@ typedef struct {
 #define SW_HIDE              0
 #define SW_SHOWNOACTIVATE    4
 #define SWP_NOSIZE           0x0001u
+#define SWP_NOMOVE           0x0002u
+#define SWP_NOZORDER         0x0004u
 #define SWP_NOACTIVATE       0x0010u
 #define SWP_SHOWWINDOW       0x0040u
+#define SWP_HIDEWINDOW       0x0080u
 #define HWND_TOPMOST         ((HWND)(uintptr_t)0xFFFFFFFFu)
+#define GWL_EXSTYLE          (-20)
+#define GW_HWNDNEXT          2u
 
 #define WM_DESTROY           0x0002u
 #define WM_PAINT             0x000Fu
@@ -158,6 +163,7 @@ extern UINT    GetWindowsDirectoryW(WCHAR *lpBuf, UINT uSize);
 extern HANDLE  CreateFileW(const WCHAR *lpFileName, DWORD dwAccess, DWORD dwShare, void *lpSec, DWORD dwDisp, DWORD dwFlags, HANDLE hTmpl);
 extern BOOL    ReadFile(HANDLE hFile, void *lpBuf, DWORD nBytes, DWORD *lpRead, void *lpOv);
 extern BOOL    WriteFile(HANDLE hFile, const void *lpBuf, DWORD nBytes, DWORD *lpWritten, void *lpOv);
+extern DWORD   GetCurrentThreadId(void);
 extern void    ExitProcess(UINT uExitCode);
 
 extern WORD    RegisterClassW(const WNDCLASSW *lpWndClass);
@@ -176,6 +182,19 @@ extern HDC     GetDC(HWND hWnd);
 extern int     ReleaseDC(HWND hWnd, HDC hDC);
 extern HWND    SetCapture(HWND hWnd);
 extern BOOL    ReleaseCapture(void);
+extern BOOL    AttachThreadInput(DWORD idAttach, DWORD idAttachTo, BOOL fAttach);
+extern HWND    GetFocus(void);
+extern HWND    GetForegroundWindow(void);
+extern BOOL    SetForegroundWindow(HWND hWnd);
+extern DWORD   GetWindowThreadProcessId(HWND hWnd, DWORD *lpdwProcessId);
+extern HWND    GetTopWindow(HWND hWnd);
+extern HWND    GetWindow(HWND hWnd, UINT uCmd);
+extern LONG    GetWindowLongW(HWND hWnd, int nIndex);
+extern int     GetClassNameW(HWND hWnd, WCHAR *lpClassName, int nMaxCount);
+extern BOOL    IsWindow(HWND hWnd);
+extern BOOL    IsWindowVisible(HWND hWnd);
+extern BOOL    IsIconic(HWND hWnd);
+extern LRESULT SendMessageTimeoutW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, UINT fuFlags, UINT uTimeout, DWORD *lpdwResult);
 extern int     GetSystemMetrics(int nIndex);
 extern BOOL    SystemParametersInfoW(UINT uiAction, UINT uiParam, void *pvParam, UINT fWinIni);
 extern HDC     BeginPaint(HWND hWnd, PAINTSTRUCT *lpPaint);
@@ -254,12 +273,13 @@ static int       g_menu_y     = 0;
 static int       g_menu_hover = -1;
 static int       g_menu_btn_latched = 0;
 
-/* Drag state for floating status bar */
-static int g_dragging = 0;
-static int g_drag_dx  = 0;
-static int g_drag_dy  = 0;
+/* Drag & button state for floating status bar */
+static int   g_dragging     = 0;
+static int   g_drag_dx      = 0;
+static int   g_drag_dy      = 0;
+static int   g_bar_btn_down = 0;
 
-/* Smart Pinyin composition & dynamic candidate layout state */
+/* Smart Pinyin composition & focus-bound candidate state */
 #define MAX_PY_LEN   24u
 #define MAX_CANDS    128u
 #define PAGE_SIZE    5u
@@ -269,9 +289,16 @@ typedef struct {
     WORD  len;
 } YlCand;
 
+static DWORD  g_ime_tid        = 0u;
+static DWORD  g_last_ext_fg    = 0u;
 static char   g_py[MAX_PY_LEN + 2u];
-static DWORD  g_py_len   = 0u;
-static DWORD  g_comp_hwnd = 0u; /* ZH-R7: bind active composition to originating window */
+static DWORD  g_py_len         = 0u;
+static DWORD  g_comp_top_hwnd  = 0u; /* ZH-R7: originating top-level foreground HWND */
+static DWORD  g_comp_hwnd      = 0u; /* ZH-R7: originating focused child/editor HWND */
+static DWORD  g_comp_tid       = 0u; /* ZH-R7: originating UI thread ID */
+static int    g_focus_timer_on = 0;
+static int    g_cand_pressed   = 0;
+static int    g_cand_down_act  = 0;
 static YlCand g_cands[MAX_CANDS];
 static DWORD  g_cand_cnt = 0u;
 static DWORD  g_page     = 0u;
@@ -664,6 +691,90 @@ static void yl_tray_sync(int remove_icon)
     }
 }
 
+static void yl_hide_noactivate(HWND hw)
+{
+    if (!hw) return;
+    SetWindowPos(hw, (HWND)0, 0, 0, 0, 0,
+                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+}
+
+static int yl_is_own_hwnd(HWND hw)
+{
+    if (!hw) return 0;
+    if (hw == g_hwnd_bar || hw == g_hwnd_cand || hw == g_hwnd_menu) return 1;
+    if (g_ime_tid != 0u && GetWindowThreadProcessId(hw, (DWORD *)0) == g_ime_tid) return 1;
+    return 0;
+}
+
+static int yl_is_shell_tray_hwnd(HWND hw)
+{
+    if (!hw) return 0;
+    WCHAR cls[32];
+    cls[0] = 0u;
+    int n = GetClassNameW(hw, cls, 30);
+    if (n <= 0) return 0;
+    static const WCHAR k_tray[] = u"Shell_TrayWnd";
+    for (int i = 0; ; ++i) {
+        if (cls[i] != k_tray[i]) return 0;
+        if (k_tray[i] == 0u) return 1;
+    }
+}
+
+static HWND yl_find_top_normal_window(void)
+{
+    HWND hw = GetTopWindow((HWND)0);
+    while (hw) {
+        if (!yl_is_own_hwnd(hw) && IsWindowVisible(hw) && !IsIconic(hw) && !yl_is_shell_tray_hwnd(hw)) {
+            LONG ex = GetWindowLongW(hw, GWL_EXSTYLE);
+            if ((ex & WS_EX_TOPMOST) == 0) {
+                RECT rc;
+                rc.left = 0; rc.top = 0; rc.right = 0; rc.bottom = 0;
+                if (GetWindowRect(hw, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                    return hw;
+                }
+            }
+        }
+        hw = GetWindow(hw, GW_HWNDNEXT);
+    }
+    return (HWND)0;
+}
+
+static void yl_restore_foreground_after_ui_click(HWND preferred)
+{
+    HWND fg = GetForegroundWindow();
+    if (fg && !yl_is_own_hwnd(fg)) {
+        if (!yl_is_shell_tray_hwnd(fg)) g_last_ext_fg = (DWORD)(uintptr_t)fg;
+        return;
+    }
+    HWND tgt = preferred;
+    if (!tgt || yl_is_own_hwnd(tgt) || !IsWindow(tgt) || !IsWindowVisible(tgt) || IsIconic(tgt)) {
+        if (g_shm && g_shm->observed_fg_hwnd != 0u) {
+            HWND obs = (HWND)(uintptr_t)g_shm->observed_fg_hwnd;
+            if (!yl_is_own_hwnd(obs) && !yl_is_shell_tray_hwnd(obs) &&
+                 IsWindow(obs) && IsWindowVisible(obs) && !IsIconic(obs)) {
+                tgt = obs;
+            }
+        }
+    }
+    if (!tgt || yl_is_own_hwnd(tgt) || !IsWindow(tgt) || !IsWindowVisible(tgt) || IsIconic(tgt)) {
+        if (g_last_ext_fg != 0u) {
+            HWND lfg = (HWND)(uintptr_t)g_last_ext_fg;
+            if (!yl_is_own_hwnd(lfg) && !yl_is_shell_tray_hwnd(lfg) &&
+                IsWindow(lfg) && IsWindowVisible(lfg) && !IsIconic(lfg)) {
+                tgt = lfg;
+            }
+        }
+    }
+    if (!tgt || yl_is_own_hwnd(tgt) || !IsWindow(tgt) || !IsWindowVisible(tgt) || IsIconic(tgt)) {
+        tgt = yl_find_top_normal_window();
+    }
+    if (tgt && !yl_is_own_hwnd(tgt) && IsWindow(tgt) && IsWindowVisible(tgt) && !IsIconic(tgt)) {
+        SetForegroundWindow(tgt);
+    }
+}
+
+static void yl_cancel_comp(void);
+
 static void yl_menu_close(void)
 {
     if (!g_menu_open) return;
@@ -671,13 +782,14 @@ static void yl_menu_close(void)
     g_menu_hover = -1;
     if (g_hwnd_menu) {
         KillTimer(g_hwnd_menu, 1u);
-        ShowWindow(g_hwnd_menu, SW_HIDE);
+        yl_hide_noactivate(g_hwnd_menu);
     }
 }
 
 static void yl_menu_open_at(int from_tray)
 {
     if (!g_hwnd_menu) return;
+    if (g_py_len > 0u) yl_cancel_comp();
     RECT wa;
     yl_get_work_area(&wa);
     int sx = GetSystemMetrics(SM_CXSCREEN);
@@ -768,7 +880,7 @@ static void yl_sync_cand_window(void)
         g_shm->flags &= ~YLIME_FLAG_COMPOSING;
         g_shm->comp_len = 0u;
         g_shm->comp_w[0] = 0u;
-        ShowWindow(g_hwnd_cand, SW_HIDE);
+        yl_hide_noactivate(g_hwnd_cand);
         return;
     }
     g_shm->flags |= YLIME_FLAG_COMPOSING;
@@ -796,14 +908,163 @@ static void yl_sync_cand_window(void)
     InvalidateRect(g_hwnd_cand, (const RECT *)0, 0);
 }
 
+static void yl_bind_comp_target(void)
+{
+    g_comp_hwnd     = g_shm ? g_shm->target_hwnd : 0u;
+    g_comp_top_hwnd = g_shm ? (g_shm->target_top_hwnd ? g_shm->target_top_hwnd : g_shm->target_hwnd) : 0u;
+    g_comp_tid      = g_shm ? g_shm->target_tid : 0u;
+    if (g_comp_tid == 0u && g_comp_hwnd != 0u) {
+        g_comp_tid = GetWindowThreadProcessId((HWND)(uintptr_t)g_comp_hwnd, (DWORD *)0);
+    }
+    if (g_comp_top_hwnd != 0u && !yl_is_shell_tray_hwnd((HWND)(uintptr_t)g_comp_top_hwnd)) {
+        g_last_ext_fg = g_comp_top_hwnd;
+    }
+    if (g_shm) {
+        g_shm->comp_top_hwnd    = g_comp_top_hwnd;
+        g_shm->comp_hwnd        = g_comp_hwnd;
+        g_shm->comp_tid         = g_comp_tid;
+        g_shm->comp_invalidated = 0u;
+    }
+    if (!g_focus_timer_on && g_hwnd_bar) {
+        SetTimer(g_hwnd_bar, 3u, 50u, (void *)0);
+        g_focus_timer_on = 1;
+    }
+}
+
 static void yl_cancel_comp(void)
 {
-    g_py_len = 0u;
-    g_py[0] = '\0';
-    g_comp_hwnd = 0u;
-    g_cand_cnt = 0u;
-    g_page = 0u;
+    g_py_len        = 0u;
+    g_py[0]         = '\0';
+    g_comp_top_hwnd = 0u;
+    g_comp_hwnd     = 0u;
+    g_comp_tid      = 0u;
+    g_cand_cnt      = 0u;
+    g_page          = 0u;
+    g_cand_pressed  = 0;
+    g_cand_down_act = 0;
+    if (g_shm) {
+        g_shm->comp_top_hwnd    = 0u;
+        g_shm->comp_hwnd        = 0u;
+        g_shm->comp_tid         = 0u;
+        g_shm->comp_invalidated = 0u;
+    }
+    if (g_focus_timer_on && g_hwnd_bar) {
+        KillTimer(g_hwnd_bar, 3u);
+        g_focus_timer_on = 0;
+    }
     yl_sync_cand_window();
+}
+
+static void yl_poll_comp_focus(void)
+{
+    if (g_py_len == 0u) return;
+    if (g_shm && g_shm->comp_invalidated) {
+        yl_cancel_comp();
+        return;
+    }
+    HWND top_hw = (HWND)(uintptr_t)g_comp_top_hwnd;
+    HWND tgt_hw = (HWND)(uintptr_t)g_comp_hwnd;
+    if (!top_hw || !tgt_hw || !IsWindow(top_hw) || !IsWindow(tgt_hw) ||
+        !IsWindowVisible(top_hw) || IsIconic(top_hw)) {
+        yl_cancel_comp();
+        return;
+    }
+    if (g_cand_pressed || g_bar_btn_down || g_dragging) return;
+
+    HWND fg = GetForegroundWindow();
+    if (!fg || yl_is_own_hwnd(fg)) return;
+    if (!yl_is_shell_tray_hwnd(fg)) g_last_ext_fg = (DWORD)(uintptr_t)fg;
+    if ((DWORD)(uintptr_t)fg != g_comp_top_hwnd) {
+        yl_cancel_comp();
+        return;
+    }
+    if (g_comp_tid != 0u && g_comp_tid != g_ime_tid) {
+        DWORD dummy = 0u;
+        if (SendMessageTimeoutW(top_hw, 0u, 0u, 0, 0x0002u /* SMTO_ABORTIFHUNG */, 40u, &dummy) != 0) {
+            BOOL att = AttachThreadInput(g_ime_tid, g_comp_tid, 1);
+            HWND foc = GetFocus();
+            if (att) AttachThreadInput(g_ime_tid, g_comp_tid, 0);
+            if (foc && (DWORD)(uintptr_t)foc != g_comp_hwnd) {
+                yl_cancel_comp();
+                return;
+            }
+            if (!foc && g_comp_hwnd != g_comp_top_hwnd) {
+                yl_cancel_comp();
+                return;
+            }
+        }
+    }
+}
+
+static int yl_verify_comp_still_owner_preclick(void)
+{
+    if (g_py_len == 0u || !g_shm || g_shm->comp_invalidated) return 0;
+    HWND top_hw = (HWND)(uintptr_t)g_comp_top_hwnd;
+    HWND tgt_hw = (HWND)(uintptr_t)g_comp_hwnd;
+    if (!top_hw || !tgt_hw || !IsWindow(top_hw) || !IsWindow(tgt_hw) ||
+        !IsWindowVisible(top_hw) || IsIconic(top_hw)) {
+        return 0;
+    }
+    if (g_shm->observed_fg_hwnd != 0u && g_shm->observed_fg_hwnd != g_comp_top_hwnd) {
+        return 0;
+    }
+    if (g_shm->observed_focus_hwnd != 0u && g_shm->observed_focus_hwnd != g_comp_hwnd) {
+        return 0;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg && !yl_is_own_hwnd(fg) && (DWORD)(uintptr_t)fg != g_comp_top_hwnd) {
+        return 0;
+    }
+    LONG ex = GetWindowLongW(top_hw, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOPMOST) == 0) {
+        HWND top_norm = yl_find_top_normal_window();
+        if (top_norm && top_norm != top_hw) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int yl_verify_and_restore_comp_focus(void)
+{
+    if (!yl_verify_comp_still_owner_preclick()) {
+        yl_cancel_comp();
+        yl_restore_foreground_after_ui_click((HWND)0);
+        return 0;
+    }
+    HWND top_hw = (HWND)(uintptr_t)g_comp_top_hwnd;
+    DWORD dummy = 0u;
+    if (SendMessageTimeoutW(top_hw, 0u, 0u, 0, 0x0002u /* SMTO_ABORTIFHUNG */, 80u, &dummy) == 0) {
+        yl_cancel_comp();
+        return 0;
+    }
+    BOOL att = 0;
+    if (g_comp_tid != 0u && g_comp_tid != g_ime_tid) {
+        att = AttachThreadInput(g_ime_tid, g_comp_tid, 1);
+    }
+    g_shm->restoring_focus = 1u;
+    SetForegroundWindow(top_hw);
+    g_shm->restoring_focus = 0u;
+    HWND live_foc = GetFocus();
+    if (att) {
+        AttachThreadInput(g_ime_tid, g_comp_tid, 0);
+    }
+    if (g_shm->comp_invalidated || GetForegroundWindow() != top_hw) {
+        yl_cancel_comp();
+        yl_restore_foreground_after_ui_click((HWND)0);
+        return 0;
+    }
+    if (live_foc) {
+        if ((DWORD)(uintptr_t)live_foc != g_comp_hwnd) {
+            yl_cancel_comp();
+            return 0;
+        }
+    } else if (g_comp_hwnd != g_comp_top_hwnd) {
+        yl_cancel_comp();
+        return 0;
+    }
+    g_last_ext_fg = g_comp_top_hwnd;
+    return 1;
 }
 
 static void yl_toggle_lang(void)
@@ -822,9 +1083,16 @@ static DWORD yl_commit_text_to(HWND target, const WCHAR *txt, DWORD len)
 
 static void yl_commit_cand(DWORD idx)
 {
-    if (idx >= g_cand_cnt) return;
-    /* ZH-R7: Commit strictly to the composition-bound window g_comp_hwnd. */
-    HWND target = (HWND)(uintptr_t)(g_comp_hwnd ? g_comp_hwnd : (g_shm ? g_shm->target_hwnd : 0u));
+    if (idx >= g_cand_cnt || g_comp_hwnd == 0u || (g_shm && g_shm->comp_invalidated)) {
+        yl_cancel_comp();
+        return;
+    }
+    /* ZH-R7: Commit strictly to the verified composition-bound window g_comp_hwnd (no target_hwnd fallback!). */
+    HWND target = (HWND)(uintptr_t)g_comp_hwnd;
+    if (!IsWindow(target)) {
+        yl_cancel_comp();
+        return;
+    }
     DWORD sent = yl_commit_text_to(target, g_cands[idx].text, (DWORD)g_cands[idx].len);
     if (sent == 0u) return;
     if (sent == (DWORD)g_cands[idx].len) {
@@ -923,14 +1191,17 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
 
     if (!g_shm || (g_shm->flags & YLIME_FLAG_OPEN) == 0u) return 0;
 
-    /* ZH-R7: If focus moved to another window mid-composition, cancel stale composition first */
-    if (g_py_len > 0u && g_comp_hwnd != 0u && g_shm->target_hwnd != g_comp_hwnd) {
+    /* ZH-R7: If focus moved to another window or child control mid-composition, cancel stale composition first */
+    if (g_py_len > 0u &&
+        (g_shm->comp_invalidated ||
+         (g_comp_hwnd != 0u && g_shm->target_hwnd != g_comp_hwnd) ||
+         (g_comp_top_hwnd != 0u && g_shm->target_top_hwnd != 0u && g_shm->target_top_hwnd != g_comp_top_hwnd))) {
         yl_cancel_comp();
     }
 
     /* Letter a-z: enters/continues Pinyin when already composing, or when unshifted & CapsLock is OFF */
     if (vk >= 'A' && vk <= 'Z' && (g_py_len > 0u || (!shift_down && !caps_on))) {
-        if (g_py_len == 0u) g_comp_hwnd = g_shm->target_hwnd;
+        if (g_py_len == 0u) yl_bind_comp_target();
         if (g_py_len < MAX_PY_LEN) {
             g_py[g_py_len++] = (char)('a' + (vk - 'A'));
             g_py[g_py_len] = '\0';
@@ -952,13 +1223,17 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
             return 1;
         }
         if (vk == 0x0Du /* RETURN: commit raw letters (full-width when FULLWIDTH is active!) */) {
+            if (g_comp_hwnd == 0u || g_shm->comp_invalidated || !IsWindow((HWND)(uintptr_t)g_comp_hwnd)) {
+                yl_cancel_comp();
+                return 1;
+            }
             WCHAR raw[MAX_PY_LEN + 2u];
             int is_fw = ((g_shm->flags & YLIME_FLAG_FULLWIDTH) != 0u) ? 1 : 0;
             for (DWORD i = 0u; i < g_py_len; ++i) {
                 unsigned char c = (unsigned char)g_py[i];
                 raw[i] = is_fw ? (WCHAR)yl_ascii_to_fullwidth_w(c) : (WCHAR)c;
             }
-            HWND target = (HWND)(uintptr_t)(g_comp_hwnd ? g_comp_hwnd : g_shm->target_hwnd);
+            HWND target = (HWND)(uintptr_t)g_comp_hwnd;
             DWORD rsent = yl_commit_text_to(target, raw, g_py_len);
             if (rsent != 0u) {
                 if (rsent != g_py_len) {
@@ -1075,6 +1350,10 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_YLIME_KEY) {
         return yl_on_ime_key((UINT)wp, (UINT)lp);
     }
+    if (msg == WM_YLIME_CANCEL) {
+        if (g_py_len > 0u) yl_cancel_comp();
+        return 0;
+    }
     if (msg == WM_YLIME_SYNC) {
         InvalidateRect(hwnd, (const RECT *)0, 0);
         yl_tray_sync(0);
@@ -1085,6 +1364,7 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
             if (g_menu_open) yl_menu_close();
             yl_toggle_lang();
+            yl_restore_foreground_after_ui_click((HWND)0);
         } else if (ev == WM_RBUTTONUP) {
             yl_menu_open_at(1);
         }
@@ -1098,6 +1378,8 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == 2u) {
             if (!g_tray_added) yl_tray_sync(0);
             if (g_tray_added) KillTimer(hwnd, 2u);
+        } else if (wp == 3u) {
+            yl_poll_comp_focus();
         }
         return 0;
     }
@@ -1149,26 +1431,10 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_menu_open) yl_menu_close();
         int x = (int)(int16_t)(lp & 0xFFFF);
         int y = (int)(int16_t)((lp >> 16) & 0xFFFF);
-        int is_cn = (g_shm && (g_shm->flags & YLIME_FLAG_OPEN)) ? 1 : 0;
         if (y >= 3 && y < 23) {
-            if (x >= 56 && x < 82) {
-                yl_toggle_lang();
-                return 0;
-            }
-            if (x >= 84 && x < 110) {
-                if (is_cn && g_shm) {
-                    g_shm->flags ^= YLIME_FLAG_FULLWIDTH;
-                    InvalidateRect(hwnd, (const RECT *)0, 0);
-                }
-                return 0;
-            }
-            if (x >= 112 && x < 140) {
-                if (is_cn && g_shm) {
-                    g_shm->flags ^= YLIME_FLAG_CN_PUNCT;
-                    InvalidateRect(hwnd, (const RECT *)0, 0);
-                }
-                return 0;
-            }
+            if (x >= 56 && x < 82)  { g_bar_btn_down = 1; SetCapture(hwnd); return 0; }
+            if (x >= 84 && x < 110) { g_bar_btn_down = 2; SetCapture(hwnd); return 0; }
+            if (x >= 112 && x < 140){ g_bar_btn_down = 3; SetCapture(hwnd); return 0; }
         }
         POINT pt;
         RECT rc;
@@ -1194,10 +1460,34 @@ static LRESULT yl_bar_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     }
-    if (msg == WM_LBUTTONUP && g_dragging) {
-        g_dragging = 0;
-        ReleaseCapture();
-        return 0;
+    if (msg == WM_LBUTTONUP) {
+        if (g_bar_btn_down) {
+            int btn = g_bar_btn_down;
+            g_bar_btn_down = 0;
+            ReleaseCapture();
+            int x = (int)(int16_t)(lp & 0xFFFF);
+            int y = (int)(int16_t)((lp >> 16) & 0xFFFF);
+            int is_cn = (g_shm && (g_shm->flags & YLIME_FLAG_OPEN)) ? 1 : 0;
+            if (y >= 3 && y < 23) {
+                if (btn == 1 && x >= 56 && x < 82) {
+                    yl_toggle_lang();
+                } else if (btn == 2 && x >= 84 && x < 110 && is_cn && g_shm) {
+                    g_shm->flags ^= YLIME_FLAG_FULLWIDTH;
+                    InvalidateRect(hwnd, (const RECT *)0, 0);
+                } else if (btn == 3 && x >= 112 && x < 140 && is_cn && g_shm) {
+                    g_shm->flags ^= YLIME_FLAG_CN_PUNCT;
+                    InvalidateRect(hwnd, (const RECT *)0, 0);
+                }
+            }
+            yl_restore_foreground_after_ui_click((g_py_len > 0u) ? (HWND)(uintptr_t)g_comp_top_hwnd : (HWND)0);
+            return 0;
+        }
+        if (g_dragging) {
+            g_dragging = 0;
+            ReleaseCapture();
+            yl_restore_foreground_after_ui_click((g_py_len > 0u) ? (HWND)(uintptr_t)g_comp_top_hwnd : (HWND)0);
+            return 0;
+        }
     }
     if (msg == WM_RBUTTONUP) {
         yl_menu_open_at(0);
@@ -1226,6 +1516,23 @@ static void yl_draw_page_arrow(HDC hdc, int bx, int is_right, int active)
         }
         yl_rect_fill(hdc, pos, y, 1, h, active ? g_br_black : g_br_shadow);
     }
+}
+
+static int yl_cand_hit_action(int x, int y)
+{
+    int w = g_cand_w;
+    if (g_cand_pages > 1u && y >= 5 && y < 19) {
+        if (x >= w - 67 && x < w - 52) return -1;
+        if (x >= w - 20 && x < w - 5)  return -2;
+    }
+    if (y >= 24 && y < 44) {
+        for (DWORD i = 0u; i < g_cand_page_cnt; ++i) {
+            if (x >= g_cand_hit_x0[i] && x < g_cand_hit_x1[i]) {
+                return (int)(i + 1u);
+            }
+        }
+    }
+    return 0;
 }
 
 static LRESULT yl_cand_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1295,24 +1602,45 @@ static LRESULT yl_cand_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_LBUTTONDOWN) {
         if (g_menu_open) yl_menu_close();
+        /* ZH-R7: Immediately reject stale clicks if focus already left the originating window/control */
+        if (!yl_verify_comp_still_owner_preclick()) {
+            yl_cancel_comp();
+            yl_restore_foreground_after_ui_click((HWND)0);
+            return 0;
+        }
         int x = (int)(int16_t)(lp & 0xFFFF);
         int y = (int)(int16_t)((lp >> 16) & 0xFFFF);
-        int w = g_cand_w;
-        if (g_cand_pages > 1u && y >= 5 && y < 19) {
-            if (x >= w - 67 && x < w - 52) {
-                if (g_page > 0u) { g_page--; yl_sync_cand_window(); }
-                return 0;
-            }
-            if (x >= w - 20 && x < w - 5) {
-                if ((g_page + 1u) < g_cand_pages) { g_page++; yl_sync_cand_window(); }
-                return 0;
-            }
+        g_cand_pressed  = 1;
+        g_cand_down_act = yl_cand_hit_action(x, y);
+        SetCapture(hwnd);
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP) {
+        if (!g_cand_pressed) return 0;
+        int down_act = g_cand_down_act;
+        g_cand_pressed  = 0;
+        g_cand_down_act = 0;
+        ReleaseCapture();
+
+        /* ZH-R7 + Associated P2: Verify focus ownership & restore active foreground + child focus
+         * BEFORE paging or committing (rejects stale queued clicks without writing or activating old window,
+         * and keeps editor active & focused on normal clicks!). */
+        if (!yl_verify_and_restore_comp_focus()) {
+            return 0;
         }
-        if (y >= 24 && y < 44) {
-            for (DWORD i = 0u; i < g_cand_page_cnt; ++i) {
-                if (x >= g_cand_hit_x0[i] && x < g_cand_hit_x1[i]) {
-                    yl_commit_cand(g_page * PAGE_SIZE + i);
-                    return 0;
+        int x = (int)(int16_t)(lp & 0xFFFF);
+        int y = (int)(int16_t)((lp >> 16) & 0xFFFF);
+        int up_act = yl_cand_hit_action(x, y);
+        if (up_act != 0 && up_act == down_act) {
+            if (up_act == -1) {
+                if (g_page > 0u) { g_page--; yl_sync_cand_window(); }
+            } else if (up_act == -2) {
+                if ((g_page + 1u) < g_cand_pages) { g_page++; yl_sync_cand_window(); }
+            } else if (up_act >= 1 && (DWORD)(up_act - 1) < g_cand_page_cnt) {
+                DWORD comp_top = g_comp_top_hwnd;
+                yl_commit_cand(g_page * PAGE_SIZE + (DWORD)(up_act - 1));
+                if (comp_top != 0u && GetForegroundWindow() != (HWND)(uintptr_t)comp_top) {
+                    yl_restore_foreground_after_ui_click((HWND)(uintptr_t)comp_top);
                 }
             }
         }
@@ -1338,12 +1666,18 @@ static void yl_menu_exec(int item)
     yl_menu_close();
     if (item == 0) {
         yl_toggle_lang();
+        yl_restore_foreground_after_ui_click((HWND)0);
     } else if (item == 1) {
         g_bar_hidden = !g_bar_hidden;
         if (g_hwnd_bar) {
-            ShowWindow(g_hwnd_bar, g_bar_hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
-            if (!g_bar_hidden) InvalidateRect(g_hwnd_bar, (const RECT *)0, 0);
+            if (g_bar_hidden) {
+                yl_hide_noactivate(g_hwnd_bar);
+            } else {
+                ShowWindow(g_hwnd_bar, SW_SHOWNOACTIVATE);
+                InvalidateRect(g_hwnd_bar, (const RECT *)0, 0);
+            }
         }
+        yl_restore_foreground_after_ui_click((HWND)0);
     } else if (item == 2) {
         if (g_hwnd_bar) DestroyWindow(g_hwnd_bar);
     }
@@ -1390,8 +1724,12 @@ static LRESULT yl_menu_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int lx = (int)(int16_t)(lp & 0xFFFF);
         int ly = (int)(int16_t)((lp >> 16) & 0xFFFF);
         int hit = yl_menu_hit_item(lx, ly);
-        if (hit >= 0) yl_menu_exec(hit);
-        else yl_menu_close();
+        if (hit >= 0) {
+            yl_menu_exec(hit);
+        } else {
+            yl_menu_close();
+            yl_restore_foreground_after_ui_click((HWND)0);
+        }
         return 0;
     }
     if (msg == WM_PAINT) {
@@ -1432,7 +1770,8 @@ static LRESULT yl_menu_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 void mainCRTStartup(void)
 {
-    g_hinst = (HINSTANCE)GetModuleHandleW((const WCHAR *)0);
+    g_hinst   = (HINSTANCE)GetModuleHandleW((const WCHAR *)0);
+    g_ime_tid = GetCurrentThreadId();
     HANDLE hmtx = CreateMutexW((void *)0, 1, u"YLIME_SINGLETON_MUTEX");
     if (!hmtx || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (hmtx) CloseHandle(hmtx);
@@ -1517,6 +1856,8 @@ void mainCRTStartup(void)
     if (g_shm) {
         g_shm->hwnd_ime  = (uint32_t)(uintptr_t)g_hwnd_bar;
         g_shm->hwnd_cand = (uint32_t)(uintptr_t)g_hwnd_cand;
+        g_shm->hwnd_menu = (uint32_t)(uintptr_t)g_hwnd_menu;
+        g_shm->ime_tid   = g_ime_tid;
     }
 
     /* Load global hook DLL and install keyboard hook */

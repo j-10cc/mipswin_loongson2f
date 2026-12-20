@@ -6,13 +6,14 @@
 #define YLIME_SHARED_H
 
 #define YLIME_SHM_MAGIC   0x594C494Du /* 'YLIM' */
-#define YLIME_SHM_VERSION 1u
+#define YLIME_SHM_VERSION 2u
 
 /* Custom window messages sent between YLIMEHK.DLL, Explorer tray, and YLIME.EXE */
 #define WM_YLIME_KEY      0x8001u /* wParam = vk, lParam = kflags (bit0=shift, bit1=ctrl, bit2=alt, bit3=caps, bit4=numlock) */
 #define WM_YLIME_SYNC     0x8002u /* notify YLIME.EXE to refresh caret/status */
 #define WM_YLIME_COMMIT   0x8003u /* posted to target window if needed */
 #define WM_YLIME_TRAY     0x8004u /* Shell_NotifyIconW tray callback message */
+#define WM_YLIME_CANCEL   0x8005u /* posted by YLIMEHK CBT/KBD hook when focus leaves active composition target */
 
 /* Flags in YlImeShm.flags */
 #define YLIME_FLAG_OPEN       0x0001u /* 1 = Chinese mode, 0 = English mode */
@@ -98,16 +99,33 @@ static inline unsigned short yl_ascii_to_fullwidth_w(unsigned char ch)
 typedef struct {
     unsigned int magic;
     unsigned int version;
-    unsigned int hwnd_ime;      /* YLIME.EXE hidden/status window handle */
+    unsigned int hwnd_ime;      /* YLIME.EXE floating status window handle */
     unsigned int hwnd_cand;     /* YLIME.EXE candidate window handle */
+    unsigned int hwnd_menu;     /* YLIME.EXE right-click popup menu handle */
+    unsigned int ime_tid;       /* YLIME.EXE UI thread ID */
+    unsigned int hhk_kbd;       /* global WH_KEYBOARD hook handle */
+    unsigned int hhk_cbt;       /* global WH_CBT hook handle */
     unsigned int flags;         /* YLIME_FLAG_* */
 
     /* Updated by YLIMEHK.DLL inside the foreground target process */
+    unsigned int target_top_hwnd;
     unsigned int target_hwnd;
     unsigned int target_tid;
     unsigned int target_is_unicode;
     int          caret_x;       /* screen X of caret */
     int          caret_y;       /* screen Y of caret */
+
+    /* Active composition target bound by YLIME.EXE & guarded synchronously by WH_CBT */
+    unsigned int comp_top_hwnd;
+    unsigned int comp_hwnd;
+    unsigned int comp_tid;
+    unsigned int comp_invalidated;
+    unsigned int restoring_focus;
+
+    /* Live focus/activation observed across desktop threads */
+    unsigned int observed_fg_hwnd;
+    unsigned int observed_focus_hwnd;
+    unsigned int observed_tid;
 
     /* Updated by external IMM32 clients (when an app calls ImmSetCompositionWindow / ImmSetOpenStatus) */
     unsigned int imm_hwnd;

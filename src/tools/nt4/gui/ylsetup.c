@@ -76,6 +76,7 @@ static DWORD         g_crc_tbl[256];
 static BOOL          g_crc_inited = 0u;
 
 static BOOL          g_rollback_failed = 0u;
+static BOOL          g_reg_rollback_failed = 0u;
 static WCHAR         g_unrecovered_bak[260];
 static WCHAR         g_unrecovered_dst[260];
 
@@ -1795,19 +1796,187 @@ static BOOL yl_tx_del(YL_REG_TX_SLOT *s)
     return reg_del_val_ok(s->hk, s->val_name);
 }
 
-static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
+static BOOL yl_tx_rollback_slot(YL_REG_TX_SLOT *s)
 {
     extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
-    BOOL ok = 1u;
-    for (DWORD rev = count; rev > 0u; --rev) {
-        YL_REG_TX_SLOT *s = &slots[rev - 1u];
-        if (!s->touched || !s->hk || !s->captured) continue;
-        if (s->existed) {
-            if (RegSetValueExW(s->hk, s->val_name, 0u, s->typ, s->data, s->cb) != 0) ok = 0u;
-        } else {
-            LONG rc = RegDeleteValueW(s->hk, s->val_name);
-            if (rc != 0 && rc != 2) ok = 0u;
+    if (!s || !s->touched || !s->hk || !s->captured) return 1u;
+    if (s->existed) {
+        BYTE chk[540];
+        DWORD rtyp = 0u, rcb = sizeof(chk);
+        if (RegQueryValueExW(s->hk, s->val_name, 0, &rtyp, chk, &rcb) == 0 &&
+            rtyp == s->typ && rcb == s->cb) {
+            BOOL same = 1u;
+            for (DWORD i = 0u; i < s->cb; ++i) {
+                if (chk[i] != s->data[i]) { same = 0u; break; }
+            }
+            if (same) {
+                s->touched = 0u;
+                return 1u; /* failed write never altered the original value */
+            }
         }
+        if (RegSetValueExW(s->hk, s->val_name, 0u, s->typ, s->data, s->cb) != 0)
+            return 0u;
+        rtyp = 0u;
+        rcb = sizeof(chk);
+        if (RegQueryValueExW(s->hk, s->val_name, 0, &rtyp, chk, &rcb) != 0 ||
+            rtyp != s->typ || rcb != s->cb)
+            return 0u;
+        for (DWORD i = 0u; i < s->cb; ++i) {
+            if (chk[i] != s->data[i]) return 0u;
+        }
+        s->touched = 0u;
+        return 1u;
+    } else {
+        DWORD rtyp = 0u, rcb = 0u;
+        if (RegQueryValueExW(s->hk, s->val_name, 0, &rtyp, 0, &rcb) == 2 /* ERROR_FILE_NOT_FOUND */) {
+            s->touched = 0u;
+            return 1u;
+        }
+        LONG rc = RegDeleteValueW(s->hk, s->val_name);
+        if (rc != 0 && rc != 2) return 0u;
+        rtyp = 0u;
+        rcb = 0u;
+        LONG vrc = RegQueryValueExW(s->hk, s->val_name, 0, &rtyp, 0, &rcb);
+        if (vrc != 2 /* ERROR_FILE_NOT_FOUND */) return 0u;
+        s->touched = 0u;
+        return 1u;
+    }
+}
+
+/* ZH-R1: 3-phase dependency-safe transaction auto-rollback:
+ *   Phase 1: Roll back user settings + active pointers (ACP, OEMCP, Language\Default, MS Shell Dlg)
+ *            FIRST with read-back verification (confirming target NLS mapping before switching).
+ *   Phase 2: Re-read live ACP/OEMCP/Default/MS Shell Dlg and NEVER delete or clobber a dependent
+ *            mapping (936, 10008, 0804, 1004, SimSun) while any active pointer still references it! */
+static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
+{
+    if (!slots || count < 26u) return 0u;
+    BOOL ok = 1u;
+    HKEY hk_fnt = slots[0].hk;
+    HKEY hk_cp  = slots[4].hk;
+    HKEY hk_lg  = slots[8].hk;
+    HKEY hk_fs  = slots[13].hk;
+
+    /* Phase 1a: User-scoped & Run slots (25..15) */
+    for (DWORD rev = count; rev > 15u; --rev) {
+        if (!yl_tx_rollback_slot(&slots[rev - 1u])) ok = 0u;
+    }
+
+    /* Phase 1b: Active machine pointers (ACP=6, OEMCP=7, Default=10, MS Shell Dlg=13, MS Shell Dlg 2=14) */
+    if (slots[6].touched) {
+        const WCHAR *target_acp = (const WCHAR *)(const void *)slots[6].data;
+        if (!slots[6].existed || slots[6].typ != REG_SZ || slots[6].cb < 4u ||
+            !yl_verify_reg_cp_mapping(hk_cp, target_acp, 0u, 0u) ||
+            !yl_tx_rollback_slot(&slots[6])) {
+            ok = 0u;
+        }
+    }
+    if (slots[7].touched) {
+        const WCHAR *target_oem = (const WCHAR *)(const void *)slots[7].data;
+        if (!slots[7].existed || slots[7].typ != REG_SZ || slots[7].cb < 4u ||
+            !yl_verify_reg_cp_mapping(hk_cp, target_oem, 0u, 0u) ||
+            !yl_tx_rollback_slot(&slots[7])) {
+            ok = 0u;
+        }
+    }
+    if (slots[10].touched) {
+        const WCHAR *target_def = (const WCHAR *)(const void *)slots[10].data;
+        if (!slots[10].existed || slots[10].typ != REG_SZ || slots[10].cb < 4u ||
+            !yl_verify_reg_lang_mapping(hk_lg, target_def) ||
+            !yl_tx_rollback_slot(&slots[10])) {
+            ok = 0u;
+        }
+    }
+    if (!yl_tx_rollback_slot(&slots[13])) ok = 0u;
+    if (!yl_tx_rollback_slot(&slots[14])) ok = 0u;
+
+    /* Phase 2a: Dependent CodePage mappings (936=4, 10008=5) — preserve if live ACP/OEMCP still needs them */
+    WCHAR live_acp[32], live_oem[32];
+    BOOL have_live_cp = (hk_cp &&
+                         yl_reg_read_sz_checked(hk_cp, u"ACP", live_acp, 32u) &&
+                         yl_reg_read_sz_checked(hk_cp, u"OEMCP", live_oem, 32u)) ? 1u : 0u;
+    if (slots[4].touched) {
+        BOOL in_use_936 = (!have_live_cp || yl_weq_ci(live_acp, u"936") || yl_weq_ci(live_oem, u"936")) ? 1u : 0u;
+        BOOL can_rb_936 = (!in_use_936) ? 1u : 0u;
+        if (in_use_936 && have_live_cp && slots[4].existed && slots[4].typ == REG_SZ && slots[4].cb >= 4u) {
+            if (g_win_dir[0] == 0u) {
+                can_rb_936 = 1u;
+            } else {
+                WCHAR srel[192], np[260], ntp[260];
+                yl_wcpy(srel, u"System32\\", 192u);
+                yl_wcat(srel, (const WCHAR *)(const void *)slots[4].data, 192u);
+                build_path2(np, g_win_dir, srel);
+                build_path2(ntp, g_win_dir, u"System32\\ntoskrnl.exe");
+                if (!file_exists_w(np) && !file_exists_w(ntp)) can_rb_936 = 1u;
+                else if (yl_verify_cp_nls_file(np, 936u, 2u)) can_rb_936 = 1u;
+            }
+        }
+        if (!can_rb_936 || !yl_tx_rollback_slot(&slots[4])) ok = 0u;
+    }
+    if (slots[5].touched) {
+        BOOL in_use_mac = (!have_live_cp || yl_weq_ci(live_acp, u"10008") || yl_weq_ci(live_oem, u"10008")) ? 1u : 0u;
+        BOOL can_rb_mac = (!in_use_mac) ? 1u : 0u;
+        if (in_use_mac && have_live_cp && slots[5].existed && slots[5].typ == REG_SZ && slots[5].cb >= 4u) {
+            if (g_win_dir[0] == 0u) {
+                can_rb_mac = 1u;
+            } else {
+                WCHAR srel[192], np[260], ntp[260];
+                yl_wcpy(srel, u"System32\\", 192u);
+                yl_wcat(srel, (const WCHAR *)(const void *)slots[5].data, 192u);
+                build_path2(np, g_win_dir, srel);
+                build_path2(ntp, g_win_dir, u"System32\\ntoskrnl.exe");
+                if (!file_exists_w(np) && !file_exists_w(ntp)) can_rb_mac = 1u;
+                else if (yl_verify_cp_nls_file(np, 10008u, 2u)) can_rb_mac = 1u;
+            }
+        }
+        if (!can_rb_mac || !yl_tx_rollback_slot(&slots[5])) ok = 0u;
+    }
+
+    /* Phase 2b: Dependent Language & Locale mappings (0804=8/11, 1004=9/12) */
+    WCHAR live_def[32];
+    BOOL have_live_lg = (hk_lg && yl_reg_read_sz_checked(hk_lg, u"Default", live_def, 32u)) ? 1u : 0u;
+    BOOL need_0804 = (!have_live_lg || yl_weq_ci(live_def, u"0804")) ? 1u : 0u;
+    BOOL need_1004 = (!have_live_lg || yl_weq_ci(live_def, u"1004")) ? 1u : 0u;
+
+    if (slots[8].touched) {
+        if ((need_0804 && !slots[8].existed) || !yl_tx_rollback_slot(&slots[8])) ok = 0u;
+    }
+    if (slots[11].touched) {
+        if ((need_0804 && !slots[11].existed) || !yl_tx_rollback_slot(&slots[11])) ok = 0u;
+    }
+    if (slots[9].touched) {
+        if ((need_1004 && !slots[9].existed) || !yl_tx_rollback_slot(&slots[9])) ok = 0u;
+    }
+    if (slots[12].touched) {
+        if ((need_1004 && !slots[12].existed) || !yl_tx_rollback_slot(&slots[12])) ok = 0u;
+    }
+
+    /* Phase 2c: Dependent Font registrations (0..3) — preserve if live MS Shell Dlg still points to SimSun */
+    BOOL dlg_uses_simsun = 0u;
+    if (!hk_fs || !hk_fnt) {
+        dlg_uses_simsun = 1u;
+    } else {
+        WCHAR d1[64], d2[64];
+        DWORD t1 = 0u, cb1 = sizeof(d1), t2 = 0u, cb2 = sizeof(d2);
+        LONG q1 = RegQueryValueExW(hk_fs, u"MS Shell Dlg", 0, &t1, (BYTE *)d1, &cb1);
+        LONG q2 = RegQueryValueExW(hk_fs, u"MS Shell Dlg 2", 0, &t2, (BYTE *)d2, &cb2);
+        if ((q1 != 0 && q1 != 2) || (q2 != 0 && q2 != 2)) {
+            dlg_uses_simsun = 1u;
+        } else {
+            if (q1 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg", d1, 64u) && yl_weq_ci(d1, u"SimSun"))
+                dlg_uses_simsun = 1u;
+            if (q2 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg 2", d2, 64u) && yl_weq_ci(d2, u"SimSun"))
+                dlg_uses_simsun = 1u;
+        }
+    }
+    for (DWORD rev = 4u; rev > 0u; --rev) {
+        YL_REG_TX_SLOT *fs = &slots[rev - 1u];
+        if (!fs->touched) continue;
+        if (dlg_uses_simsun && !fs->existed) {
+            ok = 0u;
+            continue;
+        }
+        if (!yl_tx_rollback_slot(fs)) ok = 0u;
     }
     return ok;
 }
@@ -2008,7 +2177,9 @@ static BOOL step_install_chinese_display(void)
         }
 
         /* Stage 3: Commit mappings FIRST, re-verify live target NLS mapping, then switch ACP/OEMCP/Default.
-         * On any failure, roll back ONLY values touched in this run (preserving prior active installs!). */
+         * On any failure, roll back ONLY values touched in this run (preserving prior active installs!).
+         * ZH-R1: If auto-rollback or hive flush fails, retain ZhLocaleBackup/ZhUserBackup so /restore-zh can recover! */
+        BOOL clean_new_backups = 0u;
         if (prep_ok) {
             BOOL commit_ok = 1u;
             if (!yl_tx_set_sz(&tx[0], u"YLCHS01.TTF")) commit_ok = 0u;
@@ -2071,12 +2242,22 @@ static BOOL step_install_chinese_display(void)
             if (commit_ok) {
                 reg_ok = 1u;
             } else {
-                if (!yl_tx_rollback(tx, 26u)) g_rollback_failed = 1u;
+                BOOL rb_ok = yl_tx_rollback(tx, 26u);
+                BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0 &&
+                              RegFlushKey(HKEY_CURRENT_USER) == 0) ? 1u : 0u;
+                if (rb_ok && fl_ok) {
+                    clean_new_backups = 1u;
+                } else {
+                    g_reg_rollback_failed = 1u;
+                }
             }
+        } else {
+            /* Stage 2 failed before any live registry value was touched: safe to clean partial new backup markers */
+            clean_new_backups = 1u;
         }
 
-        if (!reg_ok) {
-            /* Clean ONLY backup markers newly created during this failed run */
+        if (!reg_ok && clean_new_backups) {
+            /* Clean ONLY backup markers newly created during this failed run (all touched values confirmed rolled back) */
             for (DWORD i = 0u; i < 15u; ++i) {
                 if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
             }
@@ -2396,6 +2577,65 @@ static BOOL yl_restore_optional_subkey_val(HKEY hk_root, const WCHAR *subkey, HK
     return ok;
 }
 
+static BOOL yl_is_legacy_ylime_run_cmd(const WCHAR *s)
+{
+    if (!s || s[0] == 0u) return 0u;
+    DWORD i = 0u;
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    BOOL quoted = 0u;
+    if (s[i] == '"') { quoted = 1u; i++; }
+    DWORD start = i;
+    while (s[i] != 0u && !(quoted && s[i] == '"')) i++;
+    DWORD end = i;
+    if (quoted) {
+        if (s[i] != '"') return 0u;
+        i++;
+    }
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    if (s[i] != 0u || end <= start) return 0u;
+
+    /* Match only paths ending in \System32\YLIME.EXE (or bare YLIME.EXE) written by YLSETUP */
+    static const char k_tail_full[] = "\\SYSTEM32\\YLIME.EXE";
+    static const char k_tail_bare[] = "YLIME.EXE";
+    DWORD plen = end - start;
+    if (plen == 9u) {
+        for (DWORD k = 0u; k < 9u; ++k) {
+            WCHAR c = s[start + k];
+            if (c >= 'a' && c <= 'z') c = (WCHAR)(c - 32u);
+            if (c != (WCHAR)k_tail_bare[k]) return 0u;
+        }
+        return 1u;
+    }
+    if (plen < 19u) return 0u;
+    for (DWORD k = 0u; k < 19u; ++k) {
+        WCHAR c = s[end - 19u + k];
+        if (c == '/') c = '\\';
+        if (c >= 'a' && c <= 'z') c = (WCHAR)(c - 32u);
+        if (c != (WCHAR)k_tail_full[k]) return 0u;
+    }
+    return 1u;
+}
+
+static BOOL yl_clean_legacy_ylime_run_val(HKEY hk_run, BOOL *out_deleted)
+{
+    if (out_deleted) *out_deleted = 0u;
+    WCHAR cmd[300];
+    DWORD typ = 0u, cb = sizeof(cmd);
+    LONG qrc = RegQueryValueExW(hk_run, u"Yeeloong8089B_PinyinIME", 0, &typ, (BYTE *)cmd, &cb);
+    if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u;
+    if (qrc == 234 /* ERROR_MORE_DATA */) return 1u; /* custom long user command -> preserve */
+    if (qrc != 0) return 0u;
+    if (typ != REG_SZ || cb < 4u || (cb & 1u) != 0u || cb > sizeof(cmd)) return 1u; /* custom non-SZ -> preserve */
+    DWORD wlen = cb >> 1;
+    cmd[(wlen < 300u) ? wlen : 299u] = 0u;
+    if (!yl_is_legacy_ylime_run_cmd(cmd)) {
+        return 1u; /* user-customized command under same value name -> preserve! */
+    }
+    if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_PinyinIME")) return 0u;
+    if (out_deleted) *out_deleted = 1u;
+    return 1u;
+}
+
 /* ZH-R1: Phased dependency-safe locale & codepage restore:
  *   1. Distinguish ERROR_FILE_NOT_FOUND (2) from ERROR_ACCESS_DENIED / read failures.
  *   2. Verify target ACP/OEMCP/Language\Default mappings & NLS payloads BEFORE mutating active pointers.
@@ -2577,14 +2817,16 @@ static int yl_restore_zh_locale(void)
         RegCloseKey(hk_bk_u);
     }
 
-    /* Clean YLIME auto-start when no ImeRun backup record existed (legacy cycle) and from legacy HKLM\Run */
+    /* Clean YLIME auto-start when no ImeRun backup record existed (legacy cycle) ONLY if value still points
+     * to our System32\YLIME.EXE payload (preserving any user-custom command on repeat /restore-zh runs!). */
     HKEY hk_run = 0;
     if (!had_imerun_bk) {
         LONG rcu = RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run);
         if (rcu == 0 && hk_run) {
-            if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_PinyinIME")) rc = -1;
+            BOOL del_cu = 0u;
+            if (!yl_clean_legacy_ylime_run_val(hk_run, &del_cu)) rc = -1;
             RegCloseKey(hk_run);
-            if (RegFlushKey(HKEY_CURRENT_USER) != 0) rc = -1;
+            if (del_cu && RegFlushKey(HKEY_CURRENT_USER) != 0) rc = -1;
         } else if (rcu != 2 /* ERROR_FILE_NOT_FOUND */) {
             rc = -1;
         }
@@ -2592,9 +2834,10 @@ static int yl_restore_zh_locale(void)
     hk_run = 0;
     LONG rlm = RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run);
     if (rlm == 0 && hk_run) {
-        if (!reg_del_val_ok(hk_run, u"Yeeloong8089B_PinyinIME")) rc = -1;
+        BOOL del_lm = 0u;
+        if (!yl_clean_legacy_ylime_run_val(hk_run, &del_lm)) rc = -1;
         RegCloseKey(hk_run);
-        if (RegFlushKey(HKEY_LOCAL_MACHINE) != 0) rc = -1;
+        if (del_lm && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) rc = -1;
     } else if (rlm != 2 /* ERROR_FILE_NOT_FOUND */) {
         rc = -1;
     }
@@ -2820,6 +3063,11 @@ static BOOL run_installation_core(BOOL gui_mode)
         return 0u;
     }
 
+    g_rollback_failed = 0u;
+    g_reg_rollback_failed = 0u;
+    g_unrecovered_bak[0] = 0u;
+    g_unrecovered_dst[0] = 0u;
+
     HCURSOR old_cur = 0;
     if (gui_mode) {
         EnableWindow(g_btn_install, 0);
@@ -2891,6 +3139,16 @@ static BOOL run_installation_core(BOOL gui_mode)
         if (gui_mode) {
             MessageBoxW(g_hwnd, msg_bak,
                         u"Yeeloong 8089B Setup - Manual Recovery Path", MB_OK | MB_ICONWARNING);
+        }
+    } else if (g_reg_rollback_failed) {
+        static const WCHAR k_reg_rb_msg[] =
+            u"Registry auto-rollback was incomplete. Boot-critical NLS mappings and "
+            u"ZhLocaleBackup were preserved. Run 'YLSETUP /restore-zh' to recover.";
+        set_ui_status(u"CRITICAL: Registry rollback incomplete! Active mappings & backup preserved.",
+                      u"System remains bootable. Run 'YLSETUP /restore-zh' to complete restore.", 26u);
+        if (gui_mode) {
+            MessageBoxW(g_hwnd, k_reg_rb_msg,
+                        u"Yeeloong 8089B Setup - Registry Recovery", MB_OK | MB_ICONWARNING);
         }
     } else {
         set_ui_status(u"Installation incomplete: one or more files, services, or settings failed.",
@@ -3259,7 +3517,7 @@ void mainCRTStartup(void)
 
     if (yl_whas_flag_ci(cmd, "silent")) {
         BOOL ok = run_installation_core(0u);
-        ExitProcess(ok ? 0u : (g_rollback_failed ? 2u : 1u));
+        ExitProcess(ok ? 0u : ((g_rollback_failed || g_reg_rollback_failed) ? 2u : 1u));
     }
 
     InitCommonControls();

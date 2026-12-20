@@ -28,7 +28,12 @@ typedef struct { LONG left; LONG top; LONG right; LONG bottom; } RECT;
 #define DLL_PROCESS_ATTACH 1u
 #define DLL_PROCESS_DETACH 0u
 #define WH_KEYBOARD        2
+#define WH_CBT             5
 #define HC_ACTION          0
+#define HCBT_MINMAX        1
+#define HCBT_DESTROYWND    4
+#define HCBT_ACTIVATE      5
+#define HCBT_SETFOCUS      9
 #define FILE_MAP_ALL_ACCESS 0x000F001Fu
 #define WM_CHAR            0x0102u
 #define WM_IME_COMPOSITION 0x010Fu
@@ -64,10 +69,11 @@ extern LRESULT SendMessageTimeoutW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
 extern BOOL    PostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 extern BOOL    PostMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 
-static HINSTANCE g_hinst = (HINSTANCE)0;
-static HHOOK     g_hhk   = (HHOOK)0;
-static HANDLE    g_hmap  = (HANDLE)0;
-static YlImeShm *g_shm   = (YlImeShm *)0;
+static HINSTANCE g_hinst   = (HINSTANCE)0;
+static HHOOK     g_hhk     = (HHOOK)0;
+static HHOOK     g_hhk_cbt = (HHOOK)0;
+static HANDLE    g_hmap    = (HANDLE)0;
+static YlImeShm *g_shm     = (YlImeShm *)0;
 
 static YlImeShm *yl_get_shm(void)
 {
@@ -80,7 +86,7 @@ static YlImeShm *yl_get_shm(void)
         g_hmap = (HANDLE)0;
         return (YlImeShm *)0;
     }
-    if (g_shm->magic != YLIME_SHM_MAGIC) {
+    if (g_shm->magic != YLIME_SHM_MAGIC || g_shm->version != YLIME_SHM_VERSION) {
         UnmapViewOfFile(g_shm);
         CloseHandle(g_hmap);
         g_shm = (YlImeShm *)0;
@@ -90,17 +96,43 @@ static YlImeShm *yl_get_shm(void)
     return g_shm;
 }
 
+static int yl_is_ime_hwnd(const YlImeShm *shm, uint32_t hw)
+{
+    if (!shm || hw == 0u) return 0;
+    return (hw == shm->hwnd_ime || hw == shm->hwnd_cand || hw == shm->hwnd_menu) ? 1 : 0;
+}
+
+static void yl_invalidate_comp_from_hook(YlImeShm *shm)
+{
+    if (!shm) return;
+    if ((shm->flags & YLIME_FLAG_COMPOSING) != 0u && !shm->comp_invalidated) {
+        shm->comp_invalidated = 1u;
+        if (shm->hwnd_ime != 0u && IsWindow((HWND)(uintptr_t)shm->hwnd_ime)) {
+            PostMessageW((HWND)(uintptr_t)shm->hwnd_ime, WM_YLIME_CANCEL, 0u, 0);
+        }
+    }
+}
+
 static void yl_update_target_caret(YlImeShm *shm)
 {
-    HWND hw = GetFocus();
-    if (!hw) hw = GetForegroundWindow();
+    DWORD cur_tid = GetCurrentThreadId();
+    if (cur_tid == shm->ime_tid) return;
+    HWND fg  = GetForegroundWindow();
+    HWND foc = GetFocus();
+    HWND hw  = foc ? foc : fg;
     if (!hw) return;
-    if ((uint32_t)(uintptr_t)hw == shm->hwnd_ime || (uint32_t)(uintptr_t)hw == shm->hwnd_cand)
+    if (yl_is_ime_hwnd(shm, (uint32_t)(uintptr_t)hw) ||
+        (fg && yl_is_ime_hwnd(shm, (uint32_t)(uintptr_t)fg))) {
         return;
+    }
 
-    shm->target_hwnd = (uint32_t)(uintptr_t)hw;
-    shm->target_tid  = GetCurrentThreadId();
-    shm->target_is_unicode = IsWindowUnicode(hw) ? 1u : 0u;
+    shm->target_top_hwnd     = (uint32_t)(uintptr_t)(fg ? fg : hw);
+    shm->target_hwnd         = (uint32_t)(uintptr_t)hw;
+    shm->target_tid          = cur_tid;
+    shm->target_is_unicode   = IsWindowUnicode(hw) ? 1u : 0u;
+    shm->observed_fg_hwnd    = shm->target_top_hwnd;
+    shm->observed_focus_hwnd = shm->target_hwnd;
+    shm->observed_tid        = cur_tid;
 
     /* Prefer external IMM32 client caret position if active for this window */
     if (shm->imm_active && shm->imm_hwnd == shm->target_hwnd &&
@@ -169,20 +201,87 @@ static int yl_is_intercept_vk(UINT vk, UINT flags, int shift_down, int ctrl_down
     return 0;
 }
 
+/* ZH-R7: Synchronous WH_CBT observer immediately invalidates active composition whenever
+ * another top-level window activates, another child control gains focus, or the target minimizes/closes. */
+static LRESULT yl_cbt_proc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    YlImeShm *shm = yl_get_shm();
+    if (shm && nCode >= 0) {
+        DWORD cur_tid = GetCurrentThreadId();
+        uint32_t hw = (uint32_t)(uintptr_t)wParam;
+        if (nCode == HCBT_ACTIVATE) {
+            if (hw != 0u && cur_tid != shm->ime_tid && !yl_is_ime_hwnd(shm, hw)) {
+                shm->observed_fg_hwnd = hw;
+                if (shm->comp_top_hwnd != 0u && hw != shm->comp_top_hwnd) {
+                    yl_invalidate_comp_from_hook(shm);
+                }
+            }
+        } else if (nCode == HCBT_SETFOCUS) {
+            if (hw != 0u && cur_tid != shm->ime_tid && !yl_is_ime_hwnd(shm, hw)) {
+                shm->observed_focus_hwnd = hw;
+                shm->observed_tid = cur_tid;
+                HWND fg = GetForegroundWindow();
+                if (fg && !yl_is_ime_hwnd(shm, (uint32_t)(uintptr_t)fg)) {
+                    shm->observed_fg_hwnd = (uint32_t)(uintptr_t)fg;
+                }
+                if (shm->comp_hwnd != 0u && hw != shm->comp_hwnd) {
+                    /* Allow transient top-frame WM_SETFOCUS during SetForegroundWindow(comp_top_hwnd),
+                     * which immediately forwards focus to its active child and is verified by GetFocus(). */
+                    if (!(shm->restoring_focus && hw == shm->comp_top_hwnd)) {
+                        yl_invalidate_comp_from_hook(shm);
+                    }
+                }
+            }
+        } else if (nCode == HCBT_MINMAX) {
+            UINT cmd = (UINT)(lParam & 0xFFFF);
+            if ((cmd == 2u /* SW_SHOWMINIMIZED */ || cmd == 6u /* SW_MINIMIZE */ || cmd == 7u /* SW_SHOWMINNOACTIVE */) &&
+                hw != 0u && (hw == shm->comp_top_hwnd || hw == shm->comp_hwnd)) {
+                yl_invalidate_comp_from_hook(shm);
+            }
+        } else if (nCode == HCBT_DESTROYWND) {
+            if (hw != 0u && (hw == shm->comp_top_hwnd || hw == shm->comp_hwnd)) {
+                yl_invalidate_comp_from_hook(shm);
+            }
+        }
+    }
+    return CallNextHookEx(shm ? (HHOOK)(uintptr_t)shm->hhk_cbt : g_hhk_cbt, nCode, wParam, lParam);
+}
+
 static LRESULT yl_kbd_proc(int nCode, WPARAM wParam, LPARAM lParam)
 {
+    YlImeShm *shm = yl_get_shm();
     if (nCode == HC_ACTION) {
         /* Bit 31 == 0 means key down; bit 31 == 1 means key up */
         int is_keyup = ((lParam & (LPARAM)0x80000000u) != 0) ? 1 : 0;
-        YlImeShm *shm = yl_get_shm();
         if (shm && shm->hwnd_ime != 0u && IsWindow((HWND)(uintptr_t)shm->hwnd_ime)) {
+            DWORD cur_tid = GetCurrentThreadId();
+            if (!is_keyup && cur_tid != shm->ime_tid) {
+                HWND fg  = GetForegroundWindow();
+                HWND foc = GetFocus();
+                HWND eff = foc ? foc : fg;
+                if (eff && !yl_is_ime_hwnd(shm, (uint32_t)(uintptr_t)eff)) {
+                    uint32_t eff_u = (uint32_t)(uintptr_t)eff;
+                    uint32_t fg_u  = (uint32_t)(uintptr_t)(fg ? fg : eff);
+                    shm->observed_fg_hwnd    = fg_u;
+                    shm->observed_focus_hwnd = eff_u;
+                    shm->observed_tid        = cur_tid;
+                    if ((shm->flags & YLIME_FLAG_COMPOSING) != 0u && !shm->comp_invalidated) {
+                        if ((shm->comp_hwnd != 0u && eff_u != shm->comp_hwnd) ||
+                            (shm->comp_top_hwnd != 0u && fg_u != shm->comp_top_hwnd)) {
+                            yl_invalidate_comp_from_hook(shm);
+                        }
+                    }
+                }
+            }
             int shift_down = ((GetKeyState((int)VK_SHIFT) & (int16_t)0x8000) != 0) ? 1 : 0;
             int ctrl_down  = ((GetKeyState((int)VK_CONTROL) & (int16_t)0x8000) != 0) ? 1 : 0;
             int alt_down   = ((GetKeyState((int)VK_MENU) & (int16_t)0x8000) != 0) ? 1 : 0;
             int caps_on    = ((GetKeyState((int)VK_CAPITAL) & (int16_t)0x0001) != 0) ? 1 : 0;
             int numlock_on = ((GetKeyState((int)VK_NUMLOCK) & (int16_t)0x0001) != 0) ? 1 : 0;
-            if (!is_keyup && yl_is_intercept_vk((UINT)wParam, shm->flags, shift_down, ctrl_down, alt_down,
-                                                caps_on, numlock_on)) {
+            UINT eff_flags = shm->comp_invalidated ? (shm->flags & ~YLIME_FLAG_COMPOSING) : shm->flags;
+            if (!is_keyup && cur_tid != shm->ime_tid &&
+                yl_is_intercept_vk((UINT)wParam, eff_flags, shift_down, ctrl_down, alt_down,
+                                   caps_on, numlock_on)) {
                 yl_update_target_caret(shm);
                 LPARAM kflags = (LPARAM)((shift_down ? YLIME_KFLAG_SHIFT : 0u) |
                                          (ctrl_down  ? YLIME_KFLAG_CTRL  : 0u) |
@@ -199,23 +298,43 @@ static LRESULT yl_kbd_proc(int nCode, WPARAM wParam, LPARAM lParam)
             }
         }
     }
-    return CallNextHookEx(g_hhk, nCode, wParam, lParam);
+    return CallNextHookEx(shm ? (HHOOK)(uintptr_t)shm->hhk_kbd : g_hhk, nCode, wParam, lParam);
 }
 
 BOOL YlImeInstallHook(HWND hwnd_ime)
 {
     YlImeShm *shm = yl_get_shm();
-    if (shm) shm->hwnd_ime = (uint32_t)(uintptr_t)hwnd_ime;
-    if (g_hhk) return 1;
-    g_hhk = SetWindowsHookExW(WH_KEYBOARD, (void *)yl_kbd_proc, g_hinst, 0u);
-    return g_hhk ? 1 : 0;
+    if (shm) {
+        shm->hwnd_ime = (uint32_t)(uintptr_t)hwnd_ime;
+        shm->ime_tid  = GetCurrentThreadId();
+    }
+    if (!g_hhk) {
+        g_hhk = SetWindowsHookExW(WH_KEYBOARD, (void *)yl_kbd_proc, g_hinst, 0u);
+    }
+    if (!g_hhk_cbt) {
+        g_hhk_cbt = SetWindowsHookExW(WH_CBT, (void *)yl_cbt_proc, g_hinst, 0u);
+    }
+    if (shm) {
+        shm->hhk_kbd = (uint32_t)(uintptr_t)g_hhk;
+        shm->hhk_cbt = (uint32_t)(uintptr_t)g_hhk_cbt;
+    }
+    return (g_hhk && g_hhk_cbt) ? 1 : 0;
 }
 
 void YlImeRemoveHook(void)
 {
+    YlImeShm *shm = yl_get_shm();
+    if (g_hhk_cbt) {
+        UnhookWindowsHookEx(g_hhk_cbt);
+        g_hhk_cbt = (HHOOK)0;
+    }
     if (g_hhk) {
         UnhookWindowsHookEx(g_hhk);
         g_hhk = (HHOOK)0;
+    }
+    if (shm) {
+        shm->hhk_kbd = 0u;
+        shm->hhk_cbt = 0u;
     }
 }
 

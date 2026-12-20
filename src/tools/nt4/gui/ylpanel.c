@@ -148,11 +148,19 @@ static BOOL               g_diag_ok = 0u;
 static BOOL               g_banner_shown = 0u;
 
 /* USB Dual-Pane File Browser state */
-static DWORD         g_cur_slot = 0u;
-static DWORD         g_rem_dir_clus[3] = { 0u, 0u, 0u };
-static WCHAR         g_rem_dir_disp[3][120];
-static YL_FAT_DIRENT g_rem_items[YL_MAX_DIR_ITEMS];
-static DWORD         g_rem_cnt = 0u;
+static DWORD             g_cur_slot = 0u;
+static YL_FAT_BROWSE_CTX g_rem_bctx[3];
+static WCHAR             g_rem_dir_disp[3][120];
+static YL_FAT_DIRENT     g_rem_items[YL_MAX_DIR_ITEMS];
+static DWORD             g_rem_cnt = 0u;
+
+static void reset_rem_slot_to_root(DWORD sl)
+{
+    if (sl >= 3u) return;
+    yl_zero(&g_rem_bctx[sl], sizeof(g_rem_bctx[sl]));
+    g_rem_dir_disp[sl][0] = 0u;
+    if (sl == g_cur_slot) g_rem_cnt = 0u;
+}
 
 typedef struct {
     BOOL  is_dir;
@@ -651,6 +659,7 @@ static void query_usb_all(void)
     if (h == INVALID_HANDLE_VALUE) {
         g_usb_ok = 0u;
         g_diag_ok = 0u;
+        for (DWORD i = 0u; i < 3u; ++i) reset_rem_slot_to_root(i);
         return;
     }
     DWORD ret = 0u;
@@ -660,8 +669,14 @@ static void query_usb_all(void)
     DeviceIoControl(h, IOCTL_USB8089_GET_DEVICES, 0, 0u, g_usb_devs, sizeof(g_usb_devs), &ret, 0);
     yl_zero(g_usb_slots, sizeof(g_usb_slots));
     DeviceIoControl(h, IOCTL_USB8089_GET_SLOTS, 0, 0u, g_usb_slots, sizeof(g_usb_slots), &ret, 0);
-    for (DWORD i = 0u; i < USB8089_MAX_SLOTS; ++i)
+    for (DWORD i = 0u; i < USB8089_MAX_SLOTS; ++i) {
         g_usb_slot_fat32[i] = yl_slot_is_fat32(h, &g_usb_slots[i]);
+        if (!g_usb_ok || !g_usb_slots[i].dev_present || !g_usb_slots[i].media_present ||
+            g_usb_slots[i].media_id == 0u ||
+            (g_rem_bctx[i].media_id != 0u && g_usb_slots[i].media_id != g_rem_bctx[i].media_id)) {
+            reset_rem_slot_to_root(i);
+        }
+    }
     yl_zero(g_usb_hids, sizeof(g_usb_hids));
     DeviceIoControl(h, IOCTL_USB8089_GET_HID_INFO, 0, 0u, g_usb_hids, sizeof(g_usb_hids), &ret, 0);
     yl_zero(&g_m0_diag, sizeof(g_m0_diag));
@@ -712,6 +727,7 @@ static void refresh_rem_dir(void)
     SendMessageW(g_lb_rem, LB_RESETCONTENT, 0u, 0);
     g_rem_cnt = 0u;
     if (!g_usb_ok || !g_usb_slots[g_cur_slot].dev_present || !g_usb_slots[g_cur_slot].media_present) {
+        reset_rem_slot_to_root(g_cur_slot);
         SendMessageW(g_lb_rem, LB_ADDSTRING, 0u,
                      (LONG)(uintptr_t)LTXT(u"[Empty slot - insert media & click 'Rescan']",
                                            u"[空槽位 - 插入后点「重新加载」]"));
@@ -721,11 +737,16 @@ static void refresh_rem_dir(void)
     }
     HANDLE h = open_drv("\\\\.\\USB8089");
     if (h == INVALID_HANDLE_VALUE) {
+        reset_rem_slot_to_root(g_cur_slot);
         SendMessageW(g_lb_rem, WM_SETREDRAW, 1u, 0);
         return;
     }
+    DWORD mid = 0u;
     YL_FAT_VOL v;
-    if (!yl_fat_mount_vol(h, g_cur_slot, &v)) {
+    if (!yl_query_slot_media_id(h, g_cur_slot, &mid) || mid == 0u ||
+        !yl_fat_mount_vol_bound(h, g_cur_slot, mid, &v)) {
+        g_fat_active_mid = 0u;
+        reset_rem_slot_to_root(g_cur_slot);
         CloseHandle(h);
         SendMessageW(g_lb_rem, LB_ADDSTRING, 0u,
                      (LONG)(uintptr_t)LTXT(u"[Unrecognized volume format]", u"[无法识别的分区格式]"));
@@ -733,9 +754,19 @@ static void refresh_rem_dir(void)
         if (g_cur_tab == TAB_USB) InvalidateRect(g_lb_rem, 0, 1);
         return;
     }
-    DWORD dclus = g_rem_dir_clus[g_cur_slot];
-    if (dclus == 0u && v.is_fat32) dclus = v.root_clus;
+    if (g_rem_bctx[g_cur_slot].media_id != 0u && g_rem_bctx[g_cur_slot].media_id != mid) {
+        reset_rem_slot_to_root(g_cur_slot);
+    }
+    DWORD dclus = 0u;
+    if (!yl_fat_resolve_dir_path(h, &v, g_rem_bctx[g_cur_slot].dir_path, &dclus)) {
+        g_rem_bctx[g_cur_slot].dir_path[0] = 0u;
+        g_rem_dir_disp[g_cur_slot][0] = 0u;
+        dclus = v.is_fat32 ? v.root_clus : 0u;
+    }
+    g_rem_bctx[g_cur_slot].media_id = mid;
+    g_rem_bctx[g_cur_slot].dir_clus = dclus;
     yl_fat_scan_dir(h, &v, dclus, 0, 0, g_rem_items, YL_MAX_DIR_ITEMS, &g_rem_cnt, 0);
+    g_fat_active_mid = 0u;
     CloseHandle(h);
 
     for (DWORD i = 0u; i < g_rem_cnt; ++i) {
@@ -812,6 +843,11 @@ static void populate_usb_tree_popup(void)
     if (!g_tree_list) return;
     SendMessageW(g_tree_list, LB_RESETCONTENT, 0u, 0);
     query_usb_all();
+    if (g_cur_tab == TAB_USB && g_rem_bctx[g_cur_slot].media_id == 0u) {
+        refresh_slot_combo();
+        refresh_rem_dir();
+        if (g_page) InvalidateRect(g_page, 0, 0);
+    }
     if (!g_usb_ok) {
         SendMessageW(g_tree_list, LB_ADDSTRING, 0u,
                      (LONG)(uintptr_t)LTXT(u"[USB8089.SYS driver not loaded]", u"[USB8089.SYS 驱动未加载]"));
@@ -1964,8 +2000,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             DeviceIoControl(h, IOCTL_USB8089_RESCAN, 0, 0u, 0, 0u, &ret, 0);
             CloseHandle(h);
         }
-        g_rem_dir_clus[0] = 0u; g_rem_dir_clus[1] = 0u; g_rem_dir_clus[2] = 0u;
-        g_rem_dir_disp[0][0] = 0u; g_rem_dir_disp[1][0] = 0u; g_rem_dir_disp[2][0] = 0u;
+        for (DWORD i = 0u; i < 3u; ++i) reset_rem_slot_to_root(i);
         query_usb_all();
         refresh_slot_combo();
         refresh_rem_dir();
@@ -2000,6 +2035,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             DWORD sl = g_cur_slot, ret = 0u;
             BOOL ej_ok = DeviceIoControl(h, IOCTL_USB8089_EJECT_SLOT, &sl, 4u, 0, 0u, &ret, 0);
             CloseHandle(h);
+            if (ej_ok) reset_rem_slot_to_root(sl);
             query_usb_all();
             refresh_slot_combo();
             refresh_rem_dir();
@@ -2015,13 +2051,30 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
     if (id == ID_USB_REMLIST && code == LBN_DBLCLK) {
         LONG sel = SendMessageW(g_lb_rem, LB_GETCURSEL, 0u, 0);
         if (sel >= 0 && (DWORD)sel < g_rem_cnt && (g_rem_items[(DWORD)sel].attr & 0x10u)) {
-            g_rem_dir_clus[g_cur_slot] = g_rem_items[(DWORD)sel].first_clus;
-            if (c_streq_cs(g_rem_items[(DWORD)sel].name, "..")) {
-                g_rem_dir_disp[g_cur_slot][0] = 0u;
-            } else {
-                yl_wcat_ascii(g_rem_dir_disp[g_cur_slot], "\\", 120u);
-                yl_wcat(g_rem_dir_disp[g_cur_slot], g_rem_items[(DWORD)sel].wname, 120u);
+            const WCHAR *wn = g_rem_items[(DWORD)sel].wname;
+            if (wn[0] == '.' && wn[1] == '.' && wn[2] == 0u) {
+                WCHAR *p = g_rem_bctx[g_cur_slot].dir_path;
+                DWORD last_sep = 0u;
+                BOOL has_sep = 0u;
+                for (DWORD i = 0u; p[i] != 0u; ++i) {
+                    if (p[i] == '\\' || p[i] == '/') { last_sep = i; has_sep = 1u; }
+                }
+                if (has_sep) p[last_sep] = 0u;
+                else p[0] = 0u;
+                yl_wcpy(g_rem_dir_disp[g_cur_slot], p, 120u);
+            } else if (!(wn[0] == '.' && wn[1] == 0u)) {
+                DWORD cur_len = yl_wlen(g_rem_bctx[g_cur_slot].dir_path);
+                DWORD seg_len = yl_wlen(wn);
+                if (seg_len == 0u || cur_len + 1u + seg_len >= 258u) {
+                    set_status_bar(LTXT(u"Directory path too deep.", u"目录层级路径过长。"));
+                    return;
+                }
+                yl_wcat_ascii(g_rem_bctx[g_cur_slot].dir_path, "\\", 260u);
+                yl_wcat(g_rem_bctx[g_cur_slot].dir_path, wn, 260u);
+                yl_wcpy(g_rem_dir_disp[g_cur_slot], g_rem_bctx[g_cur_slot].dir_path, 120u);
             }
+            /* Keep g_rem_bctx[g_cur_slot].media_id untouched so refresh_rem_dir() detects any media swap
+             * and re-resolves dir_path cleanly from volume root! */
             refresh_rem_dir();
             InvalidateRect(hwnd, 0, 0);
         }
@@ -2096,7 +2149,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         if (h != INVALID_HANDLE_VALUE) {
             YL_LOCAL_OVERWRITE_TOKEN ltok;
             yl_zero(&ltok, sizeof(ltok));
-            rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_items[(DWORD)sel], dst, 0u, &ltok);
+            rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_bctx[g_cur_slot], &g_rem_items[(DWORD)sel], dst, 0u, &ltok);
             if (rc == YL_FAT_ERR_EXISTS) {
                 SetCursor(oc);
                 if (MessageBoxW(hwnd,
@@ -2105,7 +2158,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                                 LTXT(u"Confirm Overwrite", u"确认覆盖"),
                                 MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-                    rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_items[(DWORD)sel], dst, 1u, &ltok);
+                    rc = yl_fat_pull_entry(h, g_cur_slot, &g_rem_bctx[g_cur_slot], &g_rem_items[(DWORD)sel], dst, 1u, &ltok);
                 } else {
                     cancelled = 1u;
                 }
@@ -2119,7 +2172,14 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         } else if (rc == 0) {
             set_status_bar(LTXT(u"File copied to local folder.", u"文件已成功拷入本地目录。"));
         } else if (rc == YL_FAT_ERR_CHANGED) {
-            set_status_bar(LTXT(u"Local target file changed; overwrite cancelled.", u"本地目标文件已变更，已取消覆盖。"));
+            reset_rem_slot_to_root(g_cur_slot);
+            query_usb_all();
+            refresh_slot_combo();
+            refresh_rem_dir();
+            if (g_lb_rem) SendMessageW(g_lb_rem, LB_SETCURSEL, (UINT)-1, 0);
+            InvalidateRect(hwnd, 0, 0);
+            set_status_bar(LTXT(u"Media or file changed; copy cancelled and USB list refreshed.",
+                                u"存储介质或文件已变更，已取消拷入并刷新介质目录。"));
         } else {
             set_status_bar(LTXT(u"Copy failed; check removable media or local disk.", u"拷入本地失败，请检查介质连接或本地磁盘。"));
         }
@@ -2154,12 +2214,24 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         if (h != INVALID_HANDLE_VALUE) {
             if (!g_usb_slot_fat32[g_cur_slot]) {
                 WCHAR dst16[260];
+                const WCHAR *rel = g_rem_bctx[g_cur_slot].dir_path;
+                DWORD rel_len = yl_wlen(rel);
+                DWORD leaf_len = yl_wlen(push_leaf);
+                if (2u + (rel_len ? rel_len : 0u) + 1u + leaf_len >= 259u) {
+                    CloseHandle(h);
+                    SetCursor(oc);
+                    set_status_bar(LTXT(u"Target path too long; write aborted.", u"目标路径过长，已取消写入。"));
+                    return;
+                }
                 dst16[0] = (g_cur_slot == 0u) ? 'S' : ((g_cur_slot == 1u) ? 'U' : 'V');
-                dst16[1] = ':'; dst16[2] = '\\'; dst16[3] = 0u;
+                dst16[1] = ':';
+                dst16[2] = 0u;
+                if (rel_len > 0u) yl_wcat(dst16, rel, 260u);
+                yl_wcat_ascii(dst16, "\\", 260u);
                 yl_wcat(dst16, push_leaf, 260u);
                 YL_FAT16_OVERWRITE_TOKEN tok16;
                 yl_zero(&tok16, sizeof(tok16));
-                prc = yl_fat16_push_file_w(h, g_cur_slot, src, dst16, 0u, &tok16);
+                prc = yl_fat16_push_file_w(h, g_cur_slot, &g_rem_bctx[g_cur_slot], src, dst16, 0u, &tok16);
                 if (prc == YL_FAT_ERR_EXISTS) {
                     SetCursor(oc);
                     if (MessageBoxW(hwnd,
@@ -2168,7 +2240,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                                     LTXT(u"Confirm Overwrite", u"确认覆盖"),
                                     MB_YESNO | MB_ICONQUESTION) == IDYES) {
                         oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-                        prc = yl_fat16_push_file_w(h, g_cur_slot, src, dst16, 1u, &tok16);
+                        prc = yl_fat16_push_file_w(h, g_cur_slot, &g_rem_bctx[g_cur_slot], src, dst16, 1u, &tok16);
                     } else {
                         cancelled = 1u;
                     }
@@ -2179,7 +2251,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                 WideCharToMultiByte(active_mb_cp(), 0u, push_leaf, -1, leaf_a, 126, 0, 0);
                 YL_FAT_OVERWRITE_TOKEN tok32;
                 yl_zero(&tok32, sizeof(tok32));
-                prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 0u, &tok32);
+                prc = yl_fat32_push_file_w(h, g_cur_slot, &g_rem_bctx[g_cur_slot], src, leaf_a, push_leaf, 0u, &tok32);
                 if (prc == YL_FAT_ERR_EXISTS) {
                     SetCursor(oc);
                     if (MessageBoxW(hwnd,
@@ -2188,7 +2260,7 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
                                     LTXT(u"Confirm Overwrite", u"确认覆盖"),
                                     MB_YESNO | MB_ICONQUESTION) == IDYES) {
                         oc = SetCursor(LoadCursorW(0, IDC_WAIT));
-                        prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 1u, &tok32);
+                        prc = yl_fat32_push_file_w(h, g_cur_slot, &g_rem_bctx[g_cur_slot], src, leaf_a, push_leaf, 1u, &tok32);
                     } else {
                         cancelled = 1u;
                     }
@@ -2197,14 +2269,23 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             CloseHandle(h);
         }
         SetCursor(oc);
-        refresh_rem_dir();
+        if (prc == YL_FAT_ERR_CHANGED) {
+            reset_rem_slot_to_root(g_cur_slot);
+            query_usb_all();
+            refresh_slot_combo();
+            refresh_rem_dir();
+            if (g_lb_rem) SendMessageW(g_lb_rem, LB_SETCURSEL, (UINT)-1, 0);
+            InvalidateRect(hwnd, 0, 0);
+        } else {
+            refresh_rem_dir();
+        }
         if (cancelled) {
             set_status_bar(LTXT(u"Write cancelled.", u"已取消写入。"));
         } else if (prc == 0) {
             set_status_bar(LTXT(u"File written to removable storage.", u"文件已安全写入存储介质。"));
         } else if (prc == YL_FAT_ERR_CHANGED) {
-            set_status_bar(LTXT(u"Media or target file changed; overwrite cancelled.",
-                                u"存储介质或目标文件已变更，已取消覆盖。"));
+            set_status_bar(LTXT(u"Media, directory, or target file changed; write cancelled and list refreshed.",
+                                u"存储介质、目录或目标文件已变更，已取消写入并刷新介质根目录。"));
         } else if (prc == YL_FAT_ERR_UNKNOWN) {
             set_status_bar(LTXT(u"Write state uncertain; reload media to verify result.",
                                 u"写入状态未确认，请重新加载介质核对结果。"));
