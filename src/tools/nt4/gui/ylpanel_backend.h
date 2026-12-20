@@ -896,12 +896,23 @@ static BOOL yl_dirent_matches(const YL_FAT_VOL *v, const BYTE *de, const BYTE ex
     return (dc == nclus && yl_rd32(&de[28]) == fsz) ? 1u : 0u;
 }
 
+#define YL_FAT_ERR_EXISTS  (-11)
+#define YL_FAT_ERR_UNKNOWN (-12)
+
 static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent, const WCHAR *loc_path)
 {
     YL_FAT_VOL v;
     if (!yl_fat_mount_vol(h_usb, slot, &v)) return -1;
 
-    HANDLE hf = CreateFileW(loc_path, GENERIC_WRITE, 0u, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    /* ZH-R5: Write to sibling .yltmp first so mid-copy USB read errors never clobber existing local file */
+    WCHAR tmp_path[268];
+    DWORD lp_len = 0u;
+    while (loc_path[lp_len] && lp_len < 252u) { tmp_path[lp_len] = loc_path[lp_len]; lp_len++; }
+    if (loc_path[lp_len] != 0u) return -2;
+    static const WCHAR k_tmp_suf[] = u".yltmp";
+    for (DWORD i = 0u; i < 7u; ++i) tmp_path[lp_len + i] = k_tmp_suf[i];
+
+    HANDLE hf = CreateFileW(tmp_path, GENERIC_WRITE, 0u, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (hf == INVALID_HANDLE_VALUE) return -2;
 
     DWORD rem = ent->file_size, clus = ent->first_clus;
@@ -909,25 +920,34 @@ static int yl_fat_pull_entry(HANDLE h_usb, DWORD slot, const YL_FAT_DIRENT *ent,
     while (rem > 0u) {
         if (clus < 2u || clus >= 0x0ffffff8u || guard++ > v.total_clus) {
             CloseHandle(hf);
+            (void)DeleteFileW(tmp_path);
             return -3;
         }
         if (!yl_raw_read_secs(h_usb, slot, yl_fat_clus_lba(&v, clus), v.sec_per_clus, g_fat_clus_buf)) {
             CloseHandle(hf);
+            (void)DeleteFileW(tmp_path);
             return -4;
         }
         DWORD chunk = (rem > clus_bytes) ? clus_bytes : rem;
         DWORD wr = 0u;
         if (!WriteFile(hf, g_fat_clus_buf, chunk, &wr, 0) || wr != chunk) {
             CloseHandle(hf);
+            (void)DeleteFileW(tmp_path);
             return -5;
         }
         rem -= chunk;
         if (rem > 0u && !yl_fat_next_clus(h_usb, &v, clus, &clus)) {
             CloseHandle(hf);
+            (void)DeleteFileW(tmp_path);
             return -4;
         }
     }
+    (void)FlushFileBuffers(hf);
     CloseHandle(hf);
+    if (!MoveFileExW(tmp_path, loc_path, 0x00000001u /* MOVEFILE_REPLACE_EXISTING */)) {
+        (void)DeleteFileW(tmp_path);
+        return -5;
+    }
     return 0;
 }
 
@@ -1011,7 +1031,8 @@ static BOOL yl_make_unique_83_name(HANDLE h_usb, const YL_FAT_VOL *v, DWORD dir_
 }
 
 static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
-                                const WCHAR *loc_path, const char *leaf_ascii, const WCHAR *leaf_w)
+                                const WCHAR *loc_path, const char *leaf_ascii, const WCHAR *leaf_w,
+                                BOOL allow_overwrite)
 {
     WCHAR wname_buf[260];
     const WCHAR *eff_w = leaf_w;
@@ -1064,6 +1085,12 @@ static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         return -3;
     }
     BOOL exists = (sr == 1) ? 1u : 0u;
+    if (exists && !allow_overwrite) {
+        /* ZH-R2: Refuse overwrite unless caller explicitly authorized it (works for 129th+ items too!) */
+        CloseHandle(hf);
+        yl_vol_unlock_slot(h_usb, slot);
+        return YL_FAT_ERR_EXISTS;
+    }
     if (exists && (existing.attr & (0x10u | 0x01u | 0x04u | 0x08u))) {
         CloseHandle(hf);
         yl_vol_unlock_slot(h_usb, slot);
@@ -1133,8 +1160,13 @@ static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         yl_wr32(&de[28], fsize);
         if (!yl_raw_write_secs(h_usb, slot, existing.dir_lba, 1u, sec)) {
             BYTE chk[512];
-            if (!yl_raw_read_secs(h_usb, slot, existing.dir_lba, 1u, chk) ||
-                !yl_dirent_matches(&v, &chk[existing.dir_off], existing.raw_83, new_first_clus, fsize)) {
+            if (!yl_raw_read_secs(h_usb, slot, existing.dir_lba, 1u, chk)) {
+                /* ZH-R3: Commit state unknown — NEVER free new_first_clus if dir entry might reference it! */
+                yl_vol_unlock_slot(h_usb, slot);
+                return YL_FAT_ERR_UNKNOWN;
+            }
+            if (!yl_dirent_matches(&v, &chk[existing.dir_off], existing.raw_83, new_first_clus, fsize)) {
+                /* Confirmed dir entry does NOT point to new_first_clus -> safe to free */
                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
                 yl_vol_unlock_slot(h_usb, slot);
                 return -7;
@@ -1232,38 +1264,56 @@ static int yl_fat32_push_file_w(HANDLE h_usb, DWORD slot, DWORD target_dir_clus,
         yl_wr16(&se[26], (WORD)(new_first_clus & 0xffffu));
         yl_wr32(&se[28], fsize);
 
-        /* Write grouped by sector LBA so each touched sector is read-modified-written atomically */
+        /* ZH-R3: Save original directory sectors BEFORE writing so we can cleanly roll back,
+         * and NEVER free new_first_clus unless rollback + readback confirms it is unreferenced! */
+        DWORD saved_lba[3];
+        BYTE  saved_sec[3][512];
+        DWORD saved_cnt = 0u;
+        BOOL  dir_write_ok = 1u;
+
         DWORD idx = 0u;
         while (idx < need_slots) {
             DWORD cur_lba = slot_lba[idx];
             if (!yl_raw_read_secs(h_usb, slot, cur_lba, 1u, sec)) {
-                (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
-                yl_vol_unlock_slot(h_usb, slot);
-                return -7;
+                dir_write_ok = 0u;
+                break;
+            }
+            if (saved_cnt < 3u) {
+                saved_lba[saved_cnt] = cur_lba;
+                yl_copy(saved_sec[saved_cnt], sec, 512u);
+                saved_cnt++;
             }
             while (idx < need_slots && slot_lba[idx] == cur_lba) {
                 yl_copy(&sec[slot_off[idx]], recs[idx], 32u);
                 idx++;
             }
-            /* If we extended into EOF and there is room left in this final sector, ensure 0x00 follows */
             if (in_eof && idx == need_slots && slot_off[need_slots - 1u] + 32u < 512u) {
                 sec[slot_off[need_slots - 1u] + 32u] = 0x00u;
             }
             if (!yl_raw_write_secs(h_usb, slot, cur_lba, 1u, sec)) {
+                dir_write_ok = 0u;
+                break;
+            }
+        }
+
+        YL_FAT_DIRENT verify;
+        yl_zero(&verify, sizeof(verify));
+        int vrc = dir_write_ok ? yl_fat_scan_dir_ex(h_usb, &v, dir_clus, 0, eff_w, 0, 0, 0u, 0, &verify) : -1;
+        if (!dir_write_ok || vrc != 1 || verify.first_clus != new_first_clus || verify.file_size != fsize) {
+            /* Attempt rollback of original directory sectors before deciding whether new_first_clus is safe to free */
+            BOOL rb_ok = (saved_cnt > 0u) ? 1u : 0u;
+            for (DWORD ri = 0u; ri < saved_cnt; ++ri) {
+                if (!yl_raw_write_secs(h_usb, slot, saved_lba[ri], 1u, saved_sec[ri])) rb_ok = 0u;
+            }
+            if (rb_ok && yl_fat_scan_dir_ex(h_usb, &v, dir_clus, 0, eff_w, 0, 0, 0u, 0, 0) == 0) {
+                /* Confirmed directory no longer references new_first_clus -> safe to free */
                 (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
                 yl_vol_unlock_slot(h_usb, slot);
                 return -7;
             }
-        }
-
-        /* Re-enumerate directory by full Unicode name to verify entire LFN + short entry + cluster + size */
-        YL_FAT_DIRENT verify;
-        yl_zero(&verify, sizeof(verify));
-        if (yl_fat_scan_dir_ex(h_usb, &v, dir_clus, 0, eff_w, 0, 0, 0u, 0, &verify) != 1 ||
-            verify.first_clus != new_first_clus || verify.file_size != fsize) {
-            (void)yl_fat_free_chain(h_usb, &v, new_first_clus);
+            /* State unknown: keep new_first_clus allocated to prevent cross-linked free cluster corruption! */
             yl_vol_unlock_slot(h_usb, slot);
-            return -7;
+            return YL_FAT_ERR_UNKNOWN;
         }
     }
 

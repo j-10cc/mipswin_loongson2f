@@ -2128,33 +2128,38 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
             set_status_bar(LTXT(u"Filename exceeds 255 characters; write aborted.", u"文件名超过 255 字符，已取消写入。"));
             return;
         }
-        for (DWORD ri = 0u; ri < g_rem_cnt; ++ri) {
-            if (yl_weq_ci(g_rem_items[ri].wname, push_leaf)) {
-                if (MessageBoxW(hwnd,
-                                LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
-                                     u"移动介质上已存在同名文件，是否覆盖？"),
-                                LTXT(u"Confirm Overwrite", u"确认覆盖"),
-                                MB_YESNO | MB_ICONQUESTION) != IDYES) {
-                    set_status_bar(LTXT(u"Write cancelled.", u"已取消写入。"));
-                    return;
-                }
-                break;
-            }
-        }
         WCHAR src[260];
         yl_wcpy(src, g_loc_dir, 260u);
         DWORD n = yl_wlen(src);
         if (n > 0u && src[n - 1u] != '\\') yl_wcat_ascii(src, "\\", 260u);
-        yl_wcat(src, g_loc_items[(DWORD)sel].name, 260u);
+        yl_wcat(src, push_leaf, 260u);
 
         HCURSOR oc = SetCursor(LoadCursorW(0, IDC_WAIT));
         BOOL ok = 0u;
+        BOOL cancelled = 0u;
         if (!g_usb_slot_fat32[g_cur_slot]) {
             WCHAR dst16[260];
             dst16[0] = (g_cur_slot == 0u) ? 'S' : ((g_cur_slot == 1u) ? 'U' : 'V');
             dst16[1] = ':'; dst16[2] = '\\'; dst16[3] = 0u;
-            yl_wcat(dst16, g_loc_items[(DWORD)sel].name, 260u);
-            ok = CopyFileW(src, dst16, 0);
+            yl_wcat(dst16, push_leaf, 260u);
+            /* ZH-R2: Refuse overwrite on first attempt; prompt only if actual destination exists */
+            ok = CopyFileW(src, dst16, 1);
+            if (!ok) {
+                DWORD le = GetLastError();
+                if (le == 80u /* ERROR_FILE_EXISTS */ || le == 183u /* ERROR_ALREADY_EXISTS */) {
+                    SetCursor(oc);
+                    if (MessageBoxW(hwnd,
+                                    LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
+                                         u"移动介质上已存在同名文件，是否覆盖？"),
+                                    LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                                    MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                        oc = SetCursor(LoadCursorW(0, IDC_WAIT));
+                        ok = CopyFileW(src, dst16, 0);
+                    } else {
+                        cancelled = 1u;
+                    }
+                }
+            }
             if (ok) {
                 HANDLE h = open_drv("\\\\.\\USB8089");
                 if (h != INVALID_HANDLE_VALUE) {
@@ -2166,17 +2171,32 @@ static void handle_command(HWND hwnd, WORD id, WORD code)
         } else {
             char leaf_a[128];
             yl_zero(leaf_a, sizeof(leaf_a));
-            WideCharToMultiByte(active_mb_cp(), 0u, g_loc_items[(DWORD)sel].name, -1, leaf_a, 126, 0, 0);
+            WideCharToMultiByte(active_mb_cp(), 0u, push_leaf, -1, leaf_a, 126, 0, 0);
             HANDLE h = open_drv("\\\\.\\USB8089");
             if (h != INVALID_HANDLE_VALUE) {
-                ok = (yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, g_loc_items[(DWORD)sel].name) == 0);
+                int prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 0u);
+                if (prc == YL_FAT_ERR_EXISTS) {
+                    SetCursor(oc);
+                    if (MessageBoxW(hwnd,
+                                    LTXT(u"A file with the same name already exists on removable storage. Overwrite it?",
+                                         u"移动介质上已存在同名文件，是否覆盖？"),
+                                    LTXT(u"Confirm Overwrite", u"确认覆盖"),
+                                    MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                        oc = SetCursor(LoadCursorW(0, IDC_WAIT));
+                        prc = yl_fat32_push_file_w(h, g_cur_slot, g_rem_dir_clus[g_cur_slot], src, leaf_a, push_leaf, 1u);
+                    } else {
+                        cancelled = 1u;
+                    }
+                }
+                ok = (prc == 0) ? 1u : 0u;
                 CloseHandle(h);
             }
         }
         SetCursor(oc);
         refresh_rem_dir();
-        set_status_bar(ok ? LTXT(u"File written to removable storage.", u"文件已安全写入存储介质。")
-                          : LTXT(u"Write failed (check write-protect or free space).", u"写入失败（请检查写保护或剩余空间）。"));
+        set_status_bar(cancelled ? LTXT(u"Write cancelled.", u"已取消写入。")
+                                 : (ok ? LTXT(u"File written to removable storage.", u"文件已安全写入存储介质。")
+                                       : LTXT(u"Write failed (check write-protect or free space).", u"写入失败（请检查写保护或剩余空间）。")));
         return;
     }
 

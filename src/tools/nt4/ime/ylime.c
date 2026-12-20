@@ -173,9 +173,9 @@ extern DWORD   SetTextColor(HDC hdc, DWORD color);
 extern HBRUSH  CreateSolidBrush(DWORD color);
 
 /* Hook DLL function pointers */
-typedef BOOL (*PFN_YlImeInstallHook)(HWND);
-typedef void (*PFN_YlImeRemoveHook)(void);
-typedef BOOL (*PFN_YlImeCommitWide)(HWND, const WCHAR *, DWORD);
+typedef BOOL  (*PFN_YlImeInstallHook)(HWND);
+typedef void  (*PFN_YlImeRemoveHook)(void);
+typedef DWORD (*PFN_YlImeCommitWide)(HWND, const WCHAR *, DWORD);
 
 static PFN_YlImeInstallHook g_pInstallHook = (PFN_YlImeInstallHook)0;
 static PFN_YlImeRemoveHook  g_pRemoveHook  = (PFN_YlImeRemoveHook)0;
@@ -460,20 +460,23 @@ static void yl_sync_cand_window(void)
     InvalidateRect(g_hwnd_cand, (const RECT *)0, 1);
 }
 
-static BOOL yl_commit_text(const WCHAR *txt, DWORD len)
+static DWORD yl_commit_text_to(HWND target, const WCHAR *txt, DWORD len)
 {
-    if (!g_shm || !g_pCommitWide || len == 0u) return 0;
-    HWND target = (HWND)(uintptr_t)g_shm->target_hwnd;
-    if (!target) return 0;
-    return g_pCommitWide(target, txt, len) ? 1 : 0;
+    if (!g_pCommitWide || !target || len == 0u) return 0u;
+    return g_pCommitWide(target, txt, len);
 }
 
 static void yl_commit_cand(DWORD idx)
 {
     if (idx >= g_cand_cnt) return;
-    /* ZH-R7: Only clear composition and record frequency if commit actually succeeded */
-    if (!yl_commit_text(g_cands[idx].text, (DWORD)g_cands[idx].len)) return;
-    yl_usr_record(g_py, g_cands[idx].text, g_cands[idx].len);
+    /* ZH-R7: Commit strictly to the composition-bound window g_comp_hwnd (never re-read shared target_hwnd).
+     * If 0 chars posted, retain composition for retry; if partial (>0), clear composition to prevent duplicate prefix! */
+    HWND target = (HWND)(uintptr_t)(g_comp_hwnd ? g_comp_hwnd : (g_shm ? g_shm->target_hwnd : 0u));
+    DWORD sent = yl_commit_text_to(target, g_cands[idx].text, (DWORD)g_cands[idx].len);
+    if (sent == 0u) return;
+    if (sent == (DWORD)g_cands[idx].len) {
+        yl_usr_record(g_py, g_cands[idx].text, g_cands[idx].len);
+    }
     g_py_len = 0u;
     g_py[0] = '\0';
     g_comp_hwnd = 0u;
@@ -513,8 +516,8 @@ static int yl_handle_cn_punct(UINT vk, int shift_down)
     else if (shift_down && vk == '0') out[0] = 0xFF09u /* ） */;
     else return 0;
 
-    yl_commit_text(out, n);
-    return 1;
+    HWND target = (HWND)(uintptr_t)(g_shm ? g_shm->target_hwnd : 0u);
+    return (yl_commit_text_to(target, out, n) == n) ? 1 : 0;
 }
 
 static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
@@ -575,7 +578,8 @@ static LRESULT yl_on_ime_key(UINT vk, UINT kflags)
         if (vk == 0x0Du /* RETURN: commit raw English letters */) {
             WCHAR raw[MAX_PY_LEN + 2u];
             for (DWORD i = 0u; i < g_py_len; ++i) raw[i] = (WCHAR)(BYTE)g_py[i];
-            if (yl_commit_text(raw, g_py_len)) yl_cancel_comp();
+            HWND target = (HWND)(uintptr_t)(g_comp_hwnd ? g_comp_hwnd : g_shm->target_hwnd);
+            if (yl_commit_text_to(target, raw, g_py_len) > 0u) yl_cancel_comp();
             return 1;
         }
         if (vk == 0x20u /* SPACE: commit 1st candidate on current page */) {

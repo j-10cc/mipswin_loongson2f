@@ -208,9 +208,11 @@ void YlImeRemoveHook(void)
     }
 }
 
-BOOL YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
+/* ZH-R7: Returns exact count of UTF-16 characters successfully posted (0..len) so caller
+ * never duplicates an already-posted prefix on partial failure. */
+DWORD YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
 {
-    if (!hwnd_target || !text || len == 0u || !IsWindow(hwnd_target)) return 0;
+    if (!hwnd_target || !text || len == 0u || !IsWindow(hwnd_target)) return 0u;
     YlImeShm *shm = yl_get_shm();
 
     /* Path 1: External IMM32-aware window -> deliver via shared memory + WM_IME_COMPOSITION */
@@ -220,30 +222,30 @@ BOOL YlImeCommitWide(HWND hwnd_target, const WCHAR *text, DWORD len)
         shm->result_w[n] = 0u;
         shm->result_len = n;
         shm->imm_seq++;
-        return PostMessageW(hwnd_target, WM_IME_COMPOSITION, (WPARAM)text[0], (LPARAM)GCS_RESULTSTR) ? 1 : 0;
+        return PostMessageW(hwnd_target, WM_IME_COMPOSITION, (WPARAM)text[0], (LPARAM)GCS_RESULTSTR) ? n : 0u;
     }
 
-    /* Path 2: Native Unicode window (Notepad, YLPANEL, etc.) — ZH-R7: verify every PostMessage succeeds */
+    /* Path 2: Native Unicode window (Notepad, YLPANEL, etc.) */
     if (IsWindowUnicode(hwnd_target)) {
         for (DWORD i = 0u; i < len; ++i) {
-            if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return 0;
+            if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return i;
         }
-        return 1;
+        return len;
     }
 
-    /* Path 3: ANSI window -> convert UTF-16LE to CP936 bytes and post WM_CHAR */
-    char mb[128];
-    int bn = WideCharToMultiByte(936u, 0u, text, (int)len, mb, 128, (const char *)0, (BOOL *)0);
-    if (bn > 0) {
-        for (int i = 0; i < bn; ++i) {
-            if (!PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[i], 1)) return 0;
-        }
-        return 1;
-    }
+    /* Path 3: ANSI window -> convert UTF-16LE per character to CP936 bytes and post WM_CHAR */
     for (DWORD i = 0u; i < len; ++i) {
-        if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return 0;
+        char mb[4];
+        int bn = WideCharToMultiByte(936u, 0u, &text[i], 1, mb, 4, (const char *)0, (BOOL *)0);
+        if (bn > 0) {
+            for (int k = 0; k < bn; ++k) {
+                if (!PostMessageA(hwnd_target, WM_CHAR, (WPARAM)(BYTE)mb[k], 1)) return i;
+            }
+        } else {
+            if (!PostMessageW(hwnd_target, WM_CHAR, (WPARAM)text[i], 1)) return i;
+        }
     }
-    return 1;
+    return len;
 }
 
 BOOL DllMain(HINSTANCE hinst, DWORD reason, void *reserved)
