@@ -35,6 +35,18 @@ Windows NT 4.0 会锁定正在运行的 `.SYS`、系统正在使用的 `CS5536AC
 4. **失败回滚透明报告**：
    若多文件组件中途某一步失败，按逆序将 `.old` 恢复为原文件；若极端情况下回滚本身失败，**必须保留 `.old` 备份文件不删除**、写入明确诊断日志（如 `C:\DRV8089\ROLLBACK.TXT`）并返回非零退出码告警。
 
+### 2.2 简体中文 NLS / 字体部署、可移动介质绑定与原生输入法规范
+1. **NLS 结构校验与三阶段注册表回滚（`YLSETUP.EXE`）**：
+   - 写入 `CodePage\936` / `ACP` / `OEMCP` 前必须验证 `System32\c_936.nls` 与 `c_10008.nls` 的 `CPTABLEINFO` 头、码页号、`MaxCharSize`、LeadByte 范围及全部 256 项 DBCS 子表边界，发现截断或损坏立即从 `YLPK` 载荷自愈覆盖；
+   - 安装器事务自动回滚（`yl_tx_rollback`）与 `/restore-zh` 共用三阶段依赖安全顺序：① 先回滚用户项与活动指针并回读核验；② 读取实时 `ACP`/`OEMCP`/`Default`/`MS Shell Dlg`，只要任一活动指针仍指向 `936`/`10008`/`0804`/`SimSun`，严禁删除其依赖映射；③ 仅当全部回滚项验证通过且 `RegFlushKey(HKLM/HKCU)` 成功后才清理本次新建的备份标记；若任一步失败须置独立注册表回滚失败标志并保留 `ZhLocaleBackup`/`ZhUserBackup`；
+   - 无 `ImeRun` 备份的重复 `/restore-zh` 仅清理指向本套件 `System32\YLIME.EXE` 的启动项，严禁误删用户同名自定义 `Run` 命令。
+2. **用户态可移动存储浏览快照绑定（`YLPANEL.EXE`）**：
+   - 每个槽位维护 `YL_FAT_BROWSE_CTX { media_id, dir_clus, dir_path }`；FAT32/FAT16 首次写出、覆盖确认、首次拷入与覆盖拷入均须校验实时 `media_id`、自卷根重解析 `dir_path` 验证每级为 `ATTR_DIRECTORY (0x10)` 且首簇匹配，拷入时同步比对源目录项（`wname`、`raw_83`、`first_clus`、`file_size`、`dir_lba/off`）；
+   - 严禁在 `FindFirstFileW` 失败时退化为仅凭属性覆盖；本地拷入统一采用 `CREATE_NEW` 唯一同目录临时文件 + `FlushFileBuffers` + `MoveFileExW` 发布。
+3. **原生智能拼音输入法焦点与上屏契约（`YLIME.EXE` + `YLIMEHK.DLL`）**：
+   - 全局 `WH_KEYBOARD` 钩子须带 `SendMessageTimeoutW(SMTO_BLOCK | SMTO_ABORTIFHUNG, 120ms)` 防卡死边界，英文态仅拦截 `Ctrl+Space`；ANSI 目标窗口按 `CP936` 双字节拆分上屏时若前导字节成功而尾字节失败须返回 `YLIME_COMMIT_PARTIAL_DBCS` 并立即清空组合态；
+   - 全局 `WH_CBT` 钩子同步监听 `HCBT_ACTIVATE`/`HCBT_SETFOCUS`/`HCBT_MINMAX`/`HCBT_DESTROYWND`，与 `50ms` 焦点巡检协同监控 `(comp_top_hwnd, comp_hwnd, comp_tid)`；弹出窗隐藏统一用 `SetWindowPos(..., SWP_HIDEWINDOW | SWP_NOACTIVATE)`；鼠标点击候选框或状态条在 `WM_LBUTTONUP` 阶段先执行过期点击拦截，通过校验后再经 `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG, 80ms)` + `AttachThreadInput` 同步调用 `SetForegroundWindow` 并核验 `GetFocus()`，确保不拉起后台旧窗且正常点击后编辑器保持深蓝激活态与连续键盘输入焦点。
+
 ---
 
 ## 3. 生产纯净度与三级递进验证门禁

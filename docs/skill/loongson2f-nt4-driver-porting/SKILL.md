@@ -3,8 +3,9 @@ name: loongson2f-nt4-driver-porting
 description: >-
   用于为龙芯 2F 机器（Bonito64 + CS5536 / VIA / SM502 等芯片组）上的
   Windows NT Workstation 4.0 (MIPS, Build 1381.1) 开发、移植和验证内核驱动（.SYS）、
-  WIN32K 内核态显示驱动（.DLL）、全双工 MME 音频驱动与原生 Win32 4.0 图形工具。
-  在编写或修改显卡、有线/无线网卡（NDIS 4.0）、声卡、电源/EC、USB 栈或安装器时激活本技能。
+  WIN32K 内核态显示驱动（.DLL）、全双工 MME 音频驱动、原生 Win32 4.0 图形工具、
+  全系统简体中文 NLS/字体安装器及原生输入法（YLIME）。
+  在编写或修改显卡、有线/无线网卡（NDIS 4.0）、声卡、电源/EC、USB 栈、安装器、控制中心或输入法时激活本技能。
 ---
 
 # 龙芯 2F Windows NT 4.0 驱动程序适配指南
@@ -36,6 +37,10 @@ description: >-
 6. **MIPS PE 合规、栈预提交、生产纯净度与可恢复热升级**：
    - 所有 PE 必须具备合法 `.pdata`、`.reloc` 与 PE32 校验和；无 `_chkstk` 探针的大栈帧程序必须在 PE Optional Header 预提交足够 `SizeOfStackCommit`；NT 4.0 图形工具须设置 `SubsystemVersion = 4.0` 以启用 Explorer 3D 控件样式。
    - 生产构建严禁残留任何测试故障注入 IOCTL 或令牌；在用驱动热升级必须采用 `.new` 校验暂存 → 原文件改名 `.old` → 新文件落盘 + `FlushFileBuffers` + 异常自动恢复协议。
+7. **简体中文 NLS 三阶段事务安全、可移动介质路径绑定与原生 IME 焦点铁律**：
+   - **NLS 结构校验与三阶段回滚（防 `STOP 0x74`）**：切换 `ACP`/`OEMCP`/`Language\Default` 前必须校验磁盘 `.NLS` 文件的 `CPTABLEINFO` 头与 DBCS 子表偏移边界；无论安装中途自动回滚还是 `/restore-zh` 恢复，均须严格按“先恢复并回读核验活动指针 → 确认无活动指针引用后再删除 `936`/`10008`/`0804`/字库映射 → `RegFlushKey` 落盘后再消费备份标记”三阶段执行，回滚失败时必须保留备份标记供后续重试。
+   - **可移动介质浏览快照强绑定**：双栏工具（`YLPANEL`）的 FAT32/FAT16 拷入与写出均须绑定 `(media_id, dir_clus, dir_path)`，在首次调用与覆盖确认两次操作中自卷根逐级重解析每段 `ATTR_DIRECTORY (0x10)` 并核验源目录项；本地拷入必须使用 `CREATE_NEW` 唯一同目录临时文件 + `FlushFileBuffers` 原子替换。
+   - **NT 4.0 非激活弹出窗与输入法焦点隔离**：NT 4.0 `win32k` 点击跨进程 `WS_POPUP` 时即便 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE` 仍会将 `gpqForeground` 切给弹出窗进程导致编辑器标题栏变灰失焦；原生输入法（`YLIME`）必须通过全局 `WH_CBT` + 焦点巡检将组合态绑定到 `(comp_top_hwnd, comp_hwnd, comp_tid)`，隐藏弹出窗统一使用 `SetWindowPos(..., SWP_HIDEWINDOW | SWP_NOACTIVATE)`，鼠标选词/翻页前先拦截过期点击（绝不误写且不拉起后台旧窗），正常点击则在 `SendMessageTimeoutW(SMTO_ABORTIFHUNG)` + `AttachThreadInput` 保护下同步调用 `SetForegroundWindow` 并核验 `GetFocus()` 返还焦点。
 
 ## 标准适配流程
 

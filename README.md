@@ -18,10 +18,11 @@
 | **高彩显示加速** | `SM712.SYS` + `SM712FB.DLL` | Silicon Motion SM712 `1024×600` 16-bit（65,536 色 RGB565，60 Hz）微端口 + 面向内核态 `WIN32K.SYS` 的可缓存系统内存影子表面与 32-bit 突发写脏矩形加速驱动 |
 | **有线网络** | `RTL8139.SYS` | Realtek RTL8139 NDIS 微端口 10/100M 以太网（DHCP / 静态 TCP/IP） |
 | **全双工音频与波表** | `CS5536AC.SYS` + `CS5536AC.DLL` | AMD CS5536 AC'97 + Realtek ALC203 全双工 48 kHz 音频，单 DLL 完整导出 WaveOut 播放、WaveIn 录音、任务栏小喇叭系统混音器 (`mxdMessage`/`auxMessage`) 与四复音 General MIDI 软波表 (`modMessage`) |
-| **电源与 EC 管理** | `YLPOWER.SYS` | 跨驱动自旋锁保护的 ENE KB3310B EC 电池电量/电压/电流监控、CPU 温度/风扇读取、0–8 级 LCD 背光调节、M3 缓存命中率遥测与软关机自动断电 |
+| **电源与 EC 管理** | `YLPOWER.SYS` + `YLRAMD.SYS` | 跨驱动自旋锁保护的 ENE KB3310B EC 电池电量/电压/电流监控、CPU 温度/风扇读取、0–8 级 LCD 背光调节、M3 缓存命中率遥测、软关机自动断电，以及可选 >256 MB 高端内存 `R:` RAM Disk |
 | **USB 1.1/2.0 协议栈** | `USB8089.SYS` + `USBMON.EXE` | NEC `uPD720102` + CS5536 双引擎 EHCI 2.0 / OHCI 1.1、外接 Hub、有线/无线复合 HID 键鼠（原生支持 `MOUSE_WHEEL` 滚轮）、常驻 `S:` SD 读卡器与 Explorer 动态热插拔 `U:`/`V:` U 盘 |
 | **板载无线网络** | `RTL8187B.SYS` | 适配 NT 4.0 NDIS 4.0 ABI 的板载 Realtek RTL8187B (`0bda:8189` + `RTL8225z2`) 802.11b/g 无线驱动（开放 / 隐藏 SSID / WEP / WPA2-PSK AES-CCMP + Group-TKIP + EC 射频联动 + 开机自动重连） |
-| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` + `DESKTEXT.EXE` | 纯英文单文件自解压安装器（内嵌全部驱动、工具及可选简体中文 SimSun + CP936 显示包）+ 中英双语五选项卡「8089B 控制中心」+ Explorer 桌面图标文字背景透明切换工具 |
+| **简体中文与输入法** | `SimSun` + `CP936` + `YLIME.EXE` / `YLIMEHK.DLL` | 全系统简体中文显示适配（`SimSun`/`NSimSun`、`C_936`/`C_10008`/`PRC`/`PRCP` NLS 结构校验与自愈、`ACP=936`/`OEMCP=936`/`Default=0804`/`MS Shell Dlg=SimSun`、可逆备份与 `/restore-zh` 三阶段回退）+ 原生智能拼音输入法（经典 3D 浮动状态条与托盘图标、动态候选框、鼠标选词与翻页、全半角/中英标点切换、跨窗焦点安全隔离） |
+| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` + `DESKTEXT.EXE` | 纯英文单文件自解压安装器（内嵌 27 项经 CRC32 校验的驱动、工具、简体中文与智能拼音载荷）+ 中英双语五选项卡「8089B 控制中心」（含介质绑定 UTF-16LE 中文长文件名双栏传输）+ Explorer 桌面图标文字背景透明切换工具 |
 
 ---
 
@@ -42,9 +43,10 @@
 │   ├── arc/                         # NT 4.0 ARC 引导固件、内核/HAL 补丁、龙芯 2F 同色缓存与看门狗源码
 │   ├── probe/handoff/               # PMON2000 交接、Bonito/CS5536 PCI 配置与 SM712 板级底层模块
 │   ├── nt-toolchain/                # 纯 Python MIPS PE/COFF 驱动构建器、平台基础 HAL 与共用硬件驱动源码
-│   ├── assets/zh-display/           # 供 YLSETUP.EXE 打包内嵌的可选简体中文显示字体与代码页资产
+│   ├── assets/zh-display/           # 供 YLSETUP.EXE 打包内嵌的简体中文宋体字库与 CP936/排序 NLS 资产
 │   └── tools/nt4/
 │       ├── gui/                     # 原生 Win32 图形工具源码（ylsetup.c、ylpanel.c、desktext.c）
+│       ├── ime/                     # 原生智能拼音输入法源码与词库生成器（ylime.c、ylimehk.c、gen_pinyin_dict.py）
 │       ├── usb8089/                 # NT 4.0 USB 1.1/2.0 主机栈、滚轮 HID、存储驱动与热插拔守护源码
 │       ├── wifi/                    # 板载 RTL8187B NDIS 4.0 WPA2-PSK 无线驱动与命令行配置工具源码
 │       ├── inf/                     # 有线/无线网卡与显示驱动标准安装清单 (INF)
@@ -75,9 +77,9 @@
 ```
 
 脚本会自动完成以下全部流程：
-1. 从源码编译全部 **17 个 MIPS PE 二进制**（`SM712.SYS`、`SM712FB.DLL`、`RTL8139.SYS`、`CS5536AC.SYS`、`CS5536AC.DLL`、`ACTEST.EXE`、`WAVTEST.EXE`、`YLPOWER.SYS`、`ECCTL.EXE`、`USB8089.SYS`、`USBCTL.EXE`、`USBMON.EXE`、`RTL8187B.SYS`、`WIFICTL.EXE`、`YLSETUP.EXE`、`YLPANEL.EXE`、`DESKTEXT.EXE`），并逐函数执行龙芯 2F 机器码门禁（零 `0x00000000` 指令字、零 64 位/非对齐访存指令、CP0 `$22` 分支预测防护）与生产纯净度门禁校验；
+1. 从源码编译全部 **20 个 MIPS PE 二进制**（`SM712.SYS`、`SM712FB.DLL`、`RTL8139.SYS`、`CS5536AC.SYS`、`CS5536AC.DLL`、`ACTEST.EXE`、`WAVTEST.EXE`、`YLPOWER.SYS`、`YLRAMD.SYS`、`ECCTL.EXE`、`USB8089.SYS`、`USBCTL.EXE`、`USBMON.EXE`、`RTL8187B.SYS`、`WIFICTL.EXE`、`YLSETUP.EXE`、`YLPANEL.EXE`、`DESKTEXT.EXE`、`YLIMEHK.DLL`、`YLIME.EXE`），并逐函数执行龙芯 2F 机器码门禁（零 `0x00000000` 指令字、零 64 位/非对齐访存指令、CP0 `$22` 分支预测防护）与生产纯净度门禁校验；
 2. 将 `SM712FB.DLL` 嵌入引导器头文件并编译 `NT48089B.ELF`，校验可执行段指令完整性；
-3. 将全部驱动、INF 清单、`YLPANEL.EXE`、CLI 工具与可选中文显示资源经 DEFLATE + BasePatch 压缩并附带 CRC32 校验打包进单文件 `YLSETUP.EXE`；
+3. 将全部驱动、INF 清单、`YLPANEL.EXE`、CLI 工具、简体中文显示资产与原生智能拼音输入法（共 **27 项载荷**）经 DEFLATE + BasePatch 压缩并附带 CRC32 校验打包进单文件 `YLSETUP.EXE`；
 4. 更新 `release/nt4/Yeeloong8089B-NT4/` 下的最终用户交付文件、生成 `SHA256SUMS` 并重新打包 `release/nt4/Yeeloong8089B-NT4.zip`。
 
 ### 3. 运行 QEMU 8089B 仿真回归测试（可选）
