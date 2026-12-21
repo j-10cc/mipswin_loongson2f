@@ -190,11 +190,12 @@ static void ylpk_init(void)
 #include "ylsetup_atomic.h"
 
 static WCHAR g_recovery_bak[260];
+static BOOL  g_svc_rollback_failed;
 
 static void record_rollback_failure(const YL_REPLACE_TX *tx)
 {
-    if (tx->rollback_failed && tx->bak_path[0])
-        yl_wcpy(g_recovery_bak, tx->bak_path, 260u);
+    if (tx->rollback_failed && tx->err_path[0])
+        yl_wcpy(g_recovery_bak, tx->err_path, 260u);
 }
 
 static BOOL stage_and_replace_copy_tx(const WCHAR *src, const WCHAR *abs_dst, YL_REPLACE_TX *tx)
@@ -439,58 +440,33 @@ static BOOL step_install_audio(void)
     return ok1 && ok2;
 }
 
+static BOOL ramdisk_extract_cb(const WCHAR *dst, YL_REPLACE_TX *tx)
+{
+    return extract_pkg_file_tx("YLRAMD.SYS", dst, tx);
+}
+
+static BOOL ramdisk_install_svc_cb(void)
+{
+    return install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
+                                     SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
+                                     u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
+                                     u"Extended Base", 0u);
+}
+
 static BOOL step_install_ramdisk(void)
 {
     WCHAR d_sys[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylramd.sys");
     YL_REPLACE_TX tx;
-    if (!extract_pkg_file_tx("YLRAMD.SYS", d_sys, &tx))
-        return 0u;
-
-    if (!install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
-                                   SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
-                                   u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
-                                   u"Extended Base", 0u)) {
-        if (!yl_atomic_replace_rollback(&tx))
-            record_rollback_failure(&tx);
-        return 0u;
-    }
-
-    HKEY hk = 0;
-    DWORD disp = 0u;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                        u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
-                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0) {
-        if (!yl_atomic_replace_rollback(&tx))
-            record_rollback_failure(&tx);
-        return 0u;
-    }
-
-    /* Preserve any valid user-customized DriveLetter (and never touch MaxSizeMB) */
-    WCHAR existing[16];
-    DWORD type = 0u;
-    DWORD cb = sizeof(existing);
-    BOOL has_valid_letter = 0u;
-    if (RegQueryValueExW(hk, u"DriveLetter", 0, &type, (BYTE *)existing, &cb) == 0 &&
-        type == REG_SZ && cb >= 2u) {
-        WCHAR ch = existing[0];
-        if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z'))
-            has_valid_letter = 1u;
-    }
-
-    BOOL ok = 1u;
-    if (!has_valid_letter)
-        ok = reg_set_sz(hk, u"DriveLetter", u"R:");
-    RegCloseKey(hk);
+    BOOL svc_rb_fail = 0u;
+    BOOL ok = yl_install_ramdisk_tx(d_sys, ramdisk_extract_cb, ramdisk_install_svc_cb,
+                                    &tx, &svc_rb_fail);
     if (!ok) {
-        if (!yl_atomic_replace_rollback(&tx))
-            record_rollback_failure(&tx);
-        return 0u;
+        record_rollback_failure(&tx);
+        if (svc_rb_fail)
+            g_svc_rollback_failed = 1u;
     }
-
-    /* Commit backup cleanup ONLY after file + service + Parameters all succeeded */
-    yl_atomic_replace_commit(&tx);
-    return 1u;
+    return ok;
 }
 
 static BOOL step_install_power(void)
@@ -659,6 +635,7 @@ static void run_installation(void)
     }
 
     g_recovery_bak[0] = 0u;
+    g_svc_rollback_failed = 0u;
     EnableWindow(g_btn_install, 0);
     HCURSOR old_cur = SetCursor(LoadCursorW(0, IDC_WAIT));
     BOOL all_ok = 1u;
@@ -701,11 +678,15 @@ static void run_installation(void)
     if (all_ok) {
         set_ui_status(u"安装完成！已在程序管理器创建「逸珑 8089B」程序组，请重启计算机使全部驱动生效。",
                       u"全部勾选组件安装成功！首次使用网卡可点左下角「网络配置...」绑定协议。", 22u);
-    } else if (g_recovery_bak[0]) {
+    } else if (g_recovery_bak[0] || g_svc_rollback_failed) {
         WCHAR msg[360];
-        yl_wcpy(msg, u"安装失败且自动回滚原文件失败，原备份保留在：", 360u);
-        yl_wcat(msg, g_recovery_bak, 360u);
-        set_ui_status(u"部分组件安装失败，需要手动恢复备份文件。", msg, 22u);
+        if (g_recovery_bak[0]) {
+            yl_wcpy(msg, u"安装失败且自动清理/回滚文件未完成，请手动检查路径：", 360u);
+            yl_wcat(msg, g_recovery_bak, 360u);
+        } else {
+            yl_wcpy(msg, u"安装失败且自动回滚 Services\\ylramd 服务配置未完成，请手动检查注册表。", 360u);
+        }
+        set_ui_status(u"部分组件安装失败，需要手动确认恢复状态。", msg, 22u);
     } else {
         set_ui_status(u"部分文件未在当前目录找到，已完成可用组件的注册配置。",
                       u"提示：请确保从完整发布包目录运行安装程序。", 22u);

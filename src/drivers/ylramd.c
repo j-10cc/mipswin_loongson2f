@@ -160,7 +160,8 @@ typedef struct {
 #define RAMD_MAX_FAT16_MB                4095u       /* NT FASTFAT max (64 KiB clusters) */
 #define RAMD_LOW_EXCLUDED_LIMIT          0x20000000u /* Reject low RAM + PCI/MMIO [0, 512 MiB) */
 #define RAMD_PA36_LIMIT_HI               0x00000010u /* 36-bit MIPS PA ceiling = 0x10_00000000 */
-#define RAMD_PROBE_MAX_PTS               64u         /* Pre-mapped all-pairs anti-alias checkpoints */
+#define RAMD_PROBE_BATCH_MAX             64u         /* Max simultaneously pre-mapped probe pages */
+#define RAMD_PROBE_MAX_ANCHORS           24u         /* Page 0 + A12..A32 power-of-2 + last page */
 
 #ifdef YLRAMD_HOST_TEST
 extern const volatile ULONG *g_host_m0_diag_ptr;
@@ -350,41 +351,22 @@ static BOOLEAN validate_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_m
     return TRUE;
 }
 
-/* NT351-R2: Non-destructive pre-mapped all-pairs anti-alias & complementary bit-pattern probe.
- * Pre-maps ALL checkpoint pages (<= 64 pages = 256 KiB VA) BEFORE writing a single test byte.
- * Because every mapping stays live through restore, Pass 4 reverse-order restoration of orig[i]
- * cannot fail due to mid-probe PTE exhaustion — zero test markers can ever remain in high RAM. */
-static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
+static BOOLEAN pa64_lt(ULONG a_lo, ULONG a_hi, ULONG b_lo, ULONG b_hi)
 {
-    if (!validate_highmem_range(base_lo, base_hi, size_mb))
-        return FALSE;
+    if (a_hi != b_hi)
+        return (a_hi < b_hi) ? TRUE : FALSE;
+    return (a_lo < b_lo) ? TRUE : FALSE;
+}
 
-    ULONG pt_lo[RAMD_PROBE_MAX_PTS];
-    ULONG pt_hi[RAMD_PROBE_MAX_PTS];
-    volatile ULONG *ptrs[RAMD_PROBE_MAX_PTS];
-    ULONG orig[RAMD_PROBE_MAX_PTS];
-    ULONG n_pts = 0u;
+/* Execute one pre-mapped all-pairs anti-alias & dual-complement probe batch (<= 64 pages).
+ * Every page in the batch is pre-mapped BEFORE a single test word is written, and original words
+ * are restored in reverse order BEFORE unmapping, guaranteeing zero residual markers on any path. */
+static BOOLEAN probe_run_batch(ULONG base_lo, ULONG base_hi,
+                               const ULONG *pt_lo, const ULONG *pt_hi, ULONG n_pts)
+{
+    volatile ULONG *ptrs[RAMD_PROBE_BATCH_MAX];
+    ULONG orig[RAMD_PROBE_BATCH_MAX];
 
-    /* Point 0: first 4 KiB page */
-    pt_lo[n_pts] = 0u;
-    pt_hi[n_pts] = 0u;
-    ++n_pts;
-
-    /* Interior points at adaptive stride (>= 1 MiB) */
-    ULONG stride_mb = (size_mb + (RAMD_PROBE_MAX_PTS - 3u)) / (RAMD_PROBE_MAX_PTS - 2u);
-    if (stride_mb == 0u)
-        stride_mb = 1u;
-    for (ULONG mb = stride_mb; mb < size_mb && n_pts < (RAMD_PROBE_MAX_PTS - 1u); mb += stride_mb) {
-        pt_lo[n_pts] = mb << 20;
-        pt_hi[n_pts] = mb >> 12;
-        ++n_pts;
-    }
-
-    /* Final point: exact last 4 KiB page */
-    mb_minus_bytes_64(size_mb, 4096u, &pt_lo[n_pts], &pt_hi[n_pts]);
-    ++n_pts;
-
-    /* Phase 0: Pre-map ALL checkpoint pages before touching a single byte of high RAM */
     for (ULONG i = 0u; i < n_pts; ++i) {
         PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, pt_lo[i], pt_hi[i]);
         ptrs[i] = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
@@ -395,14 +377,12 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
         }
     }
 
-    /* Phase 1: Save original words & write unique Tag A to every checkpoint */
     for (ULONG i = 0u; i < n_pts; ++i) {
         orig[i]    = ptrs[i][0];
         ptrs[i][0] = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
     }
     RAMD_SYNC();
 
-    /* Phase 2: Verify unique Tag A (catches all-pairs aliasing + unbacked bus) & write Tag B */
     BOOLEAN ok = TRUE;
     for (ULONG i = 0u; i < n_pts; ++i) {
         ULONG exp_a = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
@@ -417,8 +397,6 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
             ptrs[i][0] = ~exp_a;
         }
         RAMD_SYNC();
-
-        /* Phase 3: Verify complementary Tag B (catches stuck bits + cross-aliasing) */
         for (ULONG i = 0u; i < n_pts; ++i) {
             ULONG exp_b = ~(0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu));
             if (ptrs[i][0] != exp_b) {
@@ -428,18 +406,109 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
         }
     }
 
-    /* Phase 4: Unconditional reverse-order restore (all mappings still live -> cannot fail) */
     for (ULONG i = n_pts; i > 0u; --i) {
         ULONG idx = i - 1u;
         ptrs[idx][0] = orig[idx];
     }
     RAMD_SYNC();
 
-    /* Phase 5: Release all pre-mapped checkpoint pages */
     for (ULONG i = 0u; i < n_pts; ++i)
         MmUnmapIoSpace((PVOID)ptrs[i], 4096u);
 
     return ok;
+}
+
+/* NT351-R2: Non-destructive pre-mapped probe combining:
+ *   1. Mandatory Anchor Set (page 0, ALL power-of-two byte offsets 4 KiB .. 2 GiB covering
+ *      address lines A12..A31 including A25=32 MiB & A26=64 MiB, and exact last 4 KiB page),
+ *      kept present in EVERY batch;
+ *   2. Fine interior MiB grid (1 MiB stride up to 256 MiB; <= 17 MiB stride up to 4095 MiB)
+ *      partitioned into batches of <= 64 total pre-mapped pages. */
+static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
+{
+    if (!validate_highmem_range(base_lo, base_hi, size_mb))
+        return FALSE;
+
+    ULONG last_lo = 0u, last_hi = 0u;
+    mb_minus_bytes_64(size_mb, 4096u, &last_lo, &last_hi);
+
+    ULONG anc_lo[RAMD_PROBE_MAX_ANCHORS];
+    ULONG anc_hi[RAMD_PROBE_MAX_ANCHORS];
+    ULONG n_anc = 0u;
+
+    /* Anchor 0: first 4 KiB page */
+    anc_lo[n_anc] = 0u;
+    anc_hi[n_anc] = 0u;
+    ++n_anc;
+
+    /* Anchors for address lines A12..A31 (4 KiB .. 2 GiB) */
+    for (ULONG bit = 12u; bit <= 31u && n_anc + 1u < RAMD_PROBE_MAX_ANCHORS; ++bit) {
+        ULONG o_lo = 1u << bit;
+        ULONG o_hi = 0u;
+        if (!pa64_lt(o_lo, o_hi, last_lo, last_hi))
+            break;
+        anc_lo[n_anc] = o_lo;
+        anc_hi[n_anc] = o_hi;
+        ++n_anc;
+    }
+
+    /* Final anchor: exact last 4 KiB page */
+    anc_lo[n_anc] = last_lo;
+    anc_hi[n_anc] = last_hi;
+    ++n_anc;
+
+    ULONG batch_lo[RAMD_PROBE_BATCH_MAX];
+    ULONG batch_hi[RAMD_PROBE_BATCH_MAX];
+    const ULONG max_grid_per_batch = RAMD_PROBE_BATCH_MAX - n_anc;
+    const ULONG stride_mb = (size_mb <= 256u) ? 1u : ((size_mb + 239u) / 240u);
+
+    ULONG n_batch = 0u;
+    BOOLEAN ran_any = FALSE;
+
+    for (ULONG mb = stride_mb; mb < size_mb; mb += stride_mb) {
+        ULONG o_lo = mb << 20;
+        ULONG o_hi = mb >> 12;
+        BOOLEAN is_anc = FALSE;
+        for (ULONG a = 0u; a < n_anc; ++a) {
+            if (anc_lo[a] == o_lo && anc_hi[a] == o_hi) {
+                is_anc = TRUE;
+                break;
+            }
+        }
+        if (is_anc)
+            continue;
+
+        if (n_batch == 0u) {
+            for (ULONG a = 0u; a < n_anc; ++a) {
+                batch_lo[a] = anc_lo[a];
+                batch_hi[a] = anc_hi[a];
+            }
+            n_batch = n_anc;
+        }
+        batch_lo[n_batch] = o_lo;
+        batch_hi[n_batch] = o_hi;
+        ++n_batch;
+
+        if (n_batch - n_anc >= max_grid_per_batch) {
+            if (!probe_run_batch(base_lo, base_hi, batch_lo, batch_hi, n_batch))
+                return FALSE;
+            ran_any = TRUE;
+            n_batch = 0u;
+        }
+    }
+
+    if (n_batch > 0u) {
+        if (!probe_run_batch(base_lo, base_hi, batch_lo, batch_hi, n_batch))
+            return FALSE;
+        ran_any = TRUE;
+    }
+
+    if (!ran_any) {
+        if (!probe_run_batch(base_lo, base_hi, anc_lo, anc_hi, n_anc))
+            return FALSE;
+    }
+
+    return TRUE;
 }
 
 static void copy_chunk(volatile UCHAR *hi_ptr, UCHAR *mem_ptr, ULONG len, BOOLEAN is_write)

@@ -113,8 +113,12 @@ static uint32_t m0_highmem_checksum(uint32_t magic, uint32_t ver, uint32_t sz,
 
 /* NT351-R1: Loongson-2F (STLS2F01 UM0447 §9) atomic 64-bit aligned doubleword MMIO
  * for CPU-to-DDR Crossbar registers (PA 0x3FF00000..0x3FF00058).
- * Executes single ld / sd under CP0.Status.KX=1, IE=0 with sync barrier. */
-static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
+ * CRITICAL: `.set gp=64` overrides `-mabi=32`'s default `gp=32` so GNU `as` emits a single
+ * hardware `ld` (0x37) / `sd` (0x3f) instead of expanding an O32 register-pair macro! */
+uint64_t __attribute__((noinline)) ls2f_read_xbar_u64(uint32_t phys_lo);
+void     __attribute__((noinline)) ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val);
+
+uint64_t __attribute__((noinline)) ls2f_read_xbar_u64(uint32_t phys_lo)
 {
     uint32_t lo = 0u, hi = 0u;
     uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u;
@@ -122,6 +126,7 @@ static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
         ".set push\n\t"
         ".set noreorder\n\t"
         ".set noat\n\t"
+        ".set gp=64\n\t"
         "mfc0   %[old], $12\n\t"
         "ori    %[nw], %[old], 0x81\n\t"      /* Set KX=1, IE=1 */
         "xori   %[nw], %[nw], 0x01\n\t"       /* Clear IE=0 during 64-bit XKPHYS access */
@@ -133,7 +138,7 @@ static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
         "dsll32 %[lo], %[pa], 0\n\t"
         "dsrl32 %[lo], %[lo], 0\n\t"
         "or     %[xk], %[xk], %[lo]\n\t"
-        "ld     %[lo], 0(%[xk])\n\t"          /* Atomic 64-bit doubleword MMIO read */
+        "ld     %[lo], 0(%[xk])\n\t"          /* Single 64-bit hardware ld (opcode 0x37) */
         "dsrl32 %[hi], %[lo], 0\n\t"
         "sll    %[hi], %[hi], 0\n\t"
         "sll    %[lo], %[lo], 0\n\t"
@@ -148,7 +153,7 @@ static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-static void ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
+void __attribute__((noinline)) ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
 {
     const uint32_t lo = (uint32_t)(val & 0xffffffffULL);
     const uint32_t hi = (uint32_t)(val >> 32);
@@ -157,6 +162,7 @@ static void ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
         ".set push\n\t"
         ".set noreorder\n\t"
         ".set noat\n\t"
+        ".set gp=64\n\t"
         "mfc0   %[old], $12\n\t"
         "ori    %[nw], %[old], 0x81\n\t"
         "xori   %[nw], %[nw], 0x01\n\t"
@@ -172,7 +178,7 @@ static void ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
         "dsll32 %[tmp], %[lo], 0\n\t"
         "dsrl32 %[tmp], %[tmp], 0\n\t"
         "or     %[v64], %[v64], %[tmp]\n\t"
-        "sd     %[v64], 0(%[xk])\n\t"         /* Atomic 64-bit doubleword MMIO write */
+        "sd     %[v64], 0(%[xk])\n\t"         /* Single 64-bit hardware sd (opcode 0x3f) */
         "sync\n\t"
         "mtc0   %[old], $12\n\t"
         "or     $at, $at, $zero\n\t"

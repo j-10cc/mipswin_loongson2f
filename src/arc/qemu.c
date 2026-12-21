@@ -1,4 +1,5 @@
 #include "arc.h"
+#include "setup-target.h"
 #include "config.h"
 #include "file.h"
 #include "loaded-image.h"
@@ -189,11 +190,49 @@ static __attribute__((section(".pde.text"), noinline)) int set_system_partition_
     return nt_set_environment_variable("SystemPartition", path) == ARC_SUCCESS;
 }
 
-/* Selects SystemPartition for NT 3.51 Setup & Installed OS:
- *   1. Explicit NTDEST.TAG ("8089B SETUP TARGET 899\n") on partition 1..N (single or dual partition)
- *   2. Existing \OS\WINNT351\OSLOADER.EXE on partition 2..N, then partition 1
- *   3. Fresh single-partition Text Setup fallback: partition 1 containing \SET899\SETUPLDR */
-static __attribute__((section(".pde.text"), noinline)) int select_setup_system_partition(void)
+/* NT351-R3: Strict Setup-only SystemPartition selection (evaluated AFTER Mode 2 Setup is chosen).
+ * Never inspects OSLOADER.EXE so residual/duplicate loaders on multi-partition disks cannot cause
+ * ambiguous Setup target selection. Accepts ONLY:
+ *   1. A unique valid NTDEST.TAG ("8089B SETUP TARGET 899\n") across partition(1..N); OR
+ *   2. Zero NTDEST.TAG candidates on a strictly single-partition disk containing \SET899\SETUPLDR. */
+#ifndef ARC_PMON_UI_PREVIEW
+static int setup_cb_has_sectors(void *ctx, unsigned n)
+{
+    (void)ctx;
+    return (n >= 1u && n <= ARC_FAT_MAX_PARTITIONS && files.partitions[n - 1u].sectors != 0u) ? 1 : 0;
+}
+
+static int setup_cb_has_valid_tag(void *ctx, unsigned n)
+{
+    (void)ctx;
+    static const char marker[] = "8089B SETUP TARGET 899\n";
+    static char path[] = ARC_FAT_DISK_PATH "partition(00)\\NTDEST.TAG";
+    const unsigned digit = sizeof(ARC_FAT_DISK_PATH "partition(") - 1u;
+    path[digit]     = (char)('0' + n / 10u);
+    path[digit + 1] = (char)('0' + n % 10u);
+    uint32_t fd = 0u, got = 0u;
+    if (arc_fat_open(&files, path, ARC_OPEN_READ_ONLY, &fd) != ARC_SUCCESS)
+        return 0;
+    char data[sizeof(marker)];
+    int status = arc_fat_read(&files, fd, data, sizeof(data), &got);
+    arc_fat_close(&files, fd);
+    if (status || got != sizeof(marker) - 1u)
+        return 0;
+    for (unsigned i = 0u; i < got; ++i) {
+        if (data[i] != marker[i])
+            return 0;
+    }
+    return 1;
+}
+
+static int setup_cb_has_setupldr(void *ctx, unsigned n)
+{
+    (void)ctx;
+    return partition_has_file(n, "\\SET899\\SETUPLDR");
+}
+#endif
+
+__attribute__((section(".pde.text"), noinline)) int arc_select_strict_setup_partition(void)
 {
 #ifdef ARC_PMON_UI_PREVIEW
     if (files.partitions[0].mbr_type != 6 && files.partitions[0].mbr_type != 14 &&
@@ -202,49 +241,10 @@ static __attribute__((section(".pde.text"), noinline)) int select_setup_system_p
         if (files.partitions[i].sectors) return 0;
     return nt_set_environment_variable("SystemPartition", ARC_FAT_PARTITION_PATH) == ARC_SUCCESS;
 #else
-    static const char marker[] = "8089B SETUP TARGET 899\n";
-    static char path[] = ARC_FAT_DISK_PATH "partition(00)\\NTDEST.TAG";
-    const unsigned digit = sizeof(ARC_FAT_DISK_PATH "partition(") - 1;
-    unsigned selected = 0;
-    for (unsigned n = 1; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
-        if (!files.partitions[n - 1].sectors) continue;
-        path[digit] = '0' + n / 10;
-        path[digit + 1] = '0' + n % 10;
-        uint32_t fd, got;
-        if (arc_fat_open(&files, path, ARC_OPEN_READ_ONLY, &fd) != ARC_SUCCESS) continue;
-        char data[sizeof(marker)];
-        int status = arc_fat_read(&files, fd, data, sizeof(data), &got);
-        arc_fat_close(&files, fd);
-        if (status || got != sizeof(marker) - 1) continue;
-        unsigned i = 0;
-        while (i < got && data[i] == marker[i]) ++i;
-        if (i != got) continue;
-        if (selected) return 0;
-        selected = n;
-    }
-    if (selected)
-        return set_system_partition_num(selected);
-
-    for (unsigned n = 2; n <= ARC_FAT_MAX_PARTITIONS; ++n) {
-        if (files.partitions[n - 1].sectors &&
-            partition_has_file(n, "\\OS\\WINNT351\\OSLOADER.EXE"))
-            return set_system_partition_num(n);
-    }
-    if (files.partitions[0].sectors &&
-        partition_has_file(1u, "\\OS\\WINNT351\\OSLOADER.EXE"))
-        return set_system_partition_num(1u);
-
-    /* NT351-R3: Fresh Setup fallback to partition(1) ONLY when disk has a single partition
-     * (never silently pick the source volume on a multi-partition disk lacking NTDEST.TAG). */
-    unsigned part_count = 0u;
-    for (unsigned i = 0u; i < ARC_FAT_MAX_PARTITIONS; ++i) {
-        if (files.partitions[i].sectors)
-            ++part_count;
-    }
-    if (part_count == 1u && files.partitions[0].sectors &&
-        partition_has_file(1u, "\\SET899\\SETUPLDR"))
-        return set_system_partition_num(1u);
-    return 0;
+    const unsigned target = arc_eval_strict_setup_target(
+        NULL, ARC_FAT_MAX_PARTITIONS,
+        setup_cb_has_sectors, setup_cb_has_valid_tag, setup_cb_has_setupldr);
+    return target ? set_system_partition_num(target) : 0;
 #endif
 }
 #endif
@@ -532,7 +532,9 @@ int arc_qemu_main(void)
     if (status)
         return status;
 #ifdef ARC_PMON_SETUP
-    if (!select_setup_system_partition()) return 0x21;
+#ifndef ARC_QEMU_ECOFF
+    if (!arc_select_strict_setup_partition()) return 0x21;
+#endif
     if (!pmon_keyboard_start()) return 0x22;
 #endif
     const int second_disk = 0;

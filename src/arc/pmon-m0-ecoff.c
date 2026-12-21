@@ -209,6 +209,8 @@ static uint32_t choose_boot_mode(bool has_os, bool has_setup)
     return 1u;
 }
 
+extern int arc_select_strict_setup_partition(void);
+
 int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_memory_map *memory_map,
                          const struct arc_memory_region *regions, uint32_t region_count)
 {
@@ -233,6 +235,13 @@ int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_me
     }
     const bool has_setup = probe_file(vector, setup_loader_path, SETUP_LOADER_SIZE);
     m0_boot_mode = choose_boot_mode(has_os, has_setup);
+    if (m0_boot_mode == 2u) {
+        if (!arc_select_strict_setup_partition()) {
+            menu_print("\r\n  [SETUP ABORT] Multi-partition disk requires a unique valid NTDEST.TAG\r\n"
+                       "                on the target FAT16 volume.\r\n");
+            return 0x21;
+        }
+    }
 
     const uint32_t span = (m0_boot_mode == 1u) ? OS_LOADER_SPAN : SETUP_LOADER_SPAN;
     const uint32_t expected_entry = (m0_boot_mode == 1u) ? OS_LOADER_ENTRY : SETUP_LOADER_ENTRY;

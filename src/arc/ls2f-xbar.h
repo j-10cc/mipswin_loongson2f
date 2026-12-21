@@ -111,6 +111,29 @@ static inline bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4
             return false;
         prev_ddr = ddr;
     }
+
+    /* Also verify that every active window covering any part of [cpu_base, cpu_base + size_mb)
+     * has zero multi-window overlap across its ENTIRE decoded power-of-two span (including prefix/tail). */
+    for (unsigned w = 0u; w < 4u; ++w) {
+        if (ls2f_win_is_unused(&wins[w]) || wins[w].mask == 0ULL)
+            continue;
+        const uint64_t inv = ~wins[w].mask;
+        if ((inv & (inv + 1ULL)) != 0ULL)
+            continue;
+        const uint64_t w_base  = wins[w].base;
+        const uint64_t w_bytes = inv + 1ULL;
+        const uint64_t hi_end  = cpu_base + ((uint64_t)size_mb << 20);
+        if (w_base < hi_end && (inv >= 0x100000000ULL || cpu_base < w_base + w_bytes)) {
+            if (inv >= 0x100000000ULL)
+                return false;
+            const uint32_t w_mb = (uint32_t)(w_bytes >> 20);
+            for (uint32_t m = 0u; m < w_mb; ++m) {
+                uint64_t tmp_ddr = 0ULL;
+                if (!ls2f_resolve_ddr_1mb(wins, w_base + ((uint64_t)m << 20), &tmp_ddr))
+                    return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -140,6 +163,23 @@ static inline void ls2f_read_all_xbar_wins_ops(const struct ls2f_xbar_ops *ops,
     }
 }
 
+/* Verify that every 1 MiB across an entire newly-programmed window [win_base, win_base + win_bytes)
+ * (including any prefix before 0x90000000 and rounded-up power-of-two tail) resolves uniquely to
+ * DDR port 0 with zero overlap/conflict against WIN0..WIN2. */
+static inline bool ls2f_verify_full_win_decode(const struct ls2f_xbar_win wins[4],
+                                               uint64_t win_base, uint64_t win_bytes)
+{
+    if (win_bytes == 0ULL || win_bytes > 0x100000000ULL || (win_bytes & 0xfffffULL) != 0ULL)
+        return false;
+    const uint32_t win_mb = (uint32_t)(win_bytes >> 20);
+    for (uint32_t m = 0u; m < win_mb; ++m) {
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(wins, win_base + ((uint64_t)m << 20), &ddr))
+            return false;
+    }
+    return true;
+}
+
 /* Returns:
  *   1 = PMON window already valid & live (XBAR=OK)
  *   2 = programmed CPU_WIN3 & verified live (XBAR=SET)
@@ -166,10 +206,12 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
     const uint64_t win_mask = ~(win_bytes - 1ULL);
 
     /* Try DDR MMAP=0x80000000 (Linux mem.c) first, then MMAP=0x00000000 (DDR offset 0).
-     * Never write MASK=0 to "disable" WIN3; park at unreachable LS2F_XBAR_PARK_BASE instead. */
+     * Never write MASK=0 to "disable" WIN3; park at unreachable LS2F_XBAR_PARK_BASE instead.
+     * Track touched_hw so pre-check rejections perform ZERO hardware MMIO writes. */
     static const uint64_t k_mmaps[2] = { 0x80000000ULL, 0x00000000ULL };
+    bool touched_hw = false;
     for (unsigned t = 0u; t < 2u; ++t) {
-        /* Pre-check candidate window table for conflicts BEFORE touching hardware */
+        /* Pre-check BOTH highmem range AND entire decoded [0x80000000, +win_bytes) span */
         struct ls2f_xbar_win cand[4];
         for (unsigned c = 0u; c < 3u; ++c) {
             cand[c].base = wins[c].base;
@@ -179,9 +221,11 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
         cand[3].base = 0x80000000ULL;
         cand[3].mask = win_mask;
         cand[3].mmap = k_mmaps[t];
-        if (!ls2f_verify_highmem_windows(cand, 0x90000000ULL, highmem_mb))
+        if (!ls2f_verify_full_win_decode(cand, 0x80000000ULL, win_bytes) ||
+            !ls2f_verify_highmem_windows(cand, 0x90000000ULL, highmem_mb))
             continue;
 
+        touched_hw = true;
         ops->write_u64(0x3ff00018u, LS2F_XBAR_PARK_BASE);  /* Park WIN3 outside 36-bit PA */
         ops->write_u64(0x3ff00038u, LS2F_XBAR_PARK_MASK);
         ops->write_u64(0x3ff00058u, k_mmaps[t]);           /* CPU_WIN3_MMAP (port 0 = DDR) */
@@ -191,10 +235,14 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
         struct ls2f_xbar_win rb[4];
         ls2f_read_all_xbar_wins_ops(ops, rb);
         if (rb[3].base == 0x80000000ULL && rb[3].mask == win_mask && rb[3].mmap == k_mmaps[t] &&
+            ls2f_verify_full_win_decode(rb, 0x80000000ULL, win_bytes) &&
             ls2f_verify_highmem_windows(rb, 0x90000000ULL, highmem_mb) &&
             ops->probe_multipoint(0x90000000u, highmem_mb))
             return 2u;
     }
+
+    if (!touched_hw)
+        return 0u;
 
     /* Restore original WIN3 (park first, never MASK=0 transition) and verify readback. */
     ops->write_u64(0x3ff00018u, LS2F_XBAR_PARK_BASE);

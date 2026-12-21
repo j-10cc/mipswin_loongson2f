@@ -1,7 +1,8 @@
 === [G1 + G2.1] Bootloader ELF Static Audit & MIPS III Machine-Code Execution (RR01, RR02, B01, B02, R01, R15, R16) ===
-[PASS] G1 Static/Disasm Gate: Clean 5-file release, YLPK8089 (17 embedded files, 250992B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.
+[PASS] G1 Static/Disasm Gate: Clean 6-file release, YLPK8089 (18 embedded files, 267032B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.
+[PASS] G1 NT351-R1 XBAR Disasm: ls2f_read_xbar_u64 (1 ld, 0 lw) & ls2f_write_xbar_u64 (1 sd, 0 sw, sync) verified.
 [PASS] G2 RR01/RR02/G4-Cache (Executed on NT8089B.ELF MIPS III code): Flush Length=4096 safe; live JTLB aliases preserved; explicit CCA=2 shoots down once; shifted VA color & KSEG0 zero-page fast path verified.
-[SKIP] media/SM712-R7-SATA.img.gz not present; skipping SATA HAL comparison.
+[PASS] G2 B01 (Executed on NT8089B.ELF verify_common_hal): Accepted SET899/HAL8089B.DLL, rejected prototype csum=0x1018a HAL and all 26 RVA mutations.
 
 === [G2 Prep] Generating Host Wrappers from Live src/drivers/ C Sources ===
 === [G2.2] USB8089 HCD / DMA Quarantine / DIRQL IAA / Handle Gen / BOT Residue (RR03, RR04, RR05, RR07, RR08) ===
@@ -21,5 +22,8 @@
 [PASS] RR11/R02/R12: All 256 g_tkip_sbox entries match GF(2^8) derivation (0xBC==0xCAAF) & 0xBC Group-TKIP decrypt verified.
 [PASS] RR13/R17-R19: 450ms stall stays 0 consumed/0 WOM_DONE, stall recovery, 8x short-write, write/query error abort & RESET recovery verified.
 [PASS] Full-Duplex MME: mxdMessage (2 dests), auxMessage, widMessage (WaveIn) & modMessage (16-ch GM MIDI synth) verified.
+
+=== [G2.6] YLRAMD Handoff/PA/Strided-Probe/Unmapped-MDL/Transactional-IO/FAT16 & ARC boot_ram_range (P1-01..P2-03) ===
+PASS: G2.6 YLRAMD + Loongson-2F Crossbar + SetupTarget + YLSETUP suite (39 checks)
 
 === ALL REQUESTED GATES PASSED ===

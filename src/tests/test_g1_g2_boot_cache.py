@@ -405,7 +405,7 @@ def test_g1_binary_and_disassembly(secs: dict, syms: dict):
             cops = {(w >> 16) & 0x1F for w in words if (w >> 26) == 0x2F}
             assert {0x15, 0x17}.issubset(cops), f"{rel} missing KSEG0 L1/L2 cache ops 0x15/0x17: {cops}"
 
-    print(f"[PASS] G1 Static/Disasm Gate: Clean 5-file release, YLPK8089 (17 embedded files, {len(ylsetup_raw)}B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.")
+    print(f"[PASS] G1 Static/Disasm Gate: Clean {len(expected_top)}-file release, YLPK8089 ({len(embedded)} embedded files, {len(ylsetup_raw)}B YLSETUP.EXE), NT8089B.ELF 0-zero-words, RR01/RR02 encodings, KSEG0 DMA flushes, .pdata/.reloc & CP0 Status.IE serialization verified.")
 
 
 # ============================================================================
@@ -721,8 +721,36 @@ def test_g2_b01_preflight(secs: dict, syms: dict):
     print("[PASS] G2 B01 (Executed on NT8089B.ELF verify_common_hal): Accepted SET899/HAL8089B.DLL, rejected prototype csum=0x1018a HAL and all 26 RVA mutations.")
 
 
+def test_g1_xbar_doubleword_disasm(secs: dict, syms: dict) -> None:
+    """NT351-R1: Assert ls2f_read_xbar_u64 & ls2f_write_xbar_u64 emit true single 64-bit ld/sd."""
+    def read_fn_words(fn_name: str) -> list[int]:
+        assert fn_name in syms, f"Missing symbol {fn_name} in NT8089B.ELF"
+        va, sz = syms[fn_name]
+        assert sz >= 16 and (sz % 4) == 0, f"Unexpected size {sz} for {fn_name}"
+        for sec in secs.values():
+            if sec["type"] == 1 and sec["addr"] <= va and va + sz <= sec["addr"] + sec["size"]:
+                off = va - sec["addr"]
+                return list(struct.unpack_from(f"<{sz // 4}I", sec["data"], off))
+        raise AssertionError(f"Could not locate section bytes for {fn_name} @ 0x{va:08x}")
+
+    r_words = read_fn_words("ls2f_read_xbar_u64")
+    r_ops = [w >> 26 for w in r_words]
+    assert r_ops.count(0x37) == 1, f"ls2f_read_xbar_u64 must have exactly 1 ld (0x37), got {r_ops.count(0x37)}"
+    assert 0x23 not in r_ops and 0x27 not in r_ops and 0x2B not in r_ops, \
+        f"ls2f_read_xbar_u64 expanded to 32-bit lw/sw! ops={r_ops}"
+
+    w_words = read_fn_words("ls2f_write_xbar_u64")
+    w_ops = [w >> 26 for w in w_words]
+    assert w_ops.count(0x3F) == 1, f"ls2f_write_xbar_u64 must have exactly 1 sd (0x3f), got {w_ops.count(0x3F)}"
+    assert 0x23 not in w_ops and 0x2B not in w_ops, \
+        f"ls2f_write_xbar_u64 expanded to 32-bit lw/sw! ops={w_ops}"
+    assert 0x0000000F in w_words, "ls2f_write_xbar_u64 missing sync barrier!"
+    print("[PASS] G1 NT351-R1 XBAR Disasm: ls2f_read_xbar_u64 (1 ld, 0 lw) & ls2f_write_xbar_u64 (1 sd, 0 sw, sync) verified.")
+
+
 if __name__ == "__main__":
     secs, syms = load_elf_sections_and_symbols(ELF_PATH, DBG_ELF_PATH)
     test_g1_binary_and_disassembly(secs, syms)
+    test_g1_xbar_doubleword_disasm(secs, syms)
     test_g2_rr01_rr02_machine_code(secs, syms)
     test_g2_b01_preflight(secs, syms)

@@ -315,6 +315,8 @@ extern BOOL    LineTo(HDC hdc, INT x, INT y);
 extern LONG      RegCreateKeyExW(HKEY hk, const WCHAR *sub, DWORD res, WCHAR *cls, DWORD opt,
                                  DWORD sam, PVOID sa, HKEY *out, DWORD *disp);
 extern LONG      RegOpenKeyExW(HKEY hk, const WCHAR *sub, DWORD opt, DWORD sam, HKEY *out);
+extern LONG      RegDeleteKeyW(HKEY hk, const WCHAR *sub);
+extern LONG      RegDeleteValueW(HKEY hk, const WCHAR *name);
 extern LONG      RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *res, DWORD *type, BYTE *data, DWORD *cb);
 extern LONG      RegSetValueExW(HKEY hk, const WCHAR *name, DWORD res, DWORD type, const BYTE *data, DWORD cb);
 extern LONG      RegFlushKey(HKEY hk);
@@ -324,6 +326,7 @@ extern SC_HANDLE CreateServiceW(SC_HANDLE scm, const WCHAR *name, const WCHAR *d
                                 DWORD type, DWORD start, DWORD err, const WCHAR *bin,
                                 const WCHAR *grp, DWORD *tag, const WCHAR *dep, const WCHAR *obj, const WCHAR *pwd);
 extern SC_HANDLE OpenServiceW(SC_HANDLE scm, const WCHAR *name, DWORD acc);
+extern BOOL      DeleteService(SC_HANDLE svc);
 extern BOOL      ChangeServiceConfigW(SC_HANDLE svc, DWORD type, DWORD start, DWORD err,
                                       const WCHAR *bin, const WCHAR *grp, DWORD *tag,
                                       const WCHAR *dep, const WCHAR *obj, const WCHAR *pwd, const WCHAR *disp);
