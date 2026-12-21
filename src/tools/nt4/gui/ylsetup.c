@@ -1858,7 +1858,7 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     HKEY hk_fs  = slots[13].hk;
 
     /* Phase 1a: User-scoped & Run slots (25..15) */
-    for (DWORD rev = count; rev > 15u; --rev) {
+    for (DWORD rev = 26u; rev > 15u; --rev) {
         if (!yl_tx_rollback_slot(&slots[rev - 1u])) ok = 0u;
     }
 
@@ -1951,7 +1951,7 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
         if ((need_1004 && !slots[12].existed) || !yl_tx_rollback_slot(&slots[12])) ok = 0u;
     }
 
-    /* Phase 2c: Dependent Font registrations (0..3) — preserve if live MS Shell Dlg still points to SimSun */
+    /* Phase 2c: Dependent Font registrations (0..3, 26) — preserve if live MS Shell Dlg still points to SimSun / SimSun Dlg */
     BOOL dlg_uses_simsun = 0u;
     if (!hk_fs || !hk_fnt) {
         dlg_uses_simsun = 1u;
@@ -1963,10 +1963,19 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
         if ((q1 != 0 && q1 != 2) || (q2 != 0 && q2 != 2)) {
             dlg_uses_simsun = 1u;
         } else {
-            if (q1 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg", d1, 64u) && yl_weq_ci(d1, u"SimSun"))
+            if (q1 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg", d1, 64u) &&
+                (yl_weq_ci(d1, u"SimSun") || yl_weq_ci(d1, u"SimSun Dlg")))
                 dlg_uses_simsun = 1u;
-            if (q2 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg 2", d2, 64u) && yl_weq_ci(d2, u"SimSun"))
+            if (q2 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg 2", d2, 64u) &&
+                (yl_weq_ci(d2, u"SimSun") || yl_weq_ci(d2, u"SimSun Dlg")))
                 dlg_uses_simsun = 1u;
+        }
+    }
+    if (count > 26u && slots[26].touched) {
+        if (dlg_uses_simsun && !slots[26].existed) {
+            ok = 0u;
+        } else if (!yl_tx_rollback_slot(&slots[26])) {
+            ok = 0u;
         }
     }
     for (DWORD rev = 4u; rev > 0u; --rev) {
@@ -1985,30 +1994,35 @@ static int yl_restore_zh_locale(void);
 
 static BOOL step_install_chinese_display(void)
 {
-    WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_nls[260], f_nls_mac[260], f_prc[260], f_prcp[260];
+    WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_simsundlg[260], f_nls[260], f_nls_mac[260], f_prc[260], f_prcp[260];
     build_path2(fonts_dir, g_win_dir, u"Fonts");
     BOOL dir_ok = ensure_dir_w(fonts_dir);
-    build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
-    build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
-    build_path2(f_nls,     g_win_dir, u"System32\\c_936.nls");
-    build_path2(f_nls_mac, g_win_dir, u"System32\\c_10008.nls");
-    build_path2(f_prc,     g_win_dir, u"System32\\prc.nls");
-    build_path2(f_prcp,    g_win_dir, u"System32\\prcp.nls");
+    build_path2(f_simsun,    g_win_dir, u"Fonts\\YLCHS01.TTF");
+    build_path2(f_nsimsun,   g_win_dir, u"Fonts\\YLCHS02.TTF");
+    build_path2(f_simsundlg, g_win_dir, u"Fonts\\YLCHS03.TTF");
+    build_path2(f_nls,       g_win_dir, u"System32\\c_936.nls");
+    build_path2(f_nls_mac,   g_win_dir, u"System32\\c_10008.nls");
+    build_path2(f_prc,       g_win_dir, u"System32\\prc.nls");
+    build_path2(f_prcp,      g_win_dir, u"System32\\prcp.nls");
 
     if (!dir_ok) return 0u;
 
-    BOOL ok_s1 = 0u, ok_s2 = 0u;
-    /* Stage 1a: Extract & CRC-verify SIMSUN + NSIMSUN before touching any registry keys */
+    BOOL ok_s1 = 0u, ok_s2 = 0u, ok_s3 = 0u;
+    /* Stage 1a: Extract & CRC-verify SIMSUN + NSIMSUN + SIMSUNDLG before touching any registry keys */
     INT i_s1 = find_pkg_entry("SIMSUN.TTF");
     INT i_s2 = find_pkg_entry("NSIMSUN.TTF");
+    INT i_s3 = find_pkg_entry("SIMSUNDLG.TTF");
     if (i_s1 >= 0 && i_s2 >= 0) {
         const YLPK_ENTRY_V2 *e1 = &g_pk_entries[(DWORD)i_s1];
         const YLPK_ENTRY_V2 *e2 = &g_pk_entries[(DWORD)i_s2];
+        const YLPK_ENTRY_V2 *e3 = (i_s3 >= 0) ? &g_pk_entries[(DWORD)i_s3] : 0;
         BOOL have1 = file_matches_crc(f_simsun, e1->raw_size, e1->crc32);
         BOOL have2 = file_matches_crc(f_nsimsun, e2->raw_size, e2->crc32);
-        if (have1 && have2) {
+        BOOL have3 = e3 ? file_matches_crc(f_simsundlg, e3->raw_size, e3->crc32) : 1u;
+        if (have1 && have2 && have3) {
             ok_s1 = 1u;
             ok_s2 = 1u;
+            ok_s3 = 1u;
         } else {
             BYTE *b1 = decompress_entry_alloc((DWORD)i_s1, 0, 0u);
             if (b1) {
@@ -2022,12 +2036,22 @@ static BOOL step_install_chinese_display(void)
                         VirtualFree(b2, 0u, MEM_RELEASE);
                     }
                 }
+                if (have3 || !e3) {
+                    ok_s3 = 1u;
+                } else {
+                    BYTE *b3 = decompress_entry_alloc((DWORD)i_s3, b1, e1->raw_size);
+                    if (b3) {
+                        ok_s3 = write_verified_buf(f_simsundlg, b3, e3->raw_size, e3->crc32);
+                        VirtualFree(b3, 0u, MEM_RELEASE);
+                    }
+                }
                 VirtualFree(b1, 0u, MEM_RELEASE);
             }
         }
     } else {
         ok_s1 = extract_pkg_file("SIMSUN.TTF", f_simsun) && file_nonempty_w(f_simsun);
         ok_s2 = extract_pkg_file("NSIMSUN.TTF", f_nsimsun) && file_nonempty_w(f_nsimsun);
+        ok_s3 = (i_s3 < 0) ? 1u : (extract_pkg_file("SIMSUNDLG.TTF", f_simsundlg) && file_nonempty_w(f_simsundlg));
     }
 
     /* Stage 1b: Structural + CRC/bounds verification & self-repair of NLS tables (ZH-R1) */
@@ -2071,15 +2095,16 @@ static BOOL step_install_chinese_display(void)
     }
 
     /* Gate ALL registry mutations behind complete, verified font + NLS + IME file payloads */
-    if (!ok_s1 || !ok_s2 || !ok_nls || !ok_extra_nls || !ok_lintl || !ime_files_ok) {
+    if (!ok_s1 || !ok_s2 || !ok_s3 || !ok_nls || !ok_extra_nls || !ok_lintl || !ime_files_ok) {
         return 0u;
     }
 
-    static const WCHAR * const k_bk_m_names[15] = {
+    static const WCHAR * const k_bk_m_names[16] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
-        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2"
+        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
+        u"FontSimSunDlg"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -2113,33 +2138,36 @@ static BOOL step_install_chinese_display(void)
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Console", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_con, &disp);
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ie, &disp);
 
-        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 26u * sizeof(YL_REG_TX_SLOT),
+        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 27u * sizeof(YL_REG_TX_SLOT),
                                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!tx) prep_ok = 0u;
 
         /* Stage 2: Backup ALL machine & user values + capture pre-run transaction snapshots */
         if (prep_ok) {
-            HKEY m_src_hks[15] = {
+            HKEY m_src_hks[16] = {
                 hk_fnt, hk_fnt, hk_fnt, hk_fnt,
                 hk_cp, hk_cp, hk_cp, hk_cp,
                 hk_lg, hk_lg, hk_lg,
-                hk_lc, hk_lc, hk_fs, hk_fs
+                hk_lc, hk_lc, hk_fs, hk_fs,
+                hk_fnt
             };
-            static const WCHAR * const k_m_src_vals[15] = {
+            static const WCHAR * const k_m_src_vals[16] = {
                 u"SimSun (TrueType)", u"NSimSun (TrueType)",
                 u"Yeeloong 8089B SimSun (TrueType)", u"Yeeloong 8089B NSimSun (TrueType)",
                 u"936", u"10008", u"ACP", u"OEMCP",
                 u"0804", u"1004", u"Default",
-                u"00000804", u"00001004", u"MS Shell Dlg", u"MS Shell Dlg 2"
+                u"00000804", u"00001004", u"MS Shell Dlg", u"MS Shell Dlg 2",
+                u"SimSun Dlg (TrueType)"
             };
-            for (DWORD i = 0u; i < 15u; ++i) {
+            for (DWORD i = 0u; i < 16u; ++i) {
                 BOOL cr = 0u;
+                DWORD slot_idx = (i == 15u) ? 26u : i;
                 if (!yl_reg_backup_val_ex(hk_bk_m, k_bk_m_names[i], m_src_hks[i], k_m_src_vals[i], &cr)) {
                     prep_ok = 0u;
                     break;
                 }
                 if (cr) created_m_mask |= (1u << i);
-                if (!yl_tx_capture(&tx[i], m_src_hks[i], k_m_src_vals[i])) {
+                if (!yl_tx_capture(&tx[slot_idx], m_src_hks[i], k_m_src_vals[i])) {
                     prep_ok = 0u;
                     break;
                 }
@@ -2186,6 +2214,7 @@ static BOOL step_install_chinese_display(void)
             if (commit_ok && !yl_tx_set_sz(&tx[1], u"YLCHS02.TTF")) commit_ok = 0u;
             if (commit_ok && !yl_tx_set_sz(&tx[2], u"YLCHS01.TTF")) commit_ok = 0u;
             if (commit_ok && !yl_tx_set_sz(&tx[3], u"YLCHS02.TTF")) commit_ok = 0u;
+            if (commit_ok && i_s3 >= 0 && !yl_tx_set_sz(&tx[26], u"YLCHS03.TTF")) commit_ok = 0u;
 
             if (commit_ok && !yl_tx_set_sz(&tx[4], u"c_936.nls")) commit_ok = 0u;
             if (commit_ok && !yl_verify_reg_cp_mapping(hk_cp, u"936", 2u, 1u)) commit_ok = 0u;
@@ -2204,8 +2233,9 @@ static BOOL step_install_chinese_display(void)
                 if (commit_ok && !yl_tx_set_sz(&tx[11], u"1")) commit_ok = 0u;
                 if (commit_ok && !yl_tx_set_sz(&tx[12], u"1")) commit_ok = 0u;
                 if (commit_ok && !yl_tx_set_sz(&tx[15], u"00000804")) commit_ok = 0u;
-                if (commit_ok && !yl_tx_set_sz(&tx[13], u"SimSun")) commit_ok = 0u;
-                if (commit_ok && !yl_tx_set_sz(&tx[14], u"SimSun")) commit_ok = 0u;
+                const WCHAR *dlg_face = (i_s3 >= 0) ? u"SimSun Dlg" : u"SimSun";
+                if (commit_ok && !yl_tx_set_sz(&tx[13], dlg_face)) commit_ok = 0u;
+                if (commit_ok && !yl_tx_set_sz(&tx[14], dlg_face)) commit_ok = 0u;
             }
             if (commit_ok && has_ime_pkg && hk_run_cu) {
                 if (!yl_tx_set_sz(&tx[24], d_ime_quoted)) commit_ok = 0u;
@@ -2242,7 +2272,7 @@ static BOOL step_install_chinese_display(void)
             if (commit_ok) {
                 reg_ok = 1u;
             } else {
-                BOOL rb_ok = yl_tx_rollback(tx, 26u);
+                BOOL rb_ok = yl_tx_rollback(tx, 27u);
                 BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0 &&
                               RegFlushKey(HKEY_CURRENT_USER) == 0) ? 1u : 0u;
                 if (rb_ok && fl_ok) {
@@ -2258,7 +2288,7 @@ static BOOL step_install_chinese_display(void)
 
         if (!reg_ok && clean_new_backups) {
             /* Clean ONLY backup markers newly created during this failed run (all touched values confirmed rolled back) */
-            for (DWORD i = 0u; i < 15u; ++i) {
+            for (DWORD i = 0u; i < 16u; ++i) {
                 if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
             }
             for (DWORD i = 0u; i < 10u; ++i) {
@@ -2291,6 +2321,7 @@ static BOOL step_install_chinese_display(void)
 
     AddFontResourceW(f_simsun);
     AddFontResourceW(f_nsimsun);
+    if (i_s3 >= 0) AddFontResourceW(f_simsundlg);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
     /* Persist proportional SimSun (-12px, GB2312_CHARSET) in NONCLIENTMETRICS & IconFont with
@@ -2457,12 +2488,14 @@ static int yl_apply_zh_ui_fonts(void)
 {
     extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
     extern HWND FindWindowW(const WCHAR *lpClassName, const WCHAR *lpWindowName);
-    WCHAR f_simsun[260], f_nsimsun[260];
-    build_path2(f_simsun,  g_win_dir, u"Fonts\\YLCHS01.TTF");
-    build_path2(f_nsimsun, g_win_dir, u"Fonts\\YLCHS02.TTF");
+    WCHAR f_simsun[260], f_nsimsun[260], f_simsundlg[260];
+    build_path2(f_simsun,    g_win_dir, u"Fonts\\YLCHS01.TTF");
+    build_path2(f_nsimsun,   g_win_dir, u"Fonts\\YLCHS02.TTF");
+    build_path2(f_simsundlg, g_win_dir, u"Fonts\\YLCHS03.TTF");
     DWORD diag = 0u;
     if (file_exists_w(f_simsun) && AddFontResourceW(f_simsun) > 0) diag |= 0x01u;
     if (file_exists_w(f_nsimsun)) AddFontResourceW(f_nsimsun);
+    if (file_exists_w(f_simsundlg)) AddFontResourceW(f_simsundlg);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
     HKEY hk = 0;
@@ -2658,11 +2691,12 @@ static int yl_restore_zh_locale(void)
         return -1;
     }
 
-    static const WCHAR * const k_bk_m_names[15] = {
+    static const WCHAR * const k_bk_m_names[16] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
-        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2"
+        u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
+        u"FontSimSunDlg"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -2752,12 +2786,13 @@ static int yl_restore_zh_locale(void)
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontNSimSun", hk_fnt, u"NSimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlSimSun", hk_fnt, u"Yeeloong 8089B SimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlNSimSun", hk_fnt, u"Yeeloong 8089B NSimSun (TrueType)")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontSimSunDlg", hk_fnt, u"SimSun Dlg (TrueType)")) m_ok = 0u;
         }
 
         /* Phase 3: Flush entire HKLM group BEFORE consuming backup markers */
         if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
         if (m_ok) {
-            for (DWORD i = 0u; i < 15u; ++i) {
+            for (DWORD i = 0u; i < 16u; ++i) {
                 if (!yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i])) m_ok = 0u;
             }
             if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
@@ -3466,6 +3501,7 @@ static void recover_all_interrupted_targets(void)
         u"System32\\YLIMEHK.DLL",
         u"Fonts\\YLCHS01.TTF",
         u"Fonts\\YLCHS02.TTF",
+        u"Fonts\\YLCHS03.TTF",
         u"System32\\ylpanel.exe",
         u"System32\\YLSETUP.EXE"
     };

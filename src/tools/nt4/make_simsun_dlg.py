@@ -1,0 +1,1213 @@
+#!/usr/bin/env python3
+"""Generate SIMSUNDLG.TTF ("SimSun Dlg") from SIMSUN.TTF for NT 4.0 MS Shell Dlg.
+
+Why this font exists:
+  Stock Windows NT 4.0 English WIN32K.SYS lacks FontLink/SystemLink fallback.
+  Mapping MS Shell Dlg directly to SIMSUN.TTF fixes Chinese squares in dialogs,
+  but SIMSUN.TTF lacks an 11ppem (8pt) bitmap strike and uses fixed half-width
+  (128/256) serif outlines for ASCII, inflating Win32 Dialog Base Units and
+  widening Winlogon and every 8pt English dialog.
+
+What SIMSUNDLG.TTF does:
+  1. Preserves glyf/loca/cmap/GSUB/etc. and the entire SIMSUN.TTF EBDT prefix
+     byte-for-byte so YLPK_FLAG_TTF_PATCH packs SIMSUNDLG.TTF@SIMSUN.TTF in ~10 KB.
+  2. Sets vertical metrics (usWinAscent=256, usWinDescent=47 at unitsPerEm=256)
+     so 8pt (11ppem) yields tmAscent=11, tmDescent=2, tmHeight=13, matching
+     MS Sans Serif 8pt (baseUnitY=13) while fitting 12x12 Songti CJK (+10..-2)
+     with zero vertical clipping.
+  3. Sets proportional ASCII hmtx widths matching MS Sans Serif 8pt (baseUnitX=6).
+  4. Adds an 11x11 (8pt) EBLC strike — and augments the 12x12 (9pt) strike —
+     with clean-room 1-bit proportional sans-serif bitmaps for ASCII U+0020..U+007E
+     (appended to EBDT) and zero-copy references to SIMSUN.TTF's 12x12 Songti
+     CJK bitmaps (GIDs 98..21983).
+"""
+from __future__ import annotations
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+# Exact pixel advance widths at 8pt (11ppem) matching MS Sans Serif 8pt
+# (A-Za-z sum = 323, avg = 6.212 -> Win32 Dialog baseUnitX = 6).
+ASCII_ADVANCE_8PT: dict[str, int] = {
+    " ": 3, "!": 3, '"': 5, "#": 7, "$": 6, "%": 8, "&": 6, "'": 2,
+    "(": 3, ")": 3, "*": 4, "+": 6, ",": 3, "-": 3, ".": 3, "/": 5,
+    "0": 6, "1": 6, "2": 6, "3": 6, "4": 6, "5": 6, "6": 6, "7": 6,
+    "8": 6, "9": 6, ":": 3, ";": 3, "<": 6, "=": 6, ">": 6, "?": 6,
+    "@": 11, "A": 7, "B": 7, "C": 7, "D": 8, "E": 7, "F": 6, "G": 8,
+    "H": 8, "I": 3, "J": 5, "K": 7, "L": 6, "M": 9, "N": 8, "O": 8,
+    "P": 7, "Q": 8, "R": 7, "S": 7, "T": 7, "U": 8, "V": 7, "W": 11,
+    "X": 7, "Y": 7, "Z": 7, "[": 3, "\\": 5, "]": 3, "^": 6, "_": 6,
+    "`": 3, "a": 6, "b": 6, "c": 6, "d": 6, "e": 6, "f": 3, "g": 6,
+    "h": 6, "i": 2, "j": 2, "k": 6, "l": 2, "m": 8, "n": 6, "o": 6,
+    "p": 6, "q": 6, "r": 3, "s": 5, "t": 3, "u": 6, "v": 6, "w": 8,
+    "x": 5, "y": 5, "z": 5, "{": 4, "|": 2, "}": 4, "~": 7,
+}
+
+# Clean-room 8pt proportional sans-serif 1-bit glyph bitmaps.
+# Format per char: (bearingX, bearingY, rows)
+# Baseline is at y = 0; row 0 is at y = bearingY - 1, descending to bearingY - len(rows).
+# Cap-height = 8 (bearingY = 8, 8 rows -> y = +7..0), x-height = 6 (bearingY = 6),
+# descenders reach y = -2 (2 rows below baseline), fitting tmAscent=11, tmDescent=2.
+GLYPHS_8PT: dict[str, tuple[int, int, list[str]]] = {
+    " ": (0, 0, []),
+    "!": (1, 8, [
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        ".",
+        ".",
+        "#",
+    ]),
+    '"': (1, 8, [
+        "#.#",
+        "#.#",
+        "#.#",
+    ]),
+    "#": (0, 8, [
+        "..#..#.",
+        "..#..#.",
+        "#######",
+        ".#..#..",
+        "#######",
+        ".#..#..",
+        ".#..#..",
+    ]),
+    "$": (0, 9, [
+        "..#..",
+        ".####",
+        "#.#..",
+        "#.#..",
+        ".###.",
+        "..#.#",
+        "..#.#",
+        "####.",
+        "..#..",
+    ]),
+    "%": (0, 8, [
+        ".##...#",
+        "#..#.#.",
+        ".##..#.",
+        "....#..",
+        "...#...",
+        "..#.##.",
+        ".#.#..#",
+        "#...##.",
+    ]),
+    "&": (0, 8, [
+        ".##..",
+        "#..#.",
+        "#..#.",
+        ".##..",
+        "#.#.#",
+        "#..#.",
+        "#..#.",
+        ".##.#",
+    ]),
+    "'": (0, 8, [
+        "#",
+        "#",
+        "#",
+    ]),
+    "(": (1, 8, [
+        ".#",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        ".#",
+    ]),
+    ")": (0, 8, [
+        "#.",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        "#.",
+    ]),
+    "*": (0, 8, [
+        ".#.",
+        "###",
+        ".#.",
+        "#.#",
+    ]),
+    "+": (0, 7, [
+        "..#..",
+        "..#..",
+        "#####",
+        "..#..",
+        "..#..",
+    ]),
+    ",": (1, 2, [
+        "#",
+        "#",
+        "#",
+    ]),
+    "-": (0, 4, [
+        "##",
+    ]),
+    ".": (1, 1, [
+        "#",
+    ]),
+    "/": (0, 8, [
+        "...#",
+        "...#",
+        "..#.",
+        "..#.",
+        ".#..",
+        ".#..",
+        "#...",
+        "#...",
+    ]),
+    "0": (0, 8, [
+        ".###.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".###.",
+    ]),
+    "1": (1, 8, [
+        "..#.",
+        ".##.",
+        "#.#.",
+        "..#.",
+        "..#.",
+        "..#.",
+        "..#.",
+        "..#.",
+    ]),
+    "2": (0, 8, [
+        ".###.",
+        "#...#",
+        "....#",
+        "...#.",
+        "..#..",
+        ".#...",
+        "#....",
+        "#####",
+    ]),
+    "3": (0, 8, [
+        ".###.",
+        "#...#",
+        "....#",
+        "..##.",
+        "....#",
+        "....#",
+        "#...#",
+        ".###.",
+    ]),
+    "4": (0, 8, [
+        "...#.",
+        "..##.",
+        ".#.#.",
+        "#..#.",
+        "#..#.",
+        "#####",
+        "...#.",
+        "...#.",
+    ]),
+    "5": (0, 8, [
+        "#####",
+        "#....",
+        "#....",
+        "####.",
+        "....#",
+        "....#",
+        "#...#",
+        ".###.",
+    ]),
+    "6": (0, 8, [
+        ".###.",
+        "#...#",
+        "#....",
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".###.",
+    ]),
+    "7": (0, 8, [
+        "#####",
+        "....#",
+        "...#.",
+        "...#.",
+        "..#..",
+        "..#..",
+        ".#...",
+        ".#...",
+    ]),
+    "8": (0, 8, [
+        ".###.",
+        "#...#",
+        "#...#",
+        ".###.",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".###.",
+    ]),
+    "9": (0, 8, [
+        ".###.",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".####",
+        "....#",
+        "#...#",
+        ".###.",
+    ]),
+    ":": (1, 6, [
+        "#",
+        ".",
+        ".",
+        ".",
+        ".",
+        "#",
+    ]),
+    ";": (1, 6, [
+        "#",
+        ".",
+        ".",
+        ".",
+        ".",
+        "#",
+        "#",
+    ]),
+    "<": (0, 7, [
+        "...##",
+        ".##..",
+        "#....",
+        ".##..",
+        "...##",
+    ]),
+    "=": (0, 6, [
+        "#####",
+        ".....",
+        ".....",
+        "#####",
+    ]),
+    ">": (0, 7, [
+        "##...",
+        "..##.",
+        "....#",
+        "..##.",
+        "##...",
+    ]),
+    "?": (0, 8, [
+        ".###.",
+        "#...#",
+        "....#",
+        "...#.",
+        "..#..",
+        "..#..",
+        ".....",
+        "..#..",
+    ]),
+    "@": (1, 8, [
+        "...####..",
+        ".##....##",
+        "#..###..#",
+        "#.#..#..#",
+        "#.#..#..#",
+        "#.#..#.#.",
+        "#..####..",
+        ".#.......",
+        "..#####..",
+    ]),
+    "A": (0, 8, [
+        "..##..",
+        "..##..",
+        ".#..#.",
+        ".#..#.",
+        "#....#",
+        "######",
+        "#....#",
+        "#....#",
+    ]),
+    "B": (1, 8, [
+        "####.",
+        "#...#",
+        "#...#",
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "####.",
+    ]),
+    "C": (0, 8, [
+        ".####.",
+        "#....#",
+        "#.....",
+        "#.....",
+        "#.....",
+        "#.....",
+        "#....#",
+        ".####.",
+    ]),
+    "D": (1, 8, [
+        "####..",
+        "#...#.",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#...#.",
+        "####..",
+    ]),
+    "E": (1, 8, [
+        "#####",
+        "#....",
+        "#....",
+        "####.",
+        "#....",
+        "#....",
+        "#....",
+        "#####",
+    ]),
+    "F": (1, 8, [
+        "#####",
+        "#....",
+        "#....",
+        "####.",
+        "#....",
+        "#....",
+        "#....",
+        "#....",
+    ]),
+    "G": (0, 8, [
+        ".#####.",
+        "#.....#",
+        "#......",
+        "#......",
+        "#...###",
+        "#.....#",
+        "#.....#",
+        ".#####.",
+    ]),
+    "H": (1, 8, [
+        "#....#",
+        "#....#",
+        "#....#",
+        "######",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+    ]),
+    "I": (1, 8, [
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+    ]),
+    "J": (0, 8, [
+        "...#",
+        "...#",
+        "...#",
+        "...#",
+        "...#",
+        "#..#",
+        "#..#",
+        ".##.",
+    ]),
+    "K": (1, 8, [
+        "#...#",
+        "#..#.",
+        "#.#..",
+        "##...",
+        "#.#..",
+        "#..#.",
+        "#...#",
+        "#...#",
+    ]),
+    "L": (1, 8, [
+        "#....",
+        "#....",
+        "#....",
+        "#....",
+        "#....",
+        "#....",
+        "#....",
+        "#####",
+    ]),
+    "M": (1, 8, [
+        "#.....#",
+        "##...##",
+        "##...##",
+        "#.#.#.#",
+        "#.#.#.#",
+        "#..#..#",
+        "#..#..#",
+        "#.....#",
+    ]),
+    "N": (1, 8, [
+        "#....#",
+        "##...#",
+        "##...#",
+        "#.#..#",
+        "#..#.#",
+        "#...##",
+        "#...##",
+        "#....#",
+    ]),
+    "O": (0, 8, [
+        ".#####.",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        ".#####.",
+    ]),
+    "P": (1, 8, [
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "####.",
+        "#....",
+        "#....",
+        "#....",
+    ]),
+    "Q": (0, 8, [
+        ".#####.",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        "#.....#",
+        "#..#..#",
+        "#...#.#",
+        ".####.#",
+        "......#",
+    ]),
+    "R": (1, 8, [
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "####.",
+        "#..#.",
+        "#...#",
+        "#...#",
+    ]),
+    "S": (0, 8, [
+        ".####.",
+        "#....#",
+        "#.....",
+        ".###..",
+        "...##.",
+        ".....#",
+        "#....#",
+        ".####.",
+    ]),
+    "T": (1, 8, [
+        "#####",
+        "..#..",
+        "..#..",
+        "..#..",
+        "..#..",
+        "..#..",
+        "..#..",
+        "..#..",
+    ]),
+    "U": (1, 8, [
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        ".####.",
+    ]),
+    "V": (1, 8, [
+        "#...#",
+        "#...#",
+        "#...#",
+        ".#.#.",
+        ".#.#.",
+        ".#.#.",
+        "..#..",
+        "..#..",
+    ]),
+    "W": (0, 8, [
+        "#........#",
+        "#........#",
+        "#...##...#",
+        ".#..##..#.",
+        ".#.#..#.#.",
+        ".#.#..#.#.",
+        "..#....#..",
+        "..#....#..",
+    ]),
+    "X": (0, 8, [
+        "#....#",
+        ".#..#.",
+        ".#..#.",
+        "..##..",
+        "..##..",
+        ".#..#.",
+        ".#..#.",
+        "#....#",
+    ]),
+    "Y": (1, 8, [
+        "#...#",
+        "#...#",
+        ".#.#.",
+        ".#.#.",
+        "..#..",
+        "..#..",
+        "..#..",
+        "..#..",
+    ]),
+    "Z": (0, 8, [
+        "######",
+        ".....#",
+        "....#.",
+        "...#..",
+        "..#...",
+        ".#....",
+        "#.....",
+        "######",
+    ]),
+    "[": (1, 8, [
+        "##",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "##",
+    ]),
+    "\\": (0, 8, [
+        "#...",
+        "#...",
+        ".#..",
+        ".#..",
+        "..#.",
+        "..#.",
+        "...#",
+        "...#",
+    ]),
+    "]": (0, 8, [
+        "##",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        "##",
+    ]),
+    "^": (0, 8, [
+        "..#..",
+        ".#.#.",
+        "#...#",
+    ]),
+    "_": (0, -1, [
+        "######",
+    ]),
+    "`": (0, 8, [
+        "#.",
+        ".#",
+    ]),
+    "a": (0, 6, [
+        ".###.",
+        "#...#",
+        ".####",
+        "#...#",
+        "#...#",
+        ".####",
+    ]),
+    "b": (0, 8, [
+        "#....",
+        "#....",
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "####.",
+    ]),
+    "c": (0, 6, [
+        ".###.",
+        "#...#",
+        "#....",
+        "#....",
+        "#...#",
+        ".###.",
+    ]),
+    "d": (0, 8, [
+        "....#",
+        "....#",
+        ".####",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".####",
+    ]),
+    "e": (0, 6, [
+        ".###.",
+        "#...#",
+        "#####",
+        "#....",
+        "#...#",
+        ".###.",
+    ]),
+    "f": (0, 8, [
+        ".##",
+        "#..",
+        "###",
+        "#..",
+        "#..",
+        "#..",
+        "#..",
+        "#..",
+    ]),
+    "g": (0, 6, [
+        ".####",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".####",
+        "....#",
+        ".###.",
+    ]),
+    "h": (0, 8, [
+        "#....",
+        "#....",
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+    ]),
+    "i": (0, 8, [
+        "#",
+        ".",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+    ]),
+    "j": (-1, 8, [
+        ".#",
+        "..",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        ".#",
+        "#.",
+    ]),
+    "k": (0, 8, [
+        "#....",
+        "#....",
+        "#...#",
+        "#..#.",
+        "###..",
+        "#.#..",
+        "#..#.",
+        "#...#",
+    ]),
+    "l": (0, 8, [
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+    ]),
+    "m": (0, 6, [
+        "##..##.",
+        "#..#..#",
+        "#..#..#",
+        "#..#..#",
+        "#..#..#",
+        "#..#..#",
+    ]),
+    "n": (0, 6, [
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+    ]),
+    "o": (0, 6, [
+        ".###.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".###.",
+    ]),
+    "p": (0, 6, [
+        "####.",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "####.",
+        "#....",
+        "#....",
+    ]),
+    "q": (0, 6, [
+        ".####",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".####",
+        "....#",
+        "....#",
+    ]),
+    "r": (0, 6, [
+        "##",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+        "#.",
+    ]),
+    "s": (0, 6, [
+        ".###",
+        "#...",
+        ".##.",
+        "...#",
+        "#..#",
+        ".##.",
+    ]),
+    "t": (0, 7, [
+        ".#.",
+        "###",
+        ".#.",
+        ".#.",
+        ".#.",
+        ".#.",
+        "..#",
+    ]),
+    "u": (0, 6, [
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        "#...#",
+        ".####",
+    ]),
+    "v": (0, 6, [
+        "#...#",
+        "#...#",
+        ".#.#.",
+        ".#.#.",
+        "..#..",
+        "..#..",
+    ]),
+    "w": (0, 6, [
+        "#.....#",
+        "#..#..#",
+        "#..#..#",
+        ".#.#.#.",
+        ".#.#.#.",
+        "..#.#..",
+    ]),
+    "x": (0, 6, [
+        "#..#",
+        "#..#",
+        ".##.",
+        ".##.",
+        "#..#",
+        "#..#",
+    ]),
+    "y": (0, 6, [
+        "#...#",
+        "#...#",
+        ".#.#.",
+        ".#.#.",
+        "..#..",
+        "..#..",
+        ".#...",
+        "#....",
+    ]),
+    "z": (0, 6, [
+        "####",
+        "...#",
+        "..#.",
+        ".#..",
+        "#...",
+        "####",
+    ]),
+    "{": (0, 8, [
+        ".##",
+        ".#.",
+        ".#.",
+        ".#.",
+        "#..",
+        ".#.",
+        ".#.",
+        ".#.",
+        ".##",
+    ]),
+    "|": (0, 9, [
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+        "#",
+    ]),
+    "}": (0, 8, [
+        "##.",
+        ".#.",
+        ".#.",
+        ".#.",
+        "..#",
+        ".#.",
+        ".#.",
+        ".#.",
+        "##.",
+    ]),
+    "~": (0, 6, [
+        ".##..#",
+        "#..##.",
+    ]),
+}
+
+
+def ttf_checksum(data: bytes) -> int:
+    pad = (-len(data)) & 3
+    if pad:
+        data = data + b"\x00" * pad
+    total = 0
+    for (val,) in struct.iter_unpack(">I", data):
+        total = (total + val) & 0xFFFFFFFF
+    return total
+
+
+def parse_ttf(data: bytes) -> tuple[bytes, dict[bytes, bytes]]:
+    sfnt, num_tables = struct.unpack_from(">4sH", data, 0)
+    tables: dict[bytes, bytes] = {}
+    for i in range(num_tables):
+        tag, _, off, length = struct.unpack_from(">4sIII", data, 12 + i * 16)
+        tables[tag] = data[off : off + length]
+    return sfnt, tables
+
+
+def build_ttf(sfnt: bytes, tables: dict[bytes, bytes]) -> bytes:
+    tags = sorted(tables.keys())
+    num_tables = len(tags)
+    entry_selector = 0
+    search_range = 1
+    while search_range * 2 <= num_tables:
+        search_range *= 2
+        entry_selector += 1
+    search_range *= 16
+    range_shift = num_tables * 16 - search_range
+
+    header = bytearray(struct.pack(">4sHHHH", sfnt, num_tables, search_range, entry_selector, range_shift))
+    body_offset = 12 + num_tables * 16
+    directory = bytearray()
+    body = bytearray()
+
+    # Zero head.checkSumAdjustment before computing table checksums
+    head = bytearray(tables[b"head"])
+    struct.pack_into(">I", head, 8, 0)
+    tables = dict(tables)
+    tables[b"head"] = bytes(head)
+
+    head_file_offset = 0
+    for tag in tags:
+        raw = tables[tag]
+        csum = ttf_checksum(raw)
+        off = body_offset + len(body)
+        if tag == b"head":
+            head_file_offset = off
+        directory += struct.pack(">4sIII", tag, csum, off, len(raw))
+        body += raw
+        pad = (-len(raw)) & 3
+        if pad:
+            body += b"\x00" * pad
+
+    out = bytearray(header + directory + body)
+    whole_csum = ttf_checksum(bytes(out))
+    adj = (0xB1B0AFBA - whole_csum) & 0xFFFFFFFF
+    struct.pack_into(">I", out, head_file_offset + 8, adj)
+    return bytes(out)
+
+
+def char_to_gid_map(cmap: bytes) -> dict[int, int]:
+    nsub = struct.unpack_from(">H", cmap, 2)[0]
+    sub_off = None
+    for i in range(nsub):
+        pid, eid, off = struct.unpack_from(">HHI", cmap, 4 + i * 8)
+        if pid == 3 and eid == 1:
+            sub_off = off
+            break
+    if sub_off is None:
+        raise RuntimeError("Missing Windows Unicode cmap (3,1)")
+    seg_count = struct.unpack_from(">H", cmap, sub_off + 6)[0] // 2
+    end_codes = struct.unpack_from(f">{seg_count}H", cmap, sub_off + 14)
+    start_codes = struct.unpack_from(f">{seg_count}H", cmap, sub_off + 16 + 2 * seg_count)
+    id_deltas = struct.unpack_from(f">{seg_count}h", cmap, sub_off + 16 + 4 * seg_count)
+    id_ro = struct.unpack_from(f">{seg_count}H", cmap, sub_off + 16 + 6 * seg_count)
+
+    res: dict[int, int] = {}
+    for cp in range(32, 127):
+        gid = 0
+        for i in range(seg_count):
+            if start_codes[i] <= cp <= end_codes[i]:
+                if id_ro[i] == 0:
+                    gid = (cp + id_deltas[i]) & 0xFFFF
+                else:
+                    ro_pos = sub_off + 16 + 6 * seg_count + 2 * i
+                    gid_pos = ro_pos + id_ro[i] + 2 * (cp - start_codes[i])
+                    raw_gid = struct.unpack_from(">H", cmap, gid_pos)[0]
+                    gid = (raw_gid + id_deltas[i]) & 0xFFFF if raw_gid else 0
+                break
+        res[cp] = gid
+    return res
+
+
+def encode_ascii_ebdt_image_fmt1(
+    gids_in_order: list[tuple[int, str]],
+) -> tuple[bytes, list[int]]:
+    """Build EBDT imageFormat=1 data for ASCII glyphs and return (data, rel_offsets)."""
+    buf = bytearray()
+    offsets: list[int] = []
+    for _, ch in gids_in_order:
+        offsets.append(len(buf))
+        bx, by, rows = GLYPHS_8PT[ch]
+        adv = ASCII_ADVANCE_8PT[ch]
+        h = len(rows)
+        w = len(rows[0]) if h else 0
+        # SmallGlyphMetrics: height(B), width(B), bearingX(b), bearingY(b), advance(B)
+        buf += struct.pack(">BBbbB", h, w, bx, by, adv)
+        row_bytes = (w + 7) // 8
+        for r in rows:
+            assert len(r) == w, f"Inconsistent row width for {ch!r}"
+            bits = 0
+            for x, px in enumerate(r):
+                if px == "#":
+                    bits |= 1 << (row_bytes * 8 - 1 - x)
+            buf += bits.to_bytes(row_bytes, "big")
+    offsets.append(len(buf))
+    return bytes(buf), offsets
+
+
+def build_index_subtable_fmt1(image_data_offset: int, rel_offsets: list[int]) -> bytes:
+    """EBLC IndexSubTableFormat1 (indexFormat=1, imageFormat=1, 4-byte offsets)."""
+    hdr = struct.pack(">HHI", 1, 1, image_data_offset)
+    offs = b"".join(struct.pack(">I", o) for o in rel_offsets)
+    return hdr + offs
+
+
+def build_name_table(orig_name: bytes) -> bytes:
+    fmt, count, str_off = struct.unpack_from(">HHH", orig_name, 0)
+    records = []
+    str_blob = bytearray()
+    for i in range(count):
+        pid, eid, lid, nid, nlen, noff = struct.unpack_from(">HHHHHH", orig_name, 6 + i * 12)
+        raw = orig_name[str_off + noff : str_off + noff + nlen]
+        if nid in (1, 3, 4, 6):
+            new_s = "SimSunDlg" if nid == 6 else "SimSun Dlg"
+            new_raw = new_s.encode("utf-16-be") if pid == 3 else new_s.encode("ascii")
+        else:
+            new_raw = raw
+        records.append((pid, eid, lid, nid, len(new_raw), len(str_blob)))
+        str_blob += new_raw
+    new_str_off = 6 + len(records) * 12
+    out = bytearray(struct.pack(">HHH", fmt, len(records), new_str_off))
+    for rec in records:
+        out += struct.pack(">HHHHHH", *rec)
+    out += str_blob
+    return bytes(out)
+
+
+def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
+    raw = simsun_path.read_bytes()
+    sfnt, tables = parse_ttf(raw)
+
+    # 1. Verify ASCII GIDs are contiguous 3..97
+    c2g = char_to_gid_map(tables[b"cmap"])
+    gid_chars = sorted((gid, chr(cp)) for cp, gid in c2g.items())
+    first_gid, last_gid = gid_chars[0][0], gid_chars[-1][0]
+    assert first_gid == 3 and last_gid == 97 and len(gid_chars) == 95, (
+        f"Unexpected ASCII GID range: {first_gid}..{last_gid} ({len(gid_chars)})"
+    )
+    for idx, (gid, _) in enumerate(gid_chars):
+        assert gid == first_gid + idx, "ASCII GIDs are not contiguous"
+
+    # 2. Update hmtx for ASCII GIDs (3..97) to proportional MS Sans Serif 8pt widths
+    hhea = bytearray(tables[b"hhea"])
+    num_hmetrics = struct.unpack_from(">H", hhea, 34)[0]
+    assert last_gid < num_hmetrics
+    hmtx = bytearray(tables[b"hmtx"])
+    for gid, ch in gid_chars:
+        adv_fu = int(round(ASCII_ADVANCE_8PT[ch] * 256.0 / 11.0))
+        bx = GLYPHS_8PT[ch][0]
+        lsb_fu = int(round(bx * 256.0 / 11.0))
+        struct.pack_into(">Hh", hmtx, gid * 4, adv_fu, lsb_fu)
+    tables[b"hmtx"] = bytes(hmtx)
+
+    # 3. Update vertical metrics in hhea & OS/2 to match MS Sans Serif 8pt
+    #    (at 11ppem: tmAscent=11, tmDescent=2, tmHeight=13, tmInternalLeading=2)
+    struct.pack_into(">hhh", hhea, 4, 256, -47, 0)
+    tables[b"hhea"] = bytes(hhea)
+
+    os2 = bytearray(tables[b"OS/2"])
+    # xAvgCharWidth = 130 (~5.6px at 11ppem; GDI dialog baseUnitX uses A-Za-z -> 6px)
+    struct.pack_into(">h", os2, 2, 130)
+    # panose[3] (Proportion): 0 = Any / proportional (not 9 = monospace)
+    os2[35] = 0
+    # sTypoAscender, sTypoDescender, sTypoLineGap, usWinAscent, usWinDescent
+    struct.pack_into(">hhhHH", os2, 68, 220, -36, 47, 256, 47)
+    tables[b"OS/2"] = bytes(os2)
+
+    # 4. Append clean-room 8pt ASCII EBDT bitmaps to the END of SIMSUN.TTF's EBDT
+    #    (keeping the original 1.84 MB EBDT prefix 100% byte-identical for TTF_PATCH!)
+    orig_ebdt = tables[b"EBDT"]
+    ascii_ebdt_off = len(orig_ebdt)
+    ascii_ebdt_bytes, ascii_rel_offsets = encode_ascii_ebdt_image_fmt1(gid_chars)
+    tables[b"EBDT"] = orig_ebdt + ascii_ebdt_bytes
+    ascii_subtable_bytes = build_index_subtable_fmt1(ascii_ebdt_off, ascii_rel_offsets)
+
+    # 5. Rebuild EBLC:
+    #    - Prepend new Strike 0: 11x11 (8pt) with ASCII subtable + zero-copy 12x12 CJK subtables
+    #    - Augment Strike 1: 12x12 (9pt) with the same ASCII subtable + its original CJK subtables
+    #    - Keep Strikes 2..4 (14x14, 15x15, 16x16) intact
+    orig_eblc = tables[b"EBLC"]
+    eblc_ver, orig_num_strikes = struct.unpack_from(">II", orig_eblc, 0)
+    assert eblc_ver == 0x00020000 and orig_num_strikes == 4
+
+    orig_strikes = []
+    for s in range(orig_num_strikes):
+        so = 8 + s * 48
+        bst = bytearray(orig_eblc[so : so + 48])
+        idx_off, idx_size, num_sub, color_ref = struct.unpack_from(">IIII", bst, 0)
+        blob = orig_eblc[idx_off : idx_off + idx_size]
+        orig_strikes.append((bst, num_sub, blob))
+
+    def build_augmented_strike_blob(orig_num_sub: int, orig_blob: bytes) -> tuple[int, bytes]:
+        """Prepend ASCII (GID 3..97) IndexSubTableArray entry + body to an existing strike."""
+        new_num_sub = orig_num_sub + 1
+        arr_size = new_num_sub * 8
+        entries: list[tuple[int, int, bytes]] = [(first_gid, last_gid, ascii_subtable_bytes)]
+        for i in range(orig_num_sub):
+            fg, lg, add = struct.unpack_from(">HHI", orig_blob, i * 8)
+            next_add = (
+                struct.unpack_from(">I", orig_blob, (i + 1) * 8 + 4)[0]
+                if i + 1 < orig_num_sub
+                else len(orig_blob)
+            )
+            entries.append((fg, lg, orig_blob[add:next_add]))
+
+        arr = bytearray()
+        bodies = bytearray()
+        for fg, lg, body in entries:
+            arr += struct.pack(">HHI", fg, lg, arr_size + len(bodies))
+            bodies += body
+            # Keep 4-byte alignment between subtables
+            pad = (-len(bodies)) & 3
+            if pad:
+                bodies += b"\x00" * pad
+        return new_num_sub, bytes(arr + bodies)
+
+    # Build 11x11 strike cloned from Strike 0 (12x12) + ASCII subtable
+    bst12_orig, num_sub12_orig, blob12_orig = orig_strikes[0]
+    new_num_sub_11, blob_11 = build_augmented_strike_blob(num_sub12_orig, blob12_orig)
+
+    bst_11 = bytearray(bst12_orig)
+    # hori SbitLineMetrics: ascender=11, descender=-2, widthMax=12, caretSlopeNum=1, ... maxBeforeBL=10, minAfterBL=-2
+    struct.pack_into(">bbBbbbbbbbbb", bst_11, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
+    struct.pack_into(">HHBBBB", bst_11, 40, first_gid, 21983, 11, 11, 1, 1)
+
+    # Augment 12x12 strike too (so 9pt dialogs also get crisp proportional ASCII)
+    bst_12 = bytearray(bst12_orig)
+    struct.pack_into(">bbBbbbbbbbbb", bst_12, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
+    struct.pack_into(">HHBBBB", bst_12, 40, first_gid, 21983, 12, 12, 1, 1)
+
+    final_strikes: list[tuple[bytearray, int, bytes]] = [
+        (bst_11, new_num_sub_11, blob_11),
+        (bst_12, new_num_sub_11, blob_11),
+        orig_strikes[1],
+        orig_strikes[2],
+        orig_strikes[3],
+    ]
+
+    new_eblc = bytearray(struct.pack(">II", 0x00020000, len(final_strikes)))
+    cur_off = 8 + len(final_strikes) * 48
+    strike_blobs = bytearray()
+    for bst, nsub, blob in final_strikes:
+        b = bytearray(bst)
+        struct.pack_into(">IIII", b, 0, cur_off, len(blob), nsub, 0)
+        new_eblc += b
+        strike_blobs += blob
+        cur_off += len(blob)
+    new_eblc += strike_blobs
+    tables[b"EBLC"] = bytes(new_eblc)
+
+    # 6. Rename family to "SimSun Dlg"
+    tables[b"name"] = build_name_table(tables[b"name"])
+
+    out_bytes = build_ttf(sfnt, tables)
+    out_path.write_bytes(out_bytes)
+    print(
+        f"Generated {out_path} ({len(out_bytes):,} bytes; "
+        f"EBDT +{len(ascii_ebdt_bytes)} B, EBLC {len(tables[b'EBLC']):,} B)"
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build SIMSUNDLG.TTF from SIMSUN.TTF")
+    ap.add_argument(
+        "--base",
+        type=Path,
+        default=Path("src/assets/zh-display/SIMSUN.TTF"),
+        help="Input SIMSUN.TTF path",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=Path("src/assets/zh-display/SIMSUNDLG.TTF"),
+        help="Output SIMSUNDLG.TTF path",
+    )
+    args = ap.parse_args()
+    build_simsun_dlg(args.base, args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

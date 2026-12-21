@@ -334,6 +334,7 @@ PY
 
 ZH_DIR="$SRC_DIR/assets/zh-display"
 INF_DIR="$SRC_DIR/tools/nt4/inf"
+python3 "$SRC_DIR/tools/nt4/make_simsun_dlg.py" --base "$ZH_DIR/SIMSUN.TTF" --out "$DIST_TMP/SIMSUNDLG.TTF"
 python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --exe "$DIST_TMP/YLSETUP_RAW.EXE" \
     --out "$REL/YLSETUP.EXE" \
@@ -358,6 +359,7 @@ python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --add "YLPANEL.EXE=$DIST_TMP/YLPANEL.EXE" \
     --add "SIMSUN.TTF=$ZH_DIR/SIMSUN.TTF" \
     --add "NSIMSUN.TTF@SIMSUN.TTF=$ZH_DIR/NSIMSUN.TTF" \
+    --add "SIMSUNDLG.TTF@SIMSUN.TTF=$DIST_TMP/SIMSUNDLG.TTF" \
     --add "C_936.NLS=$ZH_DIR/C_936.NLS" \
     --add "C_10008.NLS=$ZH_DIR/C_10008.NLS" \
     --add "PRC.NLS=$ZH_DIR/PRC.NLS" \
