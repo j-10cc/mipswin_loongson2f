@@ -1,14 +1,14 @@
-# Windows NT 3.51 (Yeeloong 8089B) Pre-Release Verification Suite
+# Windows NT 3.51 (Yeeloong 8089B) Verification Suite
 
-This directory archives the self-contained, reproducible `G1`–`G3` verification suite referenced in Sections 七–九 of [`docs/8089b-pre-release-code-review-20261129.md`](../../docs/8089b-pre-release-code-review-20261129.md). Independent reviewer agents can inspect and re-run every gate directly from the repository without relying on session-private scratch directories.
+This directory contains the self-contained, reproducible `G1`–`G4` verification suite for `release/NT351`.
 
 ## Quick Start
 
 ```bash
-# Run G1 (ELF/PE static & disassembly gates) + G2 (all 5 direct MIPS III / live C harnesses)
+# Run G1 (ELF/PE static & disassembly gates) + G2 (direct MIPS III / live C harnesses)
 ./src/tests/run_all.sh
 
-# Run G1 + G2 + G3 (end-to-end QEMU-8089B Mode 1 Desktop 1024x600 + Mode 2 Text Setup)
+# Run G1 + G2 + G3 (QEMU-8089B Mode 1 Desktop + Mode 2 Setup) + G4 (2-Boot GUI YLSETUP/YLPANEL)
 ./src/tests/run_all.sh --with-qemu
 ```
 
@@ -24,5 +24,6 @@ By default, `run_all.sh` validates `<workspace>/release/nt351`. Override with `-
 | `format_fat_images.py` + `test_g2_fat_usbctl.c` | `G2` | `RR06`, `RR07`, `RR09`, `R07`, `R20` | Compiles live `nt-toolchain/usbctl.c` against formatted FAT32 (`>= 65525` clusters) and FAT16 (`>= 4085` clusters) images; injects deterministic sector-write faults across FAT2 mirror writes, multi-cluster allocation, directory-commit ambiguity, and unrecoverable rollback failure, verifying every recoverable image with `/sbin/fsck_msdos -n`. |
 | `test_g2_cs5536ac_sys.c` | `G2` | `RR12`, `R06` | Compiles live `nt-toolchain/cs5536ac.c` with an I/O port write log; proves `IOCTL_CS5536_PAUSE` writes `BM_CTL_PAUSE` (`0x03` = `11b` per AMD CS5536 §6.3.2.7) only while BM0 is actively running, and `RESUME` writes `0x01` in-place. |
 | `test_g2_wifi_audio.c` | `G2` | `RR10`, `RR11`, `RR13`, `R02`, `R12`, `R17`–`R19` | Compiles live `rtl8187b.c` GTK helpers, `rtl8187b_crypto.h`, and `cs5536ac_dll.c`; verifies GTK re-installation idempotency (`RSC==0`, `RSC<cur`, PTK rekey, cross-KeyID), all 256 `g_tkip_sbox` entries against GF($2^8$) (`0xBC == 0xCAAF`), real-HW DMA stall freezing (`0` wall-clock advance), short `WriteFile` tracking, and I/O error drain + `WODM_RESET` recovery. |
+| `test_g2_ramdisk_boot.c` | `G2.6` | Crossbar, RAMDisk, SetupTarget, `YLSETUP` | Compiles live `src/drivers/ylramd.c`, `src/arc/ls2f-xbar.h`, `src/arc/setup-target.h`, and `src/tools/gui/ylsetup_atomic.h`; verifies §2.1.6 full-window crossbar conflict rejection, power-of-2 + fine-grid anti-alias probe, strict Mode 2 Setup target selection, and transactional file + service/registry rollback. |
 | `test_g3_qemu_smoke.py` | `G3` | End-to-end Boot + Drivers | Boots candidate `NT8089B.ELF` + candidate `.SYS` drivers in `qemu-system-mips64el` (`-M fuloong2e -cpu Loongson-2F-8089B`) for **Mode 1 Desktop (`1024x600`)** and **Mode 2 Setup (`800x600`)**, verifying `M0_DIAG`, `m3_stats_block` (`>= 95%` same-color rate), zero freeze/bugcheck/IRQ-storm, and rendered SM712 framebuffers. |
-| `latest_gate_results.log` | Record | All `G1`–`G3` | Captured full stdout log + candidate artifact SHA256 digests from the latest `run_all.sh --with-qemu` run. |
+| `test_g4_gui_suite.py` | `G4` | 2-Boot GUI `YLSETUP` + `YLPANEL` | Executes two-boot QEMU acceptance of single-file `YLSETUP.EXE` installation, Program Manager `逸珑 8089B` group creation, and 5-tab `YLPANEL.EXE` Control Center. |
