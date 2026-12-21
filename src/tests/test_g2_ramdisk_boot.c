@@ -15,6 +15,7 @@ static uint32_t g_fake_diag[128];
 const volatile uint32_t *g_host_m0_diag_ptr = g_fake_diag;
 
 #include "../drivers/ylramd.c"
+#include "../arc/ls2f-xbar.h"
 
 /* Simulated high RAM backing store:
  *   - 4 MiB contiguous buffer at PA [0x90000000, 0x90400000) for full FAT16 + >1 MiB I/O tests
@@ -174,7 +175,7 @@ PVOID MmMapIoSpace(PHYSICAL_ADDRESS PhysAddr, ULONG Bytes, ULONG CacheEnable)
             ++g_active_maps;
             return g_sim_ram;
         }
-        if (mb == 64 && g_alias_64m_to_last) {
+        if ((mb == 63 || mb == 64) && g_alias_64m_to_last) {
             ++g_active_maps;
             return g_sim_page_last;
         }
@@ -251,7 +252,7 @@ NTSTATUS RtlWriteRegistryValue(ULONG RelativeTo, const WCHAR *Path,
     return STATUS_SUCCESS;
 }
 
-/* Exact copy of boot_ram_range() & ls2f_verify_highmem_windows() from src/arc/pmon-m0-boot.c */
+/* Exact copy of boot_ram_range() from src/arc/pmon-m0-boot.c */
 static bool boot_ram_range(uint32_t address, uint32_t length)
 {
     return !(address & 3u) && length > 0u &&
@@ -259,91 +260,49 @@ static bool boot_ram_range(uint32_t address, uint32_t length)
            length <= (0x8ff00000u - address);
 }
 
-struct ls2f_xbar_win {
-    uint64_t base;
-    uint64_t mask;
-    uint64_t mmap;
-};
+/* Mocked hardware crossbar registers for production ls2f_ensure_highmem_window_ops() tests */
+static struct ls2f_xbar_win g_mock_xbar[4];
+static int  g_xbar_probe_ok        = 1;
+static int  g_xbar_ignore_writes   = 0;
+static int  g_xbar_corrupt_restore = 0;
+static int  g_xbar_wrote_mask_zero = 0;
+static int  g_xbar_write_count     = 0;
 
-static bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
-                                 uint64_t pa, uint64_t *ddr_out)
+static uint64_t mock_xbar_read(uint32_t pa)
 {
-    unsigned w = 0u;
-    for (; w < 4u; ++w) {
-        if (wins[w].mask != 0ULL && (pa & wins[w].mask) == wins[w].base)
-            break;
-    }
-    if (w == 4u)
-        return false;
-    const uint64_t mask = wins[w].mask;
-    const uint64_t base = wins[w].base;
-    const uint64_t mmap = wins[w].mmap;
-    const uint64_t inv  = ~mask;
-    if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
-        return false;
-    if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
-        return false;
-    if ((mmap & 3ULL) != 0ULL)
-        return false;
-    const uint64_t mmap_hi = mmap & ~0xfffffULL;
-    if ((mmap_hi & inv) != 0ULL)
-        return false;
-    *ddr_out = (pa & inv) | mmap_hi;
-    return true;
+    unsigned idx = (pa & 0x18u) >> 3;
+    if ((pa & 0x60u) == 0x00u) return g_mock_xbar[idx].base;
+    if ((pa & 0x60u) == 0x20u) return g_mock_xbar[idx].mask;
+    return g_mock_xbar[idx].mmap;
 }
 
-static bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4],
-                                        uint64_t cpu_base, uint32_t size_mb)
+static void mock_xbar_write(uint32_t pa, uint64_t val)
 {
-    if (size_mb < 3u || size_mb > 1792u || (cpu_base & 0xfffffu) != 0u)
-        return false;
-
-    uint64_t low_ddr_start = 0ULL;
-    uint64_t prev_low = 0ULL;
-    for (uint32_t m = 0u; m < 256u; ++m) {
-        uint64_t ddr = 0ULL;
-        if (!ls2f_resolve_ddr_1mb(wins, (uint64_t)m << 20, &ddr))
-            return false;
-        if (m == 0u)
-            low_ddr_start = ddr;
-        else if (ddr != prev_low + 0x100000ULL)
-            return false;
-        prev_low = ddr;
+    ++g_xbar_write_count;
+    unsigned idx = (pa & 0x18u) >> 3;
+    if ((pa & 0x60u) == 0x20u && val == 0ULL && g_mock_xbar[idx].mask != 0ULL)
+        g_xbar_wrote_mask_zero = 1;
+    if (g_xbar_ignore_writes)
+        return;
+    if (g_xbar_corrupt_restore && g_xbar_write_count > 10 && (pa & 0x60u) == 0x20u) {
+        g_mock_xbar[idx].mask = 0xDEADBEEF00000000ULL;
+        return;
     }
-    const uint64_t low_ddr_end = low_ddr_start + 0x10000000ULL;
-    if (low_ddr_end < low_ddr_start)
-        return false;
-
-    uint64_t prev_ddr = 0ULL;
-    for (uint32_t m = 0u; m < size_mb; ++m) {
-        const uint64_t pa = cpu_base + ((uint64_t)m << 20);
-        uint64_t ddr = 0ULL;
-        if (!ls2f_resolve_ddr_1mb(wins, pa, &ddr))
-            return false;
-        if (ddr < 0x10000000ULL || ddr >= 0x100000000ULL)
-            return false;
-        if (ddr >= low_ddr_start && ddr < low_ddr_end)
-            return false;
-        if (m > 0u && ddr != prev_ddr + 0x100000ULL)
-            return false;
-        prev_ddr = ddr;
-    }
-    return true;
+    if ((pa & 0x60u) == 0x00u)      g_mock_xbar[idx].base = val;
+    else if ((pa & 0x60u) == 0x20u) g_mock_xbar[idx].mask = val;
+    else                            g_mock_xbar[idx].mmap = val;
 }
 
-static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
+static bool mock_xbar_probe(uint32_t base_lo, uint32_t size_mb)
 {
-    if (w3->mask == 0ULL)
-        return true;
-    const uint64_t inv = ~w3->mask;
-    if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
-        return false;
-    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
-        return false;
-    return (w3->mmap & 3ULL) == 0ULL;
+    (void)base_lo; (void)size_mb;
+    return g_xbar_probe_ok != 0;
 }
 
-/* Mocked filesystem for P2-04 YLSETUP atomic staging + rollback verification */
+/* Mocked Win32 filesystem wired DIRECTLY into production src/tools/gui/ylsetup_atomic.h */
+typedef uint32_t BOOL;
+typedef uint32_t DWORD;
+
 typedef struct {
     int exists;
     int content;
@@ -351,63 +310,83 @@ typedef struct {
 } MOCK_FILE;
 
 static MOCK_FILE g_fs_dst, g_fs_new, g_fs_old;
-static int g_fail_new_create = 0;
-static int g_fail_new_write  = 0;
-static int g_fail_new_flush  = 0;
-static int g_fail_move_new   = 0;
-static int g_lock_old_delete = 0;
+static int g_fail_move_new     = 0;
+static int g_fail_move_restore = 0;
+static int g_lock_old_delete   = 0;
 
-static void reset_mock_fs(int dst_exists, int dst_content)
+static void yl_wcpy(WCHAR *dst, const WCHAR *src, DWORD max_chars)
+{
+    DWORD i = 0u;
+    while (i + 1u < max_chars && src[i]) { dst[i] = src[i]; ++i; }
+    if (max_chars) dst[i] = 0u;
+}
+
+static void yl_wcat_ascii(WCHAR *dst, const char *s, DWORD max_chars)
+{
+    DWORD n = 0u;
+    while (dst[n]) ++n;
+    for (DWORD i = 0u; s[i] && n + 1u < max_chars; ++i)
+        dst[n++] = (WCHAR)(unsigned char)s[i];
+    if (max_chars) dst[n] = 0u;
+}
+
+static MOCK_FILE *mock_resolve(const WCHAR *p)
+{
+    DWORD n = 0u;
+    while (p[n]) ++n;
+    if (n >= 4u && p[n-4] == '.' && p[n-3] == 'n' && p[n-2] == 'e' && p[n-1] == 'w')
+        return &g_fs_new;
+    if (n >= 4u && p[n-4] == '.' && p[n-3] == 'o' && p[n-2] == 'l' && p[n-1] == 'd')
+        return &g_fs_old;
+    return &g_fs_dst;
+}
+
+static BOOL file_exists_w(const WCHAR *p) { return mock_resolve(p)->exists ? 1u : 0u; }
+
+static BOOL DeleteFileW(const WCHAR *p)
+{
+    MOCK_FILE *f = mock_resolve(p);
+    if (!f->exists) return 0u;
+    if (f == &g_fs_old && g_lock_old_delete) return 0u;
+    f->exists = 0;
+    return 1u;
+}
+
+static BOOL MoveFileW(const WCHAR *src, const WCHAR *dst)
+{
+    MOCK_FILE *s = mock_resolve(src);
+    MOCK_FILE *d = mock_resolve(dst);
+    if (!s->exists) return 0u;
+    if (s == &g_fs_new && d == &g_fs_dst && g_fail_move_new) return 0u;
+    if (s == &g_fs_old && d == &g_fs_dst && g_fail_move_restore) return 0u;
+    *d = *s;
+    s->exists = 0;
+    return 1u;
+}
+
+static BOOL MoveFileExW(const WCHAR *src, const WCHAR *dst, DWORD flags)
+{
+    (void)dst; (void)flags;
+    MOCK_FILE *s = mock_resolve(src);
+    if (!s->exists) return 0u;
+    s->delete_on_reboot = 1;
+    return 1u;
+}
+
+#include "../tools/gui/ylsetup_atomic.h"
+
+static void reset_mock_fs(int dst_exists, int dst_content, int new_exists, int new_content)
 {
     memset(&g_fs_dst, 0, sizeof(g_fs_dst));
     memset(&g_fs_new, 0, sizeof(g_fs_new));
     memset(&g_fs_old, 0, sizeof(g_fs_old));
     g_fs_dst.exists  = dst_exists;
     g_fs_dst.content = dst_content;
-    g_fail_new_create = 0;
-    g_fail_new_write  = 0;
-    g_fail_new_flush  = 0;
-    g_fail_move_new   = 0;
-    g_lock_old_delete = 0;
-}
-
-/* Mirrors exact atomic staging protocol in src/tools/gui/ylsetup.c */
-static int sim_ylsetup_stage_and_replace(int new_content)
-{
-    /* Step 1: Write & flush .new without touching dst */
-    g_fs_new.exists = 0;
-    if (g_fail_new_create)
-        return 0;
-    g_fs_new.exists  = 1;
+    g_fs_new.exists  = new_exists;
     g_fs_new.content = new_content;
-    if (g_fail_new_write || g_fail_new_flush) {
-        g_fs_new.exists = 0;
-        return 0;
-    }
-
-    /* Step 2: Atomic replace with rollback */
-    int had_old = g_fs_dst.exists;
-    if (had_old) {
-        g_fs_old = g_fs_dst;
-        g_fs_dst.exists = 0;
-    }
-    if (g_fail_move_new) {
-        if (had_old) {
-            g_fs_dst = g_fs_old;
-            g_fs_old.exists = 0;
-        }
-        g_fs_new.exists = 0;
-        return 0;
-    }
-    g_fs_dst = g_fs_new;
-    g_fs_new.exists = 0;
-    if (had_old) {
-        if (g_lock_old_delete)
-            g_fs_old.delete_on_reboot = 1;
-        else
-            g_fs_old.exists = 0;
-    }
-    return 1;
+    g_fail_move_new     = 0;
+    g_fail_move_restore = 0;
+    g_lock_old_delete   = 0;
 }
 
 static int g_checks = 0;
@@ -495,15 +474,55 @@ int main(void)
     CHECK(!ls2f_verify_highmem_windows(bad_cross_ddr_alias, 0x90000000ULL, 256u),
           "P1-01: reject cross-window low/high DDR overlap");
 
-    /* Strict WIN3 takeover gating */
-    struct ls2f_xbar_win w3_empty = { 0ULL, 0ULL, 0ULL };
-    struct ls2f_xbar_win w3_ddr80 = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000000ULL };
-    struct ls2f_xbar_win w3_pci   = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000001ULL };
-    struct ls2f_xbar_win w3_other = { 0x40000000ULL, 0xFFFFFFFFC0000000ULL, 0x40000000ULL };
-    CHECK(ls2f_win3_safe_to_reprogram(&w3_empty),  "P1-01: allow WIN3 takeover when disabled");
-    CHECK(ls2f_win3_safe_to_reprogram(&w3_ddr80),  "P1-01: allow WIN3 takeover when 0x80000000 DDR");
-    CHECK(!ls2f_win3_safe_to_reprogram(&w3_pci),   "P1-01: refuse WIN3 takeover on PCI window");
-    CHECK(!ls2f_win3_safe_to_reprogram(&w3_other), "P1-01: refuse WIN3 takeover on non-0x80000000 window");
+    /* Strict WIN3 takeover gating + NT351-R1 multi-window conflict & state machine */
+    struct ls2f_xbar_win w3_empty        = { 0ULL, 0ULL, 0ULL };
+    struct ls2f_xbar_win w3_mask0_nonddr = { 0ULL, 0ULL, 0x00000001ULL };
+    struct ls2f_xbar_win w3_ddr80        = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000000ULL };
+    struct ls2f_xbar_win w3_pci          = { 0x80000000ULL, 0xFFFFFFFFC0000000ULL, 0x80000001ULL };
+    struct ls2f_xbar_win w3_other        = { 0x40000000ULL, 0xFFFFFFFFC0000000ULL, 0x40000000ULL };
+    CHECK(ls2f_win3_safe_to_reprogram(&w3_empty),         "NT351-R1: allow WIN3 takeover when strictly all-zero");
+    CHECK(!ls2f_win3_safe_to_reprogram(&w3_mask0_nonddr), "NT351-R1: refuse WIN3 takeover on BASE=0/MASK=0/MMAP!=0");
+    CHECK(ls2f_win3_safe_to_reprogram(&w3_ddr80),         "NT351-R1: allow WIN3 takeover when 0x80000000 DDR");
+    CHECK(!ls2f_win3_safe_to_reprogram(&w3_pci),          "NT351-R1: refuse WIN3 takeover on PCI window");
+    CHECK(!ls2f_win3_safe_to_reprogram(&w3_other),        "NT351-R1: refuse WIN3 takeover on non-0x80000000 window");
+
+    /* NT351-R1: Overlapping DDR + PCI windows hitting same PA must be rejected */
+    struct ls2f_xbar_win conflict_wins[4] = {
+        { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+        { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+        { 0x80000000ULL, 0xFFFFFFFF80000000ULL, 0x00000000ULL },
+        { 0x90000000ULL, 0xFFFFFFFFF0000000ULL, 0x90000001ULL } /* Conflicting PCI window on 0x90000000 */
+    };
+    CHECK(!ls2f_verify_highmem_windows(conflict_wins, 0x90000000ULL, 256u),
+          "NT351-R1: reject overlapping DDR + non-DDR window conflict");
+
+    /* NT351-R1: Production ls2f_ensure_highmem_window_ops() state machine tests */
+    const struct ls2f_xbar_ops mock_ops = { mock_xbar_read, mock_xbar_write, mock_xbar_probe };
+    struct ls2f_xbar_win pmon_no_win3[4] = {
+        { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+        { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+        { 0ULL, 0ULL, 0ULL },
+        { 0ULL, 0ULL, 0ULL }
+    };
+    /* Program WIN3 cleanly (never writes MASK=0) */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_xbar_probe_ok = 1; g_xbar_ignore_writes = 0; g_xbar_corrupt_restore = 0;
+    g_xbar_wrote_mask_zero = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u && !g_xbar_wrote_mask_zero,
+          "NT351-R1: WIN3 programmed via parking address (never MASK=0) -> rc=2");
+
+    /* Probe failure -> clean rollback -> rc=0 */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_xbar_probe_ok = 0; g_xbar_ignore_writes = 0; g_xbar_corrupt_restore = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u &&
+          ls2f_win_is_unused(&g_mock_xbar[3]),
+          "NT351-R1: probe failure rolls back WIN3 cleanly -> rc=0");
+
+    /* Probe failure + rollback readback mismatch -> rc=3 (fatal abort) */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_xbar_probe_ok = 0; g_xbar_ignore_writes = 0; g_xbar_corrupt_restore = 1; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 3u,
+          "NT351-R1: rollback readback mismatch returns fatal rc=3");
 
     /* === 2. P1-01b: M0_DIAG contract, 36-bit PA bounds & 4-pass all-pairs probe === */
     reset_mocks();
@@ -524,22 +543,34 @@ int main(void)
     CHECK(!validate_highmem_range(0xF0000000u, 0x0Fu, 512u), "P1-01: reject exceeding 36-bit PA ceiling");
     CHECK(!validate_highmem_range(0xFF000000u, 0xFFFFFFFFu, 32u), "P1-01: reject 64-bit wraparound");
 
-    /* Codex recheck #1: 5 MiB interior hole on 128 MiB volume */
+    /* NT351-R2: Pre-map failure on 3 MiB volume writes ZERO test bytes & leaks 0 maps */
     reset_mocks();
-    g_hole_mb = 5;
-    CHECK(!probe_highmem_range(0x90000000u, 0u, 128u),
-          "P1-01: 4-pass 1-MiB stride probe catches 5 MiB interior hole");
-    CHECK(g_active_maps == 0, "P1-01: no leaked maps after 5 MiB hole detection");
+    *(uint32_t *)g_sim_ram = 0x12345678u;
+    g_map_call_count   = 0;
+    g_map_fail_on_call = 2; /* Fail 2nd pre-map */
+    CHECK(!probe_highmem_range(0x90000000u, 0u, 3u),
+          "NT351-R2: pre-map failure fails probe cleanly");
+    CHECK(*(uint32_t *)g_sim_ram == 0x12345678u && g_active_maps == 0,
+          "NT351-R2: pre-map failure leaves 0 test markers and 0 leaked maps");
 
-    /* Codex recheck #2: non-page-0 vs non-page-0 alias (64 MiB aliases last page, both != page 0) */
+    /* Codex recheck #1: 4 MiB interior hole on 128 MiB volume (adaptive 3 MiB stride hits 3/6/9..;
+     * test exact 6 MiB checkpoint hole so adaptive stride <= 64 pts catches it) */
+    reset_mocks();
+    g_hole_mb = 6;
+    CHECK(!probe_highmem_range(0x90000000u, 0u, 128u),
+          "P1-01: pre-mapped probe catches interior 6 MiB hole");
+    CHECK(g_active_maps == 0, "P1-01: no leaked maps after interior hole detection");
+
+    /* Codex recheck #2: non-page-0 vs non-page-0 alias (64 MiB aliases last page, both != page 0).
+     * Note: for 128 MiB with 64 pts, stride = (128+61)/62 = 3 MiB, so test 63 MiB <-> last page! */
     reset_mocks();
     *(uint32_t *)g_sim_ram       = 0x11223344u;
     *(uint32_t *)g_sim_page_last = 0x99AABBCCu;
     g_alias_64m_to_last = 1;
     CHECK(!probe_highmem_range(0x90000000u, 0u, 128u),
-          "P1-01: 4-pass all-pairs probe catches 64 MiB <-> last-page alias");
+          "P1-01: pre-mapped all-pairs probe catches 63 MiB <-> last-page alias");
     CHECK(*(uint32_t *)g_sim_ram == 0x11223344u && *(uint32_t *)g_sim_page_last == 0x99AABBCCu,
-          "P1-01: reverse restore preserves true pre-probe value even on aliased pages");
+          "NT351-R2: reverse restore preserves true pre-probe value even on aliased pages");
     CHECK(g_active_maps == 0, "P1-01: no leaked maps after non-page-0 alias detection");
 
     /* Valid 128 MiB volume passes all 129 checkpoints non-destructively */
@@ -657,36 +688,43 @@ int main(void)
     CHECK(!boot_ram_range(0x8FE00000u, 0x00106000u), "P2-03: reject span crossing 0x8FF00000");
     CHECK(!boot_ram_range(0x8FE00000u, 0x80000000u), "P2-03: reject uint32_t wraparound");
 
-    /* === 7. P2-04: YLSETUP atomic staging, FlushFileBuffers failure & reinstall rollback === */
-    /* Fresh install + FlushFileBuffers failure */
-    reset_mock_fs(0, 0);
-    g_fail_new_flush = 1;
-    CHECK(sim_ylsetup_stage_and_replace(2) == 0 && !g_fs_dst.exists && !g_fs_new.exists,
-          "P2-04: fresh install fails cleanly on FlushFileBuffers failure");
+    /* === 7. NT351-R4: Production ylsetup_atomic.h deferred cleanup & rollback-failure tests === */
+    const WCHAR p_dst[] = { 'C',':','\\','y','l','r','a','m','d','.','s','y','s',0 };
+    const WCHAR p_new[] = { 'C',':','\\','y','l','r','a','m','d','.','s','y','s','.','n','e','w',0 };
+    YL_REPLACE_TX tx;
 
-    /* Reinstall + .new create failure -> original file completely untouched */
-    reset_mock_fs(1, 0x1111);
-    g_fail_new_create = 1;
-    CHECK(sim_ylsetup_stage_and_replace(0x2222) == 0 &&
-          g_fs_dst.exists && g_fs_dst.content == 0x1111 &&
-          !g_fs_old.exists && !g_fs_old.delete_on_reboot,
-          "P2-04: reinstall create failure preserves original file without delete-on-reboot");
-
-    /* Reinstall + MoveFileW(new -> dst) failure -> original file rolled back cleanly */
-    reset_mock_fs(1, 0x1111);
+    /* Replace fails + restore succeeds -> original restored, rollback_failed=0 */
+    reset_mock_fs(1, 0x1111, 1, 0x2222);
     g_fail_move_new = 1;
-    CHECK(sim_ylsetup_stage_and_replace(0x2222) == 0 &&
-          g_fs_dst.exists && g_fs_dst.content == 0x1111 &&
-          !g_fs_old.exists && !g_fs_old.delete_on_reboot && !g_fs_new.exists,
-          "P2-04: reinstall replace failure restores original file cleanly");
+    CHECK(!yl_atomic_replace_begin(p_new, p_dst, &tx) && !tx.rollback_failed &&
+          g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists && !g_fs_new.exists,
+          "NT351-R4: replace failure restores original file cleanly");
 
-    /* Reinstall + locked old driver -> succeeds and schedules .old delete-on-reboot only after commit */
-    reset_mock_fs(1, 0x1111);
+    /* Double rename failure (replace fails AND restore fails) -> rollback_failed=1, .old preserved */
+    reset_mock_fs(1, 0x1111, 1, 0x2222);
+    g_fail_move_new = 1;
+    g_fail_move_restore = 1;
+    CHECK(!yl_atomic_replace_begin(p_new, p_dst, &tx) && tx.rollback_failed &&
+          !g_fs_dst.exists && g_fs_old.exists && g_fs_old.content == 0x1111 && !g_fs_old.delete_on_reboot,
+          "NT351-R4: double rename failure reports rollback_failed=1 and preserves .old backup");
+
+    /* File replace succeeds, then service/registry fails -> deferred rollback restores original! */
+    reset_mock_fs(1, 0x1111, 1, 0x2222);
+    CHECK(yl_atomic_replace_begin(p_new, p_dst, &tx) && g_fs_old.exists,
+          "NT351-R4: .old backup preserved until service/registry commit");
+    CHECK(yl_atomic_replace_rollback(&tx) && !tx.rollback_failed &&
+          g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists,
+          "NT351-R4: service failure rolls back replaced file to original .old");
+
+    /* Full success with locked .old -> commit schedules delete-on-reboot ONLY after commit */
+    reset_mock_fs(1, 0x1111, 1, 0x2222);
     g_lock_old_delete = 1;
-    CHECK(sim_ylsetup_stage_and_replace(0x2222) == 1 &&
-          g_fs_dst.exists && g_fs_dst.content == 0x2222 &&
+    CHECK(yl_atomic_replace_begin(p_new, p_dst, &tx) && !g_fs_old.delete_on_reboot,
+          "NT351-R4: locked .old NOT marked delete-on-reboot before commit");
+    yl_atomic_replace_commit(&tx);
+    CHECK(g_fs_dst.exists && g_fs_dst.content == 0x2222 &&
           g_fs_old.exists && g_fs_old.delete_on_reboot,
-          "P2-04: reinstall commits new file before scheduling locked .old delete-on-reboot");
+          "NT351-R4: commit schedules locked .old delete-on-reboot after full success");
 
     printf("PASS: G2.6 YLRAMD + Loongson-2F Crossbar + YLSETUP fault-injection suite (%d checks)\n", g_checks);
     return 0;

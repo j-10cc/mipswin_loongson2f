@@ -187,38 +187,17 @@ static void ylpk_init(void)
     CloseHandle(hf);
 }
 
-/* P2-04: Atomic same-directory replacement with rollback on failure.
- * Original abs_dst is NEVER renamed until tmp_new is fully written and flushed;
- * if moving tmp_new into place fails, bak is immediately restored to abs_dst. */
-static BOOL atomic_replace_file(const WCHAR *tmp_new, const WCHAR *abs_dst)
+#include "ylsetup_atomic.h"
+
+static WCHAR g_recovery_bak[260];
+
+static void record_rollback_failure(const YL_REPLACE_TX *tx)
 {
-    WCHAR bak[260];
-    BOOL had_old = file_exists_w(abs_dst);
-    if (had_old) {
-        yl_wcpy(bak, abs_dst, 252u);
-        yl_wcat_ascii(bak, ".old", 260u);
-        DeleteFileW(bak);
-        if (!MoveFileW(abs_dst, bak)) {
-            DeleteFileW(tmp_new);
-            return 0u;
-        }
-    }
-
-    if (!MoveFileW(tmp_new, abs_dst)) {
-        if (had_old)
-            MoveFileW(bak, abs_dst);
-        DeleteFileW(tmp_new);
-        return 0u;
-    }
-
-    if (had_old) {
-        if (!DeleteFileW(bak))
-            MoveFileExW(bak, 0, 0x00000004u /* MOVEFILE_DELAY_UNTIL_REBOOT */);
-    }
-    return 1u;
+    if (tx->rollback_failed && tx->bak_path[0])
+        yl_wcpy(g_recovery_bak, tx->bak_path, 260u);
 }
 
-static BOOL stage_and_replace_copy(const WCHAR *src, const WCHAR *abs_dst)
+static BOOL stage_and_replace_copy_tx(const WCHAR *src, const WCHAR *abs_dst, YL_REPLACE_TX *tx)
 {
     WCHAR tmp_new[260];
     yl_wcpy(tmp_new, abs_dst, 252u);
@@ -243,11 +222,25 @@ static BOOL stage_and_replace_copy(const WCHAR *src, const WCHAR *abs_dst)
         return 0u;
     }
 
-    return atomic_replace_file(tmp_new, abs_dst);
+    if (!yl_atomic_replace_begin(tmp_new, abs_dst, tx)) {
+        record_rollback_failure(tx);
+        return 0u;
+    }
+    return 1u;
 }
 
-static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
+static BOOL stage_and_replace_copy(const WCHAR *src, const WCHAR *abs_dst)
 {
+    YL_REPLACE_TX tx;
+    if (!stage_and_replace_copy_tx(src, abs_dst, &tx))
+        return 0u;
+    yl_atomic_replace_commit(&tx);
+    return 1u;
+}
+
+static BOOL extract_pkg_file_tx(const char *key, const WCHAR *abs_dst, YL_REPLACE_TX *tx)
+{
+    yl_replace_tx_init(tx, abs_dst);
     for (DWORD i = 0u; i < g_pk_count; ++i) {
         if (!ascii_eq_ci(g_pk_entries[i].name, key)) continue;
         DWORD psz = g_pk_entries[i].packed_size;
@@ -285,7 +278,11 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
             DeleteFileW(tmp_new);
             return 0u;
         }
-        return atomic_replace_file(tmp_new, abs_dst);
+        if (!yl_atomic_replace_begin(tmp_new, abs_dst, tx)) {
+            record_rollback_failure(tx);
+            return 0u;
+        }
+        return 1u;
     }
 
     /* Fallback: loose file in same directory (dev/unpacked builds) */
@@ -294,7 +291,16 @@ static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
     yl_wcat_ascii(wkey, key, 64u);
     build_path2(src, g_pkg_dir, wkey);
     if (!file_exists_w(src)) return 0u;
-    return stage_and_replace_copy(src, abs_dst);
+    return stage_and_replace_copy_tx(src, abs_dst, tx);
+}
+
+static BOOL extract_pkg_file(const char *key, const WCHAR *abs_dst)
+{
+    YL_REPLACE_TX tx;
+    if (!extract_pkg_file_tx(key, abs_dst, &tx))
+        return 0u;
+    yl_atomic_replace_commit(&tx);
+    return 1u;
 }
 
 static BOOL reg_set_dword(HKEY hk, const WCHAR *name, DWORD val)
@@ -437,21 +443,28 @@ static BOOL step_install_ramdisk(void)
 {
     WCHAR d_sys[260];
     build_path2(d_sys, g_win_dir, u"System32\\drivers\\ylramd.sys");
-    if (!extract_pkg_file("YLRAMD.SYS", d_sys))
+    YL_REPLACE_TX tx;
+    if (!extract_pkg_file_tx("YLRAMD.SYS", d_sys, &tx))
         return 0u;
 
     if (!install_or_update_service(u"ylramd", u"Yeeloong 8089B High-Memory RAM Disk (>256MB)",
                                    SERVICE_SYSTEM_START, 0u /* SERVICE_ERROR_IGNORE */,
                                    u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
-                                   u"Extended Base", 0u))
+                                   u"Extended Base", 0u)) {
+        if (!yl_atomic_replace_rollback(&tx))
+            record_rollback_failure(&tx);
         return 0u;
+    }
 
     HKEY hk = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
-                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0)
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0) {
+        if (!yl_atomic_replace_rollback(&tx))
+            record_rollback_failure(&tx);
         return 0u;
+    }
 
     /* Preserve any valid user-customized DriveLetter (and never touch MaxSizeMB) */
     WCHAR existing[16];
@@ -469,7 +482,15 @@ static BOOL step_install_ramdisk(void)
     if (!has_valid_letter)
         ok = reg_set_sz(hk, u"DriveLetter", u"R:");
     RegCloseKey(hk);
-    return ok;
+    if (!ok) {
+        if (!yl_atomic_replace_rollback(&tx))
+            record_rollback_failure(&tx);
+        return 0u;
+    }
+
+    /* Commit backup cleanup ONLY after file + service + Parameters all succeeded */
+    yl_atomic_replace_commit(&tx);
+    return 1u;
 }
 
 static BOOL step_install_power(void)
@@ -637,6 +658,7 @@ static void run_installation(void)
         return;
     }
 
+    g_recovery_bak[0] = 0u;
     EnableWindow(g_btn_install, 0);
     HCURSOR old_cur = SetCursor(LoadCursorW(0, IDC_WAIT));
     BOOL all_ok = 1u;
@@ -679,6 +701,11 @@ static void run_installation(void)
     if (all_ok) {
         set_ui_status(u"安装完成！已在程序管理器创建「逸珑 8089B」程序组，请重启计算机使全部驱动生效。",
                       u"全部勾选组件安装成功！首次使用网卡可点左下角「网络配置...」绑定协议。", 22u);
+    } else if (g_recovery_bak[0]) {
+        WCHAR msg[360];
+        yl_wcpy(msg, u"安装失败且自动回滚原文件失败，原备份保留在：", 360u);
+        yl_wcat(msg, g_recovery_bak, 360u);
+        set_ui_status(u"部分组件安装失败，需要手动恢复备份文件。", msg, 22u);
     } else {
         set_ui_status(u"部分文件未在当前目录找到，已完成可用组件的注册配置。",
                       u"提示：请确保从完整发布包目录运行安装程序。", 22u);

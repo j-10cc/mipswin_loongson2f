@@ -231,8 +231,18 @@ static __attribute__((section(".pde.text"), noinline)) int select_setup_system_p
             return set_system_partition_num(n);
     }
     if (files.partitions[0].sectors &&
-        (partition_has_file(1u, "\\OS\\WINNT351\\OSLOADER.EXE") ||
-         partition_has_file(1u, "\\SET899\\SETUPLDR")))
+        partition_has_file(1u, "\\OS\\WINNT351\\OSLOADER.EXE"))
+        return set_system_partition_num(1u);
+
+    /* NT351-R3: Fresh Setup fallback to partition(1) ONLY when disk has a single partition
+     * (never silently pick the source volume on a multi-partition disk lacking NTDEST.TAG). */
+    unsigned part_count = 0u;
+    for (unsigned i = 0u; i < ARC_FAT_MAX_PARTITIONS; ++i) {
+        if (files.partitions[i].sectors)
+            ++part_count;
+    }
+    if (part_count == 1u && files.partitions[0].sectors &&
+        partition_has_file(1u, "\\SET899\\SETUPLDR"))
         return set_system_partition_num(1u);
     return 0;
 #endif

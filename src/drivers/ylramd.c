@@ -160,7 +160,7 @@ typedef struct {
 #define RAMD_MAX_FAT16_MB                4095u       /* NT FASTFAT max (64 KiB clusters) */
 #define RAMD_LOW_EXCLUDED_LIMIT          0x20000000u /* Reject low RAM + PCI/MMIO [0, 512 MiB) */
 #define RAMD_PA36_LIMIT_HI               0x00000010u /* 36-bit MIPS PA ceiling = 0x10_00000000 */
-#define RAMD_PROBE_MAX_PTS               256u        /* All-pairs anti-alias probe checkpoints */
+#define RAMD_PROBE_MAX_PTS               64u         /* Pre-mapped all-pairs anti-alias checkpoints */
 
 #ifdef YLRAMD_HOST_TEST
 extern const volatile ULONG *g_host_m0_diag_ptr;
@@ -350,13 +350,10 @@ static BOOLEAN validate_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_m
     return TRUE;
 }
 
-/* P1-01: Non-destructive 4-pass all-pairs anti-alias & complementary bit-pattern probe.
- * Probes page 0, adaptively-strided interior checkpoints (every 1 MiB up to 256 MiB,
- * up to RAMD_PROBE_MAX_PTS total), and the exact last 4 KiB page.
- * Because Pass 1 writes distinct unique tags to ALL checkpoints before Pass 2 verifies
- * them, ANY two checkpoints aliasing each other (including non-page-0 vs non-page-0)
- * are detected with O(N) maps and peak 1-page PTE usage. Pass 4 restores original words
- * in reverse order so even aliased cells end up with their true pre-probe value. */
+/* NT351-R2: Non-destructive pre-mapped all-pairs anti-alias & complementary bit-pattern probe.
+ * Pre-maps ALL checkpoint pages (<= 64 pages = 256 KiB VA) BEFORE writing a single test byte.
+ * Because every mapping stays live through restore, Pass 4 reverse-order restoration of orig[i]
+ * cannot fail due to mid-probe PTE exhaustion — zero test markers can ever remain in high RAM. */
 static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
 {
     if (!validate_highmem_range(base_lo, base_hi, size_mb))
@@ -364,6 +361,7 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
 
     ULONG pt_lo[RAMD_PROBE_MAX_PTS];
     ULONG pt_hi[RAMD_PROBE_MAX_PTS];
+    volatile ULONG *ptrs[RAMD_PROBE_MAX_PTS];
     ULONG orig[RAMD_PROBE_MAX_PTS];
     ULONG n_pts = 0u;
 
@@ -386,67 +384,60 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
     mb_minus_bytes_64(size_mb, 4096u, &pt_lo[n_pts], &pt_hi[n_pts]);
     ++n_pts;
 
-    BOOLEAN ok = TRUE;
-    ULONG saved_cnt = 0u;
-
-    /* Pass 1: Save original word and write unique Tag A to every checkpoint */
+    /* Phase 0: Pre-map ALL checkpoint pages before touching a single byte of high RAM */
     for (ULONG i = 0u; i < n_pts; ++i) {
         PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, pt_lo[i], pt_hi[i]);
-        volatile ULONG *p = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
-        if (!p) {
-            ok = FALSE;
-            break;
+        ptrs[i] = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
+        if (!ptrs[i]) {
+            for (ULONG j = 0u; j < i; ++j)
+                MmUnmapIoSpace((PVOID)ptrs[j], 4096u);
+            return FALSE;
         }
-        orig[i] = p[0];
-        p[0]    = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
-        RAMD_SYNC();
-        MmUnmapIoSpace((PVOID)p, 4096u);
-        saved_cnt = i + 1u;
     }
 
-    /* Pass 2: Verify unique Tag A (catches all-pairs aliasing + unbacked bus) and write Tag B */
-    for (ULONG i = 0u; ok && i < n_pts; ++i) {
-        PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, pt_lo[i], pt_hi[i]);
-        volatile ULONG *p = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
-        if (!p) {
-            ok = FALSE;
-            break;
-        }
+    /* Phase 1: Save original words & write unique Tag A to every checkpoint */
+    for (ULONG i = 0u; i < n_pts; ++i) {
+        orig[i]    = ptrs[i][0];
+        ptrs[i][0] = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
+    }
+    RAMD_SYNC();
+
+    /* Phase 2: Verify unique Tag A (catches all-pairs aliasing + unbacked bus) & write Tag B */
+    BOOLEAN ok = TRUE;
+    for (ULONG i = 0u; i < n_pts; ++i) {
         ULONG exp_a = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
-        if (p[0] != exp_a) {
-            ok = FALSE;
-        } else {
-            p[0] = ~exp_a;
-            RAMD_SYNC();
-        }
-        MmUnmapIoSpace((PVOID)p, 4096u);
-    }
-
-    /* Pass 3: Verify complementary Tag B (catches stuck bits + cross-aliasing) */
-    for (ULONG i = 0u; ok && i < n_pts; ++i) {
-        PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, pt_lo[i], pt_hi[i]);
-        volatile ULONG *p = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
-        if (!p) {
+        if (ptrs[i][0] != exp_a) {
             ok = FALSE;
             break;
         }
-        ULONG exp_b = ~(0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu));
-        if (p[0] != exp_b)
-            ok = FALSE;
-        MmUnmapIoSpace((PVOID)p, 4096u);
     }
+    if (ok) {
+        for (ULONG i = 0u; i < n_pts; ++i) {
+            ULONG exp_a = 0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu);
+            ptrs[i][0] = ~exp_a;
+        }
+        RAMD_SYNC();
 
-    /* Pass 4: Restore original values in REVERSE order (non-destructive even if aliased) */
-    for (ULONG i = saved_cnt; i > 0u; --i) {
-        ULONG idx = i - 1u;
-        PHYSICAL_ADDRESS pa = add_pa64(base_lo, base_hi, pt_lo[idx], pt_hi[idx]);
-        volatile ULONG *p = (volatile ULONG *)MmMapIoSpace(pa, 4096u, FALSE);
-        if (p) {
-            p[0] = orig[idx];
-            RAMD_SYNC();
-            MmUnmapIoSpace((PVOID)p, 4096u);
+        /* Phase 3: Verify complementary Tag B (catches stuck bits + cross-aliasing) */
+        for (ULONG i = 0u; i < n_pts; ++i) {
+            ULONG exp_b = ~(0x5A3C96E1u ^ (i * 0x9E3779B9u + 0x13579BDFu));
+            if (ptrs[i][0] != exp_b) {
+                ok = FALSE;
+                break;
+            }
         }
     }
+
+    /* Phase 4: Unconditional reverse-order restore (all mappings still live -> cannot fail) */
+    for (ULONG i = n_pts; i > 0u; --i) {
+        ULONG idx = i - 1u;
+        ptrs[idx][0] = orig[idx];
+    }
+    RAMD_SYNC();
+
+    /* Phase 5: Release all pre-mapped checkpoint pages */
+    for (ULONG i = 0u; i < n_pts; ++i)
+        MmUnmapIoSpace((PVOID)ptrs[i], 4096u);
 
     return ok;
 }
