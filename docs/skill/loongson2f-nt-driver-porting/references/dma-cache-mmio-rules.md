@@ -74,3 +74,20 @@ static inline void dma_flush_kseg0_range(ULONG phys, ULONG len) {
   3. 注册 ISR（`NdisMRegisterInterrupt` / `IoConnectInterrupt`）。
   4. 开启设备中断。
 - 在 ISR 内应答/屏蔽硬件中断源后同样必须**回读一次**，确保电平触发中断线在 CPU 重新开中断前已撤除。
+
+---
+
+## 5. 高位物理内存（`>256 MiB`）滑动窗口驱动与防别名探测规范
+
+对于访问低 `256 MiB` 以外高位 DDR（如 `PA >= 0x90000000`）的内核驱动（典型如 `YLRAMD.SYS` RAM Disk）：
+
+1. **禁止 `MmMapLockedPages` 与 64 位/非对齐访存指令**：
+   - 严禁通过 `MmMapLockedPages` 或直指 `KSEG0/1` 访问 `>256 MiB` 物理地址；必须按 `64 KiB` 对齐块使用 `MmMapIoSpace(pa, chunk, FALSE)` 滑动映射并及时 `MmUnmapIoSpace`。
+   - 驱动 `.text` 段严禁出现 `ld`/`sd`（`0x37`/`0x3f`）及非对齐 `lwl`/`lwr`/`swl`/`swr` 指令（拷贝循环仅使用 32 位对齐 `ULONG` 读写与字节回退，可通过 `audit_pe_driver.py --strict-32bit` 强制门禁校验）。
+   - 单次 I/O 超过 `1 MiB` 时采用分段事务拷贝并维护 `IoStatus.Information` 一致性；对 `MdlAddress` 需校验已映射系统 VA 或安全分段映射。
+2. **预映射 2 的幂地址线锚点 + 分批细粒度全点对探针**：
+   - 严禁仅探首末页或使用遗漏 2 的幂偏移的稀疏步长（否则会漏检 `32 MiB` / `64 MiB` 地址线折叠）。
+   - 将 **首 4 KiB 页 + 全部 `< last_off` 的 2 的幂字节偏移（`4 KiB .. 2 GiB`，覆盖地址线 `A12..A31`）+ 精确末 4 KiB 页** 设为常驻锚点集，与细步长内部网格（`<= 256 MiB` 用 `1 MiB` 步长）组合为每批 `<= 64` 页的批次。
+   - 每批必须先**全部预映射成功**再写唯一 Tag A / 反码 Tag B，完成全点对校验后**无条件逆序恢复原值**再解映射，确保任一预映射失败时不污染高内存，且恢复阶段零二次映射失败风险。
+3. **注册表诊断遥测**：
+   - 驱动在 `DriverEntry` 关键阶段（无高位内存、范围非法、探测失败、挂载成功）通过 `RtlWriteRegistryValue` 写入 `Services\<drv>\Parameters\LastDiagStage`、`LastDiagAddr`、`LastDiagGot`，便于无串口真机排查。

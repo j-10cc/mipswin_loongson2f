@@ -86,7 +86,27 @@ def audit_elf(elf_path: Path) -> None:
     assert not any(((w >> 26) in (0x09, 0x0D)) and (w & 0xFFFF) == bmp_lo for w in insns), \
         "RR01 violation: m3_hal_flush_dcache_page references m3_pfn_uncached!"
 
-    print(f"[PASS] Loongson-2F ELF Audit: {elf_path.name} ({len(syms)} symbols, 0 NOP-0x0 words, 32B save align, RR01 clean)")
+    # 4. Optional XBAR 64-bit ld/sd gate (if ls2f_read_xbar_u64 / ls2f_write_xbar_u64 exist)
+    xbar_note = ""
+    if "ls2f_read_xbar_u64" in syms and "ls2f_write_xbar_u64" in syms:
+        def read_sym_words(sym_name: str) -> list[int]:
+            va, sz = syms[sym_name]
+            sec = next((d for (t, fl, a, ssz, d) in secs.values() if t == 1 and a <= va < a + ssz), None)
+            assert sec is not None, f"Could not locate code section for {sym_name}"
+            base = next(a for (t, fl, a, ssz, d) in secs.values() if d is sec)
+            return [struct.unpack_from("<I", sec, (va - base) + o)[0] for o in range(0, sz, 4)]
+
+        rd_w = read_sym_words("ls2f_read_xbar_u64")
+        wr_w = read_sym_words("ls2f_write_xbar_u64")
+        rd_ops = [(w >> 26) & 0x3F for w in rd_w]
+        wr_ops = [(w >> 26) & 0x3F for w in wr_w]
+        assert rd_ops.count(0x37) == 1 and 0x23 not in rd_ops and 0x2B not in rd_ops, \
+            f"ls2f_read_xbar_u64 must use single 64-bit ld (0x37) with 0 lw/sw (got ops={rd_ops})"
+        assert wr_ops.count(0x3F) == 1 and 0x23 not in wr_ops and 0x2B not in wr_ops and 0x0000000F in wr_w, \
+            f"ls2f_write_xbar_u64 must use single 64-bit sd (0x3f) + sync with 0 lw/sw (got ops={wr_ops})"
+        xbar_note = ", XBAR 64b ld/sd+sync OK"
+
+    print(f"[PASS] Loongson-2F ELF Audit: {elf_path.name} ({len(syms)} symbols, 0 NOP-0x0 words, 32B save align, RR01 clean{xbar_note})")
 
 
 if __name__ == "__main__":

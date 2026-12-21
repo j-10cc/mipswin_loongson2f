@@ -14,15 +14,15 @@
 
 | 子系统 | 交付组件 | 实现特性 |
 |---|---|---|
-| **引导 / HAL / 缓存** | `NT8089B.ELF` + `HAL8089B.DLL` | PMON2000 交接与免手敲自启、3 秒桌面/安装双项菜单、Bonito64 + CS5536 PCI 桥接、`IP6` + `IP2` 双中断路由、龙芯 2F `64 KiB` L1 + `512 KiB` L2 同色感知写回缓存（桌面同色装填率 ~99%）、常驻 `IP7` 硬件看门狗与顶部诊断横幅 |
+| **引导 / HAL / 缓存** | `NT8089B.ELF` + `HAL8089B.DLL` | PMON2000 交接与免手敲自启、完整启用低端 256 MiB 物理内存、龙芯 2F `CPU_WIN3` 64-bit 原子 Crossbar 高位内存映射、3 秒桌面/安装双项菜单（支持单分区 2 GB FAT16 安装及多分区严格 `NTDEST.TAG` 保护）、Bonito64 + CS5536 PCI 桥接、`IP6` + `IP2` 双中断路由、龙芯 2F `64 KiB` L1 + `512 KiB` L2 同色感知写回缓存（桌面同色装填率 ~99%）、常驻 `IP7` 硬件看门狗与顶部诊断横幅 |
 | **显示** | `SM712.SYS` | Silicon Motion SM712 `1024×600` 16-bit（65,536 色 RGB565，60 Hz）原生高彩显示 |
 | **有线网络** | `RTL8139.SYS` | Realtek RTL8139 NDIS 3.0 10/100M 以太网（4 槽 FIFO 背压、DHCP / TCP/IP） |
 | **音频** | `CS5536AC.SYS` + `CS5536AC.DLL` | AMD CS5536 AC'97 + Realtek ALC203 全双工 48 kHz 音频，完整实现 WinMM 异步 WaveOut（含 BM0 原地暂停/续播）、WaveIn 录音（BM1）、系统混音器 (`mxdMessage`/`auxMessage`) 与 16 通道 General MIDI 软波表合成器 (`modMessage`) |
 | **电源与 EC** | `YLPOWER.SYS` | 软关机自动断电、ENE KB3310B EC 电池/温度/风扇监控、0–8 级 LCD 背光调节、M3 缓存遥测 |
 | **USB 1.1/2.0** | `USB8089.SYS` | NEC `uPD720102` + CS5536 双引擎 EHCI 2.0 / OHCI 1.1、Hub、有线/2.4GHz 无线复合 HID 键鼠、板载 SD 读卡器（`S:`）与外接 U 盘（`U:`/`V:`）热插拔 |
 | **无线网络** | `RTL8187B.SYS` | 板载 Realtek RTL8187B (`0bda:8189` + `RTL8225z2`) NDIS 3.0 802.11b/g 驱动（开放 / 隐藏 SSID / WEP / WPA2-PSK AES-CCMP + Group-TKIP + EC 射频开关 + 开机自动重连） |
-| **高位内存 RAM 盘** | `YLRAMD.SYS` | 自动识别龙芯 2F `>256 MiB` 高位物理内存（如 512 MB / 1 GB / 2 GB 机型），经 64 KiB 滑动窗口映射为高速 FAT16/NTFS 内存盘（默认 `R:`，无高位内存时自动安静退出） |
-| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` | **单文件自解压**驱动安装程序（内嵌全部 18 个驱动/INF/控制中心/CLI 工具，约 255 KB）+ 五选项卡「8089B 控制中心」（电源、无线、USB 拓扑与双栏 FAT32 传输、音频、高级诊断） |
+| **高位内存 RAM 盘** | `YLRAMD.SYS` | 自动识别龙芯 2F `>256 MiB` 高位物理内存（如 512 MB / 1 GB / 2 GB 机型），经 `64 KiB` `MmMapIoSpace` 滑动窗口与全地址线反码自检映射为高速内存盘（默认 `R:`，支持 `DriveLetter` / `MaxSizeMB` 配置与 `LastDiag*` 遥测，无高位内存时自动安静退出） |
+| **原生 GUI 套件** | `YLSETUP.EXE` + `YLPANEL.EXE` | **单文件自解压**驱动安装程序（内嵌全部 18 个驱动/INF/控制中心/CLI 工具，约 261 KB，支持文件与服务/注册表原子事务回滚）+ 五选项卡「8089B 控制中心」（电源、无线、USB 拓扑与双栏 FAT32 传输、音频、高级诊断） |
 
 ---
 

@@ -3,9 +3,11 @@
 将 `NT8089B.ELF` 移植到其他龙芯 2F 机型（如福珑 2F、逸珑 8101B、灵龙、Gdium 等）时，按本清单逐项核对：
 
 ## 1. PMON2000 交接与内存布局
-- [ ] 核实 PMON 入口参数（`$a0=argc`、`$a1=argv`、`$a2=envp`、`$a3=callvec`）及 `memsize` / `highmemsize` 解析。
+- [ ] 核实 PMON 入口参数（`$a0=argc`、`$a1=argv`、`$a2=envp`、`$a3=callvec`）及 `memsize`（完整启用低 `256 MiB`）与 `highmemsize` 解析。
+- [ ] 读取实机 `CPU_WIN0..WIN3`（`0x3FF00000..0x3FF00058`，须用 `.set gp=64` 单条 `ld`/`sd`）核实低端 DDR、PCI 与高位内存（`0x90000000+`）映射，确认 `CPU_WIN3` 按需配置通过 §2.1.6 全解码区间零重叠校验并写入 `M0_DIAG->highmem_*`。
 - [ ] 确认低端常驻保留区（默认 `0x80200000 - 0x802FFFFF`）与该机型 PMON 常驻区及 `SETUPLDR`（`0x80600000`）无冲突。
 - [ ] 确认 `M0_DIAG` 物理共享页（`0x002ff000`）已保留且恒定映射为 `CCA=2`。
+- [ ] 确认 Mode 2 Setup 仅在选定安装模式后严格评估 `SystemPartition`（单分区直装 `partition(1)`；多分区必须校验唯一合法 `NTDEST.TAG`，绝不参考 `OSLOADER.EXE`）。
 
 ## 2. 北桥（Bonito64）与南桥 PCI 拓扑
 - [ ] 通过 PMON `pcicfg` 或 Linux `lspci -nnvv` 采集 Bus 0 全部设备的 `(dev, fn)`、Vendor/Device ID 与 BAR：

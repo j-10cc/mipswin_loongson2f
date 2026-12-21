@@ -7,6 +7,7 @@ Verifies:
   3. Zero references to forbidden KeSynchronizeExecution (Loongson-2F BTB erratum).
   4. Optional --dma: verifies KSEG0 L1/L2 cache ops 0x15 & 0x17 appear in .text.
   5. Optional --dirql: verifies inline CP0 Status.IE mfc0/mtc0 serialization in .text.
+  6. Optional --strict-32bit: forbids MmMapLockedPages and 64-bit/unaligned ld/sd/lwl/lwr/swl/swr in .text.
 """
 from __future__ import annotations
 import argparse
@@ -27,7 +28,7 @@ def compute_pe_checksum(data: bytes, csum_off: int) -> int:
     return (total + n) & 0xFFFFFFFF
 
 
-def audit_pe(path: Path, need_dma: bool, need_dirql: bool) -> None:
+def audit_pe(path: Path, need_dma: bool, need_dirql: bool, strict_32bit: bool = False) -> None:
     raw = path.read_bytes()
     assert raw[:2] == b"MZ", f"{path}: missing MZ header"
     pe_off, = struct.unpack_from("<I", raw, 0x3C)
@@ -59,11 +60,19 @@ def audit_pe(path: Path, need_dma: bool, need_dirql: bool) -> None:
         has_mtc0_sr = any((w & 0xFFE0FFFF) == 0x40806000 for w in words)
         assert has_mfc0_sr and has_mtc0_sr, f"{path}: missing inline CP0 Status.IE mfc0/mtc0 serialization"
 
+    if strict_32bit:
+        assert b"MmMapLockedPages\x00" not in raw, f"{path}: FORBIDDEN MmMapLockedPages import found!"
+        forbidden = {0x37: "ld", 0x3F: "sd", 0x22: "lwl", 0x26: "lwr", 0x2A: "swl", 0x2E: "swr"}
+        bad_ops = [forbidden[(w >> 26) & 0x3F] for w in words if ((w >> 26) & 0x3F) in forbidden]
+        assert not bad_ops, f"{path}: forbidden 64-bit/unaligned ops in .text: {bad_ops[:5]}"
+
     flags = []
     if need_dma:
         flags.append("DMA-0x15/0x17")
     if need_dirql:
         flags.append("CP0-IE")
+    if strict_32bit:
+        flags.append("STRICT-32B")
     extra = f" [{', '.join(flags)}]" if flags else ""
     print(f"[PASS] Loongson-2F PE Audit: {path.name} ({len(raw)}B, csum=0x{stored_csum:x}, .pdata/.reloc OK, 0 KeSynchronizeExecution){extra}")
 
@@ -73,8 +82,9 @@ def main() -> None:
     ap.add_argument("pe_file", type=Path)
     ap.add_argument("--dma", action="store_true", help="Require KSEG0 L1/L2 cache ops 0x15 & 0x17")
     ap.add_argument("--dirql", action="store_true", help="Require inline CP0 Status.IE mfc0/mtc0 serialization")
+    ap.add_argument("--strict-32bit", action="store_true", help="Forbid MmMapLockedPages and ld/sd/lwl/lwr/swl/swr")
     args = ap.parse_args()
-    audit_pe(args.pe_file, args.dma, args.dirql)
+    audit_pe(args.pe_file, args.dma, args.dirql, args.strict_32bit)
 
 
 if __name__ == "__main__":

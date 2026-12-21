@@ -11,21 +11,27 @@
   - `.bss` 文件体积裁剪：裁去 `.data` 尾部全零 `.bss` 文件占用，保留 `VirtualSize` 与 IAT 完整字节。
   - PE32 校验和：内核驱动强校验项（错误会直接触发 `STATUS_IMAGE_CHECKSUM_MISMATCH`）。
 
-## 2. 在用驱动原子热升级规范（安装程序必守）
+## 2. 在用驱动事务性原子热升级与服务/注册表快照回滚规范（安装程序必守）
 
-Windows NT 3.51 会锁定已加载的 `.SYS`/`.DLL` 磁盘文件。直接覆盖或截断在用映像会导致写入失败或半写损坏，引发下次开机蓝屏（`STATUS_IMAGE_CHECKSUM_MISMATCH`）：
+Windows NT 3.51 会锁定已加载的 `.SYS`/`.DLL` 磁盘文件。直接覆盖或半途失败遗留悬空服务/注册表项会引发下次开机蓝屏（`STATUS_IMAGE_CHECKSUM_MISMATCH`）或无效驱动加载：
 
-1. `DeleteFileW(L"<目标>.old");`
-2. `MoveFileW(dst, L"<目标>.old");`（NT 允许对已加载映像原地重命名）
-3. `MoveFileExW(L"<目标>.old", NULL, MOVEFILE_DELAY_UNTIL_REBOOT);`
-4. 创建新 `dst`，写入完整字节，调用 **`FlushFileBuffers(hFile)`** 后关闭句柄。
-5. 修改注册表服务项后调用 **`RegFlushKey(HKEY_LOCAL_MACHINE)`** 确保立即落盘。
+1. **安装前快照**：记录目标服务在 SCM（`OpenServiceW`）及注册表 `Services\<drv>`、`Services\<drv>\Parameters` 的原始存在状态与键值（`Type`、`Start`、`ErrorControl`、`ImagePath`、`DisplayName`、`Group`、`DriveLetter` 等）。
+2. **同目录 `.new` 暂存与原子切换**：
+   - 先将完整新文件写入同目录 `<目标>.new`，调用 **`FlushFileBuffers(hFile)`** 后关闭句柄。
+   - 若原 `dst` 存在，先 `DeleteFileW(<目标>.old)`，再 `MoveFileW(dst, <目标>.old)`（保留备份直至事务提交）。
+   - 执行 `MoveFileW(<目标>.new, dst)` 完成原子落盘。
+3. **服务与注册表配置 → 延迟提交**：
+   - 仅当文件落盘、SCM 服务配置与 `Parameters` 注册表项**全部成功**并 `RegFlushKey(HKEY_LOCAL_MACHINE)` 后，才对 `<目标>.old` 执行清理或 `MoveFileExW(<目标>.old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`。
+4. **失败完整回滚与失败显式告警**：
+   - 若服务或注册表配置中途失败：回滚文件时**必须校验 `DeleteFileW(dst)` 与 `MoveFileW(<目标>.old, dst)` 的返回值**（全新安装若新落盘文件被锁删除失败，须显式告警具体残留路径）；同时回滚服务与注册表（全新安装删除 `Parameters`/`Security`/`Enum` 子键并调用 `DeleteService` 注销服务，覆盖安装恢复步骤 1 快照中的全部键值与 SCM 配置）。
 
 ## 3. 三级验证门禁
 
 1. **PE 静态门禁**：
    ```bash
    python3 docs/skill/loongson2f-nt-driver-porting/scripts/audit_pe_driver.py --dma --dirql <DRIVER.SYS>
+   # 高位内存/滑窗驱动（如 YLRAMD.SYS）附加 --strict-32bit 校验 0 MmMapLockedPages 与 0 ld/sd/lwl/lwr/swl/swr：
+   python3 docs/skill/loongson2f-nt-driver-porting/scripts/audit_pe_driver.py --strict-32bit <YLRAMD.SYS>
    ```
 2. **宿主 Clang 边界单测**：
    从真实驱动 C 源码生成临时宿主封装（仅将 MIPS 内联 `cache`/`sync`/`mtc0` 与固定 `KSEG1` MMIO 指针替换为宿主记录钩子），直接验证：

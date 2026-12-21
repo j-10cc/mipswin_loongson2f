@@ -29,9 +29,12 @@ description: >-
 5. **跨驱动共享外设互斥与热插拔句柄代数**：
    - 共用索引/数据端口的外设（如 EC `0x1fd00380`）必须经由常驻 `KSEG0` 自旋锁（`M0_DIAG->ec_lock_kseg0`）+ `CP0 Status.IE` 串行化。
    - 跨驱动导出的设备句柄必须编码非零枚举代数 `generation`，锁内二次核验（`RR05`）；可移动存储更换介质必须立即吊销旧 `media_gen` 原始租约（`RR07`）。
-6. **MIPS PE 合规与在用驱动原子热升级**：
+6. **MIPS PE 合规与事务性原子热升级**：
    - 所有 `.SYS`/`.DLL`/`.EXE` 必须具备合法 `.pdata`（MIPS 异常展开表）、多基址校验的 `.reloc` 与正确 PE32 校验和。
-   - 替换在用驱动文件必须先 `MoveFileW(dst, .old)` + `MoveFileExW(.old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`，再写入新文件 + `FlushFileBuffers` + `RegFlushKey`。
+   - 替换在用驱动文件必须先写入同目录 `.new` + `FlushFileBuffers`，再 `MoveFileW(dst, .old)` → `MoveFileW(.new, dst)`，且在服务与注册表配置**全部成功后**再清理/延迟删除 `.old`；若中途失败，必须同时回滚文件（校验 `DeleteFileW` 返回值）与 SCM/注册表快照（全新安装调用 `DeleteService` 清除残留服务，覆盖安装恢复原配置）。
+7. **高位内存（`>256 MiB`）滑窗驱动铁律**：
+   - 面向高位物理内存（如 `YLRAMD.SYS`）的驱动严禁调用 `MmMapLockedPages`（NT 3.51 MIPS 存在系统 PTE/IRQL 风险），且 `.text` 严禁出现 64-bit `ld`/`sd` 或非对齐 `lwl`/`lwr`/`swl`/`swr` 指令；必须采用 `64 KiB` `MmMapIoSpace(..., FALSE)` 滑动窗口与事务性分块 I/O。
+   - 启动自检必须采用**预映射 2 的幂地址线锚点（`A12..A31`）+ 分批细粒度全点对双反码探针**（先全批预映射再写测试字，逆序恢复原值后再解映射），确保 32/64 MiB 地址线折叠与空洞必检且零残留。
 
 ## 标准适配流程
 
