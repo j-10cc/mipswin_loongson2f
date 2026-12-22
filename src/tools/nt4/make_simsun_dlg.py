@@ -1248,25 +1248,73 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
 
     # 4. Append clean-room ASCII EBDT bitmaps to the END of SIMSUN.TTF's EBDT
     #    (keeping the original 1.84 MB EBDT prefix 100% byte-identical for TTF_PATCH!).
-    #    Keep 12x12 and 11x11 ASCII subtables strictly separate, and reserve a fixed
-    #    2048-byte slot at the end of EBDT for 11x11 so YLSETUP.EXE can synthesize
-    #    target-machine SSERIFE.FON 8pt bitmaps in-place with zero file-size change.
+    #    Reserve dedicated fixed-size EBDT slots for all 6 SSERIFE.FON sizes
+    #    (8/10/12/14/18/24pt = 11/13/16/19/24/32ppem) so YLSETUP.EXE can synthesize
+    #    all 6 native target-machine SSERIFE.FON strikes in-place with zero file-size change.
     orig_ebdt = tables[b"EBDT"]
-    ascii_ebdt_bytes, ascii_rel_offsets = encode_ascii_ebdt_image_fmt1(gid_chars)
-    assert len(ascii_ebdt_bytes) <= 2048, f"11ppem ASCII EBDT {len(ascii_ebdt_bytes)} > 2048"
+    ascii_ebdt_12, ascii_rel_12 = encode_ascii_ebdt_image_fmt1(gid_chars)
+    assert len(ascii_ebdt_12) <= 2048, f"12ppem ASCII EBDT {len(ascii_ebdt_12)} > 2048"
 
+    def encode_scaled_cleanroom_ebdt(ppem: int) -> tuple[bytes, list[int]]:
+        """Clean-room fallback ASCII bitmaps scaled from our 11ppem glyphs for non-8pt sizes."""
+        if ppem == 11:
+            return ascii_ebdt_12, list(ascii_rel_12)
+        out = bytearray()
+        rel_offs: list[int] = []
+        for _, ch in gid_chars:
+            adv_11 = ASCII_ADVANCE_8PT[ch]
+            adv = max(1, int(round(adv_11 * ppem / 11.0)))
+            lsb_11, btop_11, rows_11 = GLYPHS_8PT[ch]
+            rel_offs.append(len(out))
+            if not rows_11:
+                out += struct.pack(">BBbbB", 0, 0, 0, 0, adv)
+                continue
+            h11 = len(rows_11)
+            w11 = len(rows_11[0])
+            bh = max(1, int(round(h11 * ppem / 11.0)))
+            bw = max(1, int(round(w11 * ppem / 11.0)))
+            bx = int(round(lsb_11 * ppem / 11.0))
+            by = int(round(btop_11 * ppem / 11.0))
+            rb = (bw + 7) // 8
+            out += struct.pack(">BBbbB", bh, bw, bx, by, adv)
+            for y in range(bh):
+                sy = min(h11 - 1, (y * h11) // bh)
+                row_bytes = bytearray(rb)
+                for x in range(bw):
+                    sx = min(w11 - 1, (x * w11) // bw)
+                    if rows_11[sy][sx] == "#":
+                        row_bytes[x >> 3] |= 0x80 >> (x & 7)
+                out += row_bytes
+        rel_offs.append(len(out))
+        return bytes(out), rel_offs
+
+    # Fixed slot sizes matching YLSETUP.EXE's 6-strike SSERIFE.FON synthesizer
+    sserife_slots = [
+        (11, 2048,  11, -2, 12),   # 8pt
+        (13, 2560,  13, -3, 16),   # 10pt
+        (16, 4096,  16, -4, 20),   # 12pt (augments SIMSUN.TTF's existing 16x16 CJK strike)
+        (19, 4608,  19, -5, 24),   # 14pt
+        (24, 6144,  23, -6, 29),   # 18pt
+        (32, 10240, 29, -8, 37),   # 24pt
+    ]
+
+    ebdt_tail = bytearray(ascii_ebdt_12)
     ebdt_12_off = len(orig_ebdt)
-    ebdt_11_off = ebdt_12_off + len(ascii_ebdt_bytes)
-    ebdt_11_slot = ascii_ebdt_bytes + b"\x00" * (2048 - len(ascii_ebdt_bytes))
-    tables[b"EBDT"] = orig_ebdt + ascii_ebdt_bytes + ebdt_11_slot
+    ascii_subtable_12 = build_index_subtable_fmt1(ebdt_12_off, ascii_rel_12)
 
-    ascii_subtable_12 = build_index_subtable_fmt1(ebdt_12_off, ascii_rel_offsets)
-    ascii_subtable_11 = build_index_subtable_fmt1(ebdt_11_off, ascii_rel_offsets)
+    sserife_subtables: dict[int, bytes] = {}
+    for ppem, slot_cap, _, _, _ in sserife_slots:
+        img_bytes, rel_offs = encode_scaled_cleanroom_ebdt(ppem)
+        assert len(img_bytes) <= slot_cap, f"{ppem}ppem clean-room EBDT {len(img_bytes)} > {slot_cap}"
+        slot_off = len(orig_ebdt) + len(ebdt_tail)
+        ebdt_tail += img_bytes + b"\x00" * (slot_cap - len(img_bytes))
+        sserife_subtables[ppem] = build_index_subtable_fmt1(slot_off, rel_offs)
 
-    # 5. Rebuild EBLC:
-    #    - Prepend new Strike 0: 11x11 (8pt) with dedicated 11ppem ASCII subtable + zero-copy 12x12 CJK subtables
-    #    - Augment Strike 1: 12x12 (9pt) with independent 12ppem ASCII subtable + its original CJK subtables
-    #    - Keep Strikes 2..4 (14x14, 15x15, 16x16) intact
+    tables[b"EBDT"] = orig_ebdt + bytes(ebdt_tail)
+
+    # 5. Rebuild EBLC with all 6 SSERIFE.FON strikes + SIMSUN.TTF CJK strikes:
+    #    11 (8pt, 12x12 CJK), 12 (9pt, 12x12 CJK), 13 (10pt, 12x12 CJK),
+    #    14, 15, 16 (12pt, 16x16 CJK), 19 (14pt ASCII), 24 (18pt ASCII), 32 (24pt ASCII).
     orig_eblc = tables[b"EBLC"]
     eblc_ver, orig_num_strikes = struct.unpack_from(">II", orig_eblc, 0)
     assert eblc_ver == 0x00020000 and orig_num_strikes == 4
@@ -1300,33 +1348,61 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
         for fg, lg, body in entries:
             arr += struct.pack(">HHI", fg, lg, arr_size + len(bodies))
             bodies += body
-            # Keep 4-byte alignment between subtables
             pad = (-len(bodies)) & 3
             if pad:
                 bodies += b"\x00" * pad
         return new_num_sub, bytes(arr + bodies)
 
-    # Build 11x11 strike cloned from Strike 0 (12x12) + dedicated 11ppem ASCII subtable
+    def build_ascii_only_strike(ppem: int, asc: int, desc: int, wmax: int, subtable: bytes) -> tuple[bytearray, int, bytes]:
+        bst = bytearray(48)
+        struct.pack_into(">bbBbbbbbbbbb", bst, 16, asc, desc, wmax, 1, 0, 0, 0, 0, asc - 1, desc, 0, 0)
+        struct.pack_into(">bbBbbbbbbbbb", bst, 28, asc, desc, wmax, 0, 1, 0, 0, 0, asc - 1, desc, 0, 0)
+        struct.pack_into(">HHBBBB", bst, 40, first_gid, last_gid, ppem, ppem, 1, 1)
+        arr = struct.pack(">HHI", first_gid, last_gid, 8)
+        body = bytearray(subtable)
+        pad = (-len(body)) & 3
+        if pad:
+            body += b"\x00" * pad
+        return bst, 1, bytes(arr + body)
+
     bst12_orig, num_sub12_orig, blob12_orig = orig_strikes[0]
-    new_num_sub_11, blob_11 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, ascii_subtable_11)
+    bst16_orig, num_sub16_orig, blob16_orig = orig_strikes[3]
+
+    new_num_sub_11, blob_11 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, sserife_subtables[11])
     new_num_sub_12, blob_12 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, ascii_subtable_12)
+    new_num_sub_13, blob_13 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, sserife_subtables[13])
+    new_num_sub_16, blob_16 = build_augmented_strike_blob(num_sub16_orig, blob16_orig, sserife_subtables[16])
 
     bst_11 = bytearray(bst12_orig)
-    # hori SbitLineMetrics: ascender=11, descender=-2, widthMax=12, caretSlopeNum=1, ... maxBeforeBL=10, minAfterBL=-2
     struct.pack_into(">bbBbbbbbbbbb", bst_11, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
     struct.pack_into(">HHBBBB", bst_11, 40, first_gid, 21983, 11, 11, 1, 1)
 
-    # Augment 12x12 strike too (so 9pt dialogs also get crisp proportional ASCII)
     bst_12 = bytearray(bst12_orig)
     struct.pack_into(">bbBbbbbbbbbb", bst_12, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
     struct.pack_into(">HHBBBB", bst_12, 40, first_gid, 21983, 12, 12, 1, 1)
 
+    bst_13 = bytearray(bst12_orig)
+    struct.pack_into(">bbBbbbbbbbbb", bst_13, 16, 13, -3, 16, 1, 0, 0, 0, 0, 12, -3, 0, 0)
+    struct.pack_into(">HHBBBB", bst_13, 40, first_gid, 21983, 13, 13, 1, 1)
+
+    bst_16 = bytearray(bst16_orig)
+    struct.pack_into(">bbBbbbbbbbbb", bst_16, 16, 16, -4, 20, 1, 0, 0, 0, 0, 15, -4, 0, 0)
+    struct.pack_into(">HHBBBB", bst_16, 40, first_gid, 21983, 16, 16, 1, 1)
+
+    strike_19 = build_ascii_only_strike(19, 19, -5, 24, sserife_subtables[19])
+    strike_24 = build_ascii_only_strike(24, 23, -6, 29, sserife_subtables[24])
+    strike_32 = build_ascii_only_strike(32, 29, -8, 37, sserife_subtables[32])
+
     final_strikes: list[tuple[bytearray, int, bytes]] = [
         (bst_11, new_num_sub_11, blob_11),
         (bst_12, new_num_sub_12, blob_12),
+        (bst_13, new_num_sub_13, blob_13),
         orig_strikes[1],
         orig_strikes[2],
-        orig_strikes[3],
+        (bst_16, new_num_sub_16, blob_16),
+        strike_19,
+        strike_24,
+        strike_32,
     ]
 
     new_eblc = bytearray(struct.pack(">II", 0x00020000, len(final_strikes)))
@@ -1348,7 +1424,7 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     out_path.write_bytes(out_bytes)
     print(
         f"Generated {out_path} ({len(out_bytes):,} bytes; "
-        f"EBDT +{len(ascii_ebdt_bytes)} B, EBLC {len(tables[b'EBLC']):,} B)"
+        f"EBDT +{len(ebdt_tail)} B, EBLC {len(tables[b'EBLC']):,} B, strikes={len(final_strikes)})"
     )
 
 

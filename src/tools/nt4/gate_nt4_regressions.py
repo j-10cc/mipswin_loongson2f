@@ -389,8 +389,11 @@ int main(void) {{
 
 
 def gate_sserife_synthesis(tmp_dir: Path) -> None:
-    """Verify yl_patch_simsundlg_from_sserife_buf() rejects corrupt/wrong FON without modifying TTF."""
+    """Verify yl_patch_simsundlg_from_sserife_buf() patches all 6 strikes atomically and rejects bad FON."""
     src = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
+    for tok in ('u"MS Sans Serif"', 'u"MsSansSerif"', 'u"MS Shell Dlg"', 'u"MS Shell Dlg 2"'):
+        if tok not in src:
+            raise AssertionError(f"ylsetup.c missing FontSubstitutes token: {tok}")
     a = src.index("static WORD yl_fon_le16")
     b = src.index("static BOOL yl_patch_simsundlg_from_sserife(")
     snippet = src[a:b]
@@ -415,9 +418,86 @@ def gate_sserife_synthesis(tmp_dir: Path) -> None:
 typedef uint8_t  BYTE;
 typedef uint16_t WORD;
 typedef uint32_t DWORD;
+typedef int32_t  INT;
 typedef uint32_t BOOL;
 
 {snippet}
+
+static void wr16(BYTE *p, WORD v) {{ p[0] = (BYTE)(v & 0xFFu); p[1] = (BYTE)((v >> 8) & 0xFFu); }}
+static void wr32(BYTE *p, DWORD v) {{
+    p[0] = (BYTE)(v & 0xFFu); p[1] = (BYTE)((v >> 8) & 0xFFu);
+    p[2] = (BYTE)((v >> 16) & 0xFFu); p[3] = (BYTE)((v >> 24) & 0xFFu);
+}}
+
+/* Build a clean-room synthetic 6-strike NE+FNT2.0 FON (8/10/12/14/18/24pt) */
+static DWORD build_synth_6strike_fon(BYTE *buf, DWORD cap) {{
+    static const WORD pts[6]   = {{ 8u, 10u, 12u, 14u, 18u, 24u }};
+    static const WORD pixh[6]  = {{ 13u, 16u, 20u, 24u, 29u, 37u }};
+    static const WORD asc[6]   = {{ 11u, 13u, 16u, 19u, 23u, 29u }};
+    static const WORD ilead[6] = {{ 2u, 3u, 4u, 6u, 5u, 5u }};
+    static const BYTE adv8[95] = {{
+        3,3,5,7,6,8,6,2,3,3,4,6,3,3,3,5,6,6,6,6,6,6,6,6,6,6,3,3,6,6,6,6,
+        11,7,7,7,8,7,6,8,8,3,5,7,6,9,8,8,7,8,8,7,7,8,7,11,7,7,7,3,5,3,6,6,
+        3,6,6,6,6,6,3,6,6,2,2,6,2,8,6,6,6,6,3,5,3,6,6,8,5,5,5,4,2,4,7
+    }};
+    static const char face[] = "MS Sans Serif";
+    memset(buf, 0, cap);
+    buf[0] = 'M'; buf[1] = 'Z';
+    wr32(buf + 0x3Cu, 0x40u); /* e_lfanew = 0x40 */
+    DWORD ne = 0x40u;
+    buf[ne] = 'N'; buf[ne + 1u] = 'E';
+    wr16(buf + ne + 0x24u, 0x40u); /* rsrc table at ne + 0x40 = 0x80 */
+    DWORD rsrc = ne + 0x40u;
+    wr16(buf + rsrc, 4u); /* align_shift = 4 (16-byte units) */
+    DWORD p = rsrc + 2u;
+    wr16(buf + p, 0x8008u); /* RT_FONT */
+    wr16(buf + p + 2u, 6u); /* 6 strikes */
+    p += 8u;
+    DWORD cur = 0x200u; /* 16-byte aligned start of FNT resources */
+    for (DWORD i = 0u; i < 6u; ++i) {{
+        DWORD fnt_off = cur;
+        BYTE *f = buf + fnt_off;
+        WORD ch_first = 32u, ch_last = 126u;
+        WORD nch = (WORD)(ch_last - ch_first + 1u);
+        WORD ph = pixh[i];
+        wr16(f + 0u, 0x0200u);     /* dfVersion = 2.0 */
+        wr16(f + 68u, pts[i]);     /* dfPoints */
+        wr16(f + 70u, 96u);        /* dfVertRes */
+        wr16(f + 72u, 96u);        /* dfHorizRes */
+        wr16(f + 74u, asc[i]);     /* dfAscent */
+        wr16(f + 76u, ilead[i]);   /* dfInternalLeading */
+        wr16(f + 88u, ph);         /* dfPixHeight */
+        f[95] = (BYTE)ch_first;
+        f[96] = (BYTE)ch_last;
+        DWORD tbl_off = 118u;
+        DWORD bmp_off = tbl_off + (DWORD)(nch + 1u) * 4u;
+        for (WORD c = 0u; c < nch; ++c) {{
+            WORD w = (i == 0u) ? (WORD)adv8[c] : (WORD)(4u + (i * 2u) + (c & 3u));
+            DWORD cols = (DWORD)((w + 7u) >> 3);
+            wr16(f + tbl_off + (DWORD)c * 4u, w);
+            wr16(f + tbl_off + (DWORD)c * 4u + 2u, (WORD)bmp_off);
+            for (DWORD col = 0u; col < cols; ++col) {{
+                for (WORD row = 0u; row < ph; ++row) {{
+                    /* Simple clean-room pattern so bounding box & ink are exercised */
+                    BYTE b = (c == 0u) ? 0u : ((row >= 2u && row + 2u < ph) ? 0x5Au : 0u);
+                    f[bmp_off + col * ph + row] = b;
+                }}
+            }}
+            bmp_off += cols * ph;
+        }}
+        DWORD face_off = bmp_off;
+        memcpy(f + face_off, face, sizeof(face));
+        wr32(f + 105u, face_off);  /* dfFace */
+        DWORD fnt_sz = (face_off + sizeof(face) + 15u) & ~15u;
+        wr16(buf + p, (WORD)(fnt_off >> 4));
+        wr16(buf + p + 2u, (WORD)(fnt_sz >> 4));
+        p += 12u;
+        cur += fnt_sz;
+        assert(cur <= cap);
+    }}
+    wr16(buf + p, 0u); /* end of resource table */
+    return cur;
+}}
 
 int main(void) {{
     FILE *fp = fopen("{dlg_ttf}", "rb");
@@ -432,16 +512,31 @@ int main(void) {{
     memcpy(orig, ttf, tlen);
     assert(yl_ttf_csum(ttf, tlen) == 0xB1B0AFBAu);
 
-    /* Reject truncated/garbage FON and guarantee ttf stays byte-for-byte untouched */
+    /* 1. Reject truncated/garbage FON and guarantee ttf stays byte-for-byte untouched */
     BYTE bad_fon[4096];
     memset(bad_fon, 0x55, sizeof(bad_fon));
     bad_fon[0] = 'M'; bad_fon[1] = 'Z';
     assert(yl_patch_simsundlg_from_sserife_buf(ttf, tlen, bad_fon, sizeof(bad_fon)) == 0u);
     assert(memcmp(ttf, orig, tlen) == 0);
 
+    /* 2. Synthetic 6-strike NE+FNT2.0 FON MUST patch all 6 strikes & keep head checksum valid */
+    BYTE *syn_fon = (BYTE *)malloc(65536u);
+    assert(syn_fon != NULL);
+    DWORD syn_len = build_synth_6strike_fon(syn_fon, 65536u);
+    assert(yl_patch_simsundlg_from_sserife_buf(ttf, tlen, syn_fon, syn_len) == 1u);
+    assert(memcmp(ttf, orig, tlen) != 0);
+    assert(yl_ttf_csum(ttf, tlen) == 0xB1B0AFBAu);
+
+    /* 3. Missing one strike (only 5 strikes) MUST fail cleanly without mutating ttf */
+    memcpy(ttf, orig, tlen);
+    wr16(syn_fon + 0x84u, 5u); /* claim only 5 RT_FONT resources */
+    assert(yl_patch_simsundlg_from_sserife_buf(ttf, tlen, syn_fon, syn_len) == 0u);
+    assert(memcmp(ttf, orig, tlen) == 0);
+
+    free(syn_fon);
     free(ttf);
     free(orig);
-    printf("SimSun Dlg SSERIFE.FON Synthesizer Bounds & Fallback (DLG-05): PASS\\n");
+    printf("SimSun Dlg 6-Strike SSERIFE.FON Synthesizer & Rollback (DLG-05): PASS\\n");
     return 0;
 }}
 """

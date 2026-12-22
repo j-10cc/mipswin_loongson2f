@@ -2115,6 +2115,7 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     }
     if (!yl_tx_rollback_slot(&slots[13])) ok = 0u;
     if (!yl_tx_rollback_slot(&slots[14])) ok = 0u;
+    if (count > 28u && !yl_tx_rollback_slot(&slots[28])) ok = 0u;
 
     /* Phase 2a: Dependent CodePage mappings (936=4, 10008=5) — preserve if live ACP/OEMCP still needs them */
     WCHAR live_acp[32], live_oem[32];
@@ -2182,11 +2183,12 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     if (!hk_fs || !hk_fnt) {
         dlg_uses_simsun = 1u;
     } else {
-        WCHAR d1[64], d2[64];
-        DWORD t1 = 0u, cb1 = sizeof(d1), t2 = 0u, cb2 = sizeof(d2);
+        WCHAR d1[64], d2[64], d3[64];
+        DWORD t1 = 0u, cb1 = sizeof(d1), t2 = 0u, cb2 = sizeof(d2), t3 = 0u, cb3 = sizeof(d3);
         LONG q1 = RegQueryValueExW(hk_fs, u"MS Shell Dlg", 0, &t1, (BYTE *)d1, &cb1);
         LONG q2 = RegQueryValueExW(hk_fs, u"MS Shell Dlg 2", 0, &t2, (BYTE *)d2, &cb2);
-        if ((q1 != 0 && q1 != 2) || (q2 != 0 && q2 != 2)) {
+        LONG q3 = RegQueryValueExW(hk_fs, u"MS Sans Serif", 0, &t3, (BYTE *)d3, &cb3);
+        if ((q1 != 0 && q1 != 2) || (q2 != 0 && q2 != 2) || (q3 != 0 && q3 != 2)) {
             dlg_uses_simsun = 1u;
         } else {
             if (q1 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg", d1, 64u) &&
@@ -2194,6 +2196,9 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
                 dlg_uses_simsun = 1u;
             if (q2 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg 2", d2, 64u) &&
                 (yl_weq_ci(d2, u"SimSun") || yl_weq_ci(d2, u"SimSun Dlg")))
+                dlg_uses_simsun = 1u;
+            if (q3 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Sans Serif", d3, 64u) &&
+                (yl_weq_ci(d3, u"SimSun") || yl_weq_ci(d3, u"SimSun Dlg")))
                 dlg_uses_simsun = 1u;
         }
     }
@@ -2809,6 +2814,8 @@ static DWORD yl_ttf_csum(const BYTE *p, DWORD len)
     return sum;
 }
 
+static BYTE g_sserife_ebdt_stage[29696]; /* 2048+2560+4096+4608+6144+10240 */
+
 static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
                                                 const BYTE *fon, DWORD fon_len)
 {
@@ -2818,11 +2825,19 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
         3,6,6,6,6,6,3,6,6,2,2,6,2,8,6,6,6,6,3,5,3,6,6,8,5,5,5,4,2,4,7
     };
     static const char k_face[] = "MS Sans Serif";
+    /* All 6 SSERIFE.FON (96 DPI) sizes -> SimSun Dlg EBLC/EBDT slots */
+    static const DWORD k_pts[6]   = {   8u,   10u,   12u,   14u,   18u,    24u };
+    static const DWORD k_asc[6]   = {  11u,   13u,   16u,   19u,   23u,    29u };
+    static const DWORD k_ilead[6] = {   2u,    3u,    4u,    6u,    5u,     5u };
+    static const DWORD k_pixh[6]  = {  13u,   16u,   20u,   24u,   29u,    37u };
+    static const DWORD k_ppem[6]  = {  11u,   13u,   16u,   19u,   24u,    32u };
+    static const DWORD k_cap[6]   = { 2048u, 2560u, 4096u, 4608u, 6144u, 10240u };
+    static const DWORD k_so[6]    = {    0u, 2048u, 4608u, 8704u, 13312u, 19456u };
 
     if (!ttf || ttf_len < 256u || !fon || fon_len < 2048u || fon_len > 262144u)
         return 0u;
 
-    /* 1. Validate MZ + NE + resource table & locate 8pt MS Sans Serif RT_FONT (0x8008) */
+    /* 1. Validate MZ + NE + resource table & locate all 6 MS Sans Serif RT_FONT (0x8008) resources */
     if (fon[0] != 'M' || fon[1] != 'Z') return 0u;
     DWORD ne_off = yl_fon_le32(fon + 0x3cu);
     if (ne_off < 0x40u || ne_off + 0x40u > fon_len) return 0u;
@@ -2833,8 +2848,8 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
     DWORD align = yl_fon_le16(fon + res_off);
     if (align > 12u) return 0u;
 
-    const BYTE *fnt = 0;
-    DWORD fnt_len = 0u;
+    const BYTE *fnts[6] = { 0, 0, 0, 0, 0, 0 };
+    DWORD fnt_lens[6]   = { 0u, 0u, 0u, 0u, 0u, 0u };
     DWORD pos = res_off + 2u;
     while (pos + 4u <= fon_len) {
         WORD rtype = yl_fon_le16(fon + pos);
@@ -2850,8 +2865,6 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
             const BYTE *c = fon + roff;
             WORD fver = yl_fon_le16(c + 0u);
             if (fver != 0x0200u && fver != 0x0300u) continue;
-            if (yl_fon_le16(c + 68u) != 8u || yl_fon_le16(c + 74u) != 11u ||
-                yl_fon_le16(c + 76u) != 2u || yl_fon_le16(c + 88u) != 13u) continue;
             if (c[95] > 32u || c[96] < 126u) continue;
             DWORD face_off = yl_fon_le32(c + 105u);
             if (face_off + sizeof(k_face) > rlen) continue;
@@ -2859,77 +2872,96 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
             for (DWORD fi = 0u; fi < sizeof(k_face); ++fi) {
                 if ((char)c[face_off + fi] != k_face[fi]) { face_ok = 0u; break; }
             }
-            if (face_ok) { fnt = c; fnt_len = rlen; break; }
-        }
-        if (fnt) break;
-    }
-    if (!fnt) return 0u;
-
-    /* 2. Decode 95 ASCII (32..126) column-major FNT bitmaps into EBDT imageFormat=1 buffer */
-    WORD fver = yl_fon_le16(fnt + 0u);
-    DWORD firstc = fnt[95];
-    DWORD tbl_off = (fver == 0x0200u) ? 118u : 148u;
-    DWORD stride  = (fver == 0x0200u) ? 4u : 6u;
-
-    BYTE  ebdt_buf[2048];
-    DWORD rel_offs[96];
-    DWORD used = 0u;
-    for (DWORD i = 0u; i < 2048u; ++i) ebdt_buf[i] = 0u;
-
-    for (DWORD ci = 0u; ci < 95u; ++ci) {
-        DWORD ch = 32u + ci;
-        DWORD eo = tbl_off + (ch - firstc) * stride;
-        if (eo + stride > fnt_len) return 0u;
-        DWORD w = yl_fon_le16(fnt + eo);
-        DWORD boff = (fver == 0x0200u) ? (DWORD)yl_fon_le16(fnt + eo + 2u) : yl_fon_le32(fnt + eo + 2u);
-        if (w != (DWORD)k_adv8[ci] || w == 0u || w > 16u) return 0u;
-        DWORD nstripes = (w + 7u) >> 3;
-        if (boff > fnt_len || nstripes * 13u > fnt_len - boff) return 0u;
-
-        DWORD min_x = w, max_x = 0u, min_y = 13u, max_y = 0u;
-        BOOL has_ink = 0u;
-        for (DWORD y = 0u; y < 13u; ++y) {
-            for (DWORD x = 0u; x < w; ++x) {
-                BYTE b = fnt[boff + (x >> 3) * 13u + y];
-                if ((b >> (7u - (x & 7u))) & 1u) {
-                    if (!has_ink || x < min_x) min_x = x;
-                    if (!has_ink || x > max_x) max_x = x;
-                    if (!has_ink || y < min_y) min_y = y;
-                    if (!has_ink || y > max_y) max_y = y;
-                    has_ink = 1u;
+            if (!face_ok) continue;
+            DWORD c_pts = yl_fon_le16(c + 68u), c_asc = yl_fon_le16(c + 74u);
+            DWORD c_il  = yl_fon_le16(c + 76u), c_ph  = yl_fon_le16(c + 88u);
+            for (DWORD si = 0u; si < 6u; ++si) {
+                if (!fnts[si] && c_pts == k_pts[si] && c_asc == k_asc[si] &&
+                    c_il == k_ilead[si] && c_ph == k_pixh[si]) {
+                    fnts[si] = c;
+                    fnt_lens[si] = rlen;
                 }
             }
         }
-        BYTE bh = has_ink ? (BYTE)(max_y - min_y + 1u) : 0u;
-        BYTE bw = has_ink ? (BYTE)(max_x - min_x + 1u) : 0u;
-        BYTE bx = has_ink ? (BYTE)min_x : 0u;
-        BYTE by = has_ink ? (BYTE)(11u - min_y) : 0u;
-        DWORD rb = ((DWORD)bw + 7u) >> 3;
-        DWORD need = 5u + (DWORD)bh * rb;
-        if (used + need > 2048u) return 0u;
-
-        rel_offs[ci] = used;
-        ebdt_buf[used + 0u] = bh;
-        ebdt_buf[used + 1u] = bw;
-        ebdt_buf[used + 2u] = bx;
-        ebdt_buf[used + 3u] = by;
-        ebdt_buf[used + 4u] = (BYTE)w;
-        used += 5u;
-
-        for (DWORD r = 0u; r < (DWORD)bh; ++r) {
-            DWORD y = min_y + r;
-            for (DWORD c = 0u; c < (DWORD)bw; ++c) {
-                DWORD x = min_x + c;
-                BYTE b = fnt[boff + (x >> 3) * 13u + y];
-                if ((b >> (7u - (x & 7u))) & 1u)
-                    ebdt_buf[used + r * rb + (c >> 3)] |= (BYTE)(1u << (7u - (c & 7u)));
-            }
-        }
-        used += (DWORD)bh * rb;
     }
-    rel_offs[95] = used;
+    for (DWORD si = 0u; si < 6u; ++si) {
+        if (!fnts[si]) return 0u;
+    }
 
-    /* 3. Locate head, EBLC, EBDT in ttf & verify dedicated 11ppem 2048-byte slot */
+    /* 2. Decode all 6 strikes (95 ASCII each) into staged EBDT buffers BEFORE mutating ttf */
+    DWORD rel_offs[6][96];
+    for (DWORD i = 0u; i < sizeof(g_sserife_ebdt_stage); ++i) g_sserife_ebdt_stage[i] = 0u;
+
+    for (DWORD si = 0u; si < 6u; ++si) {
+        const BYTE *fnt = fnts[si];
+        DWORD fnt_len = fnt_lens[si];
+        DWORD pixh = k_pixh[si];
+        DWORD asc  = k_asc[si];
+        DWORD cap  = k_cap[si];
+        BYTE *ebdt_buf = g_sserife_ebdt_stage + k_so[si];
+
+        WORD fver = yl_fon_le16(fnt + 0u);
+        DWORD firstc = fnt[95];
+        DWORD tbl_off = (fver == 0x0200u) ? 118u : 148u;
+        DWORD stride  = (fver == 0x0200u) ? 4u : 6u;
+        DWORD used = 0u;
+
+        for (DWORD ci = 0u; ci < 95u; ++ci) {
+            DWORD ch = 32u + ci;
+            DWORD eo = tbl_off + (ch - firstc) * stride;
+            if (eo + stride > fnt_len) return 0u;
+            DWORD w = yl_fon_le16(fnt + eo);
+            DWORD boff = (fver == 0x0200u) ? (DWORD)yl_fon_le16(fnt + eo + 2u) : yl_fon_le32(fnt + eo + 2u);
+            if (si == 0u && w != (DWORD)k_adv8[ci]) return 0u;
+            if (w == 0u || w > 48u) return 0u;
+            DWORD nstripes = (w + 7u) >> 3;
+            if (boff > fnt_len || nstripes * pixh > fnt_len - boff) return 0u;
+
+            DWORD min_x = w, max_x = 0u, min_y = pixh, max_y = 0u;
+            BOOL has_ink = 0u;
+            for (DWORD y = 0u; y < pixh; ++y) {
+                for (DWORD x = 0u; x < w; ++x) {
+                    BYTE b = fnt[boff + (x >> 3) * pixh + y];
+                    if ((b >> (7u - (x & 7u))) & 1u) {
+                        if (!has_ink || x < min_x) min_x = x;
+                        if (!has_ink || x > max_x) max_x = x;
+                        if (!has_ink || y < min_y) min_y = y;
+                        if (!has_ink || y > max_y) max_y = y;
+                        has_ink = 1u;
+                    }
+                }
+            }
+            BYTE bh = has_ink ? (BYTE)(max_y - min_y + 1u) : 0u;
+            BYTE bw = has_ink ? (BYTE)(max_x - min_x + 1u) : 0u;
+            BYTE bx = has_ink ? (BYTE)min_x : 0u;
+            BYTE by = has_ink ? (BYTE)((INT)asc - (INT)min_y) : 0u;
+            DWORD rb = ((DWORD)bw + 7u) >> 3;
+            DWORD need = 5u + (DWORD)bh * rb;
+            if (used + need > cap) return 0u;
+
+            rel_offs[si][ci] = used;
+            ebdt_buf[used + 0u] = bh;
+            ebdt_buf[used + 1u] = bw;
+            ebdt_buf[used + 2u] = bx;
+            ebdt_buf[used + 3u] = by;
+            ebdt_buf[used + 4u] = (BYTE)w;
+            used += 5u;
+
+            for (DWORD r = 0u; r < (DWORD)bh; ++r) {
+                DWORD y = min_y + r;
+                for (DWORD c = 0u; c < (DWORD)bw; ++c) {
+                    DWORD x = min_x + c;
+                    BYTE b = fnt[boff + (x >> 3) * pixh + y];
+                    if ((b >> (7u - (x & 7u))) & 1u)
+                        ebdt_buf[used + r * rb + (c >> 3)] |= (BYTE)(1u << (7u - (c & 7u)));
+                }
+            }
+            used += (DWORD)bh * rb;
+        }
+        rel_offs[si][95] = used;
+    }
+
+    /* 3. Locate head, EBLC, EBDT & verify all 6 target strikes in ttf BEFORE mutating */
     WORD ntbl = yl_ttf_be16(ttf + 4u);
     if (ntbl == 0u || 12u + (DWORD)ntbl * 16u > ttf_len) return 0u;
     DWORD head_dir = 0u, eblc_dir = 0u, ebdt_dir = 0u;
@@ -2947,27 +2979,43 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
     DWORD ebdt_off = yl_ttf_be32(ttf + ebdt_dir + 8u), ebdt_len = yl_ttf_be32(ttf + ebdt_dir + 12u);
     if (head_len < 54u || head_off > ttf_len - head_len) return 0u;
     if (eblc_len < 64u || eblc_off > ttf_len - eblc_len) return 0u;
-    if (ebdt_len < 2048u || ebdt_off > ttf_len - ebdt_len) return 0u;
+    if (ebdt_len < sizeof(g_sserife_ebdt_stage) || ebdt_off > ttf_len - ebdt_len) return 0u;
 
-    /* Strike 0 in EBLC must be 11x11, subtable 0 must be GID 3..97 format 1/1 */
-    const BYTE *s0 = ttf + eblc_off + 8u;
-    if (s0[44] != 11u || s0[45] != 11u) return 0u;
-    DWORD idx_off = yl_ttf_be32(s0 + 0u);
-    DWORD idx_sz  = yl_ttf_be32(s0 + 4u);
-    if (idx_sz < 400u || idx_off > eblc_len - idx_sz) return 0u;
-    DWORD fg = yl_ttf_be16(ttf + eblc_off + idx_off + 0u);
-    DWORD lg = yl_ttf_be16(ttf + eblc_off + idx_off + 2u);
-    DWORD add = yl_ttf_be32(ttf + eblc_off + idx_off + 4u);
-    if (fg != 3u || lg != 97u || add + 8u + 96u * 4u > idx_sz) return 0u;
+    DWORD num_strikes = yl_ttf_be32(ttf + eblc_off + 4u);
+    if (num_strikes < 6u || 8u + num_strikes * 48u > eblc_len) return 0u;
 
-    DWORD st_pos = eblc_off + idx_off + add;
-    if (yl_ttf_be16(ttf + st_pos) != 1u || yl_ttf_be16(ttf + st_pos + 2u) != 1u) return 0u;
-    DWORD img_off = yl_ttf_be32(ttf + st_pos + 4u);
-    if (img_off > ebdt_len || 2048u > ebdt_len - img_off) return 0u;
+    DWORD st_pos[6]  = { 0u, 0u, 0u, 0u, 0u, 0u };
+    DWORD img_off[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    for (DWORD si = 0u; si < 6u; ++si) {
+        BOOL found = 0u;
+        for (DWORD k = 0u; k < num_strikes; ++k) {
+            const BYTE *sk = ttf + eblc_off + 8u + k * 48u;
+            if ((DWORD)sk[44] != k_ppem[si] || (DWORD)sk[45] != k_ppem[si]) continue;
+            DWORD idx_off = yl_ttf_be32(sk + 0u);
+            DWORD idx_sz  = yl_ttf_be32(sk + 4u);
+            if (idx_sz < 400u || idx_off > eblc_len - idx_sz) return 0u;
+            DWORD fg  = yl_ttf_be16(ttf + eblc_off + idx_off + 0u);
+            DWORD lg  = yl_ttf_be16(ttf + eblc_off + idx_off + 2u);
+            DWORD add = yl_ttf_be32(ttf + eblc_off + idx_off + 4u);
+            if (fg != 3u || lg != 97u || add + 8u + 96u * 4u > idx_sz) return 0u;
+            DWORD sp = eblc_off + idx_off + add;
+            if (yl_ttf_be16(ttf + sp) != 1u || yl_ttf_be16(ttf + sp + 2u) != 1u) return 0u;
+            DWORD io = yl_ttf_be32(ttf + sp + 4u);
+            if (io > ebdt_len || k_cap[si] > ebdt_len - io) return 0u;
+            st_pos[si]  = sp;
+            img_off[si] = io;
+            found = 1u;
+            break;
+        }
+        if (!found) return 0u;
+    }
 
-    /* 4. Splice 11ppem EBDT slot + EBLC offsets in-place & recompute TTF checksums */
-    for (DWORD i = 0u; i < 2048u; ++i) ttf[ebdt_off + img_off + i] = ebdt_buf[i];
-    for (DWORD i = 0u; i < 96u; ++i) yl_ttf_wr_be32(ttf + st_pos + 8u + i * 4u, rel_offs[i]);
+    /* 4. Splice all 6 EBDT slots + EBLC offset arrays in-place & recompute TTF checksums */
+    for (DWORD si = 0u; si < 6u; ++si) {
+        const BYTE *src = g_sserife_ebdt_stage + k_so[si];
+        for (DWORD i = 0u; i < k_cap[si]; ++i) ttf[ebdt_off + img_off[si] + i] = src[i];
+        for (DWORD i = 0u; i < 96u; ++i) yl_ttf_wr_be32(ttf + st_pos[si] + 8u + i * 4u, rel_offs[si][i]);
+    }
 
     yl_ttf_wr_be32(ttf + eblc_dir + 4u, yl_ttf_csum(ttf + eblc_off, eblc_len));
     yl_ttf_wr_be32(ttf + ebdt_dir + 4u, yl_ttf_csum(ttf + ebdt_off, ebdt_len));
@@ -3126,12 +3174,12 @@ static BOOL step_install_chinese_display(void)
         return 0u;
     }
 
-    static const WCHAR * const k_bk_m_names[17] = {
+    static const WCHAR * const k_bk_m_names[18] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
         u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
-        u"FontSimSunDlg", u"AppInitDlls"
+        u"FontSimSunDlg", u"AppInitDlls", u"MsSansSerif"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -3166,30 +3214,30 @@ static BOOL step_install_chinese_display(void)
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Console", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_con, &disp);
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ie, &disp);
 
-        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 28u * sizeof(YL_REG_TX_SLOT),
+        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 29u * sizeof(YL_REG_TX_SLOT),
                                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!tx) prep_ok = 0u;
 
         /* Stage 2: Backup ALL machine & user values + capture pre-run transaction snapshots */
         if (prep_ok) {
-            HKEY m_src_hks[17] = {
+            HKEY m_src_hks[18] = {
                 hk_fnt, hk_fnt, hk_fnt, hk_fnt,
                 hk_cp, hk_cp, hk_cp, hk_cp,
                 hk_lg, hk_lg, hk_lg,
                 hk_lc, hk_lc, hk_fs, hk_fs,
-                hk_fnt, hk_win
+                hk_fnt, hk_win, hk_fs
             };
-            static const WCHAR * const k_m_src_vals[17] = {
+            static const WCHAR * const k_m_src_vals[18] = {
                 u"SimSun (TrueType)", u"NSimSun (TrueType)",
                 u"Yeeloong 8089B SimSun (TrueType)", u"Yeeloong 8089B NSimSun (TrueType)",
                 u"936", u"10008", u"ACP", u"OEMCP",
                 u"0804", u"1004", u"Default",
                 u"00000804", u"00001004", u"MS Shell Dlg", u"MS Shell Dlg 2",
-                u"SimSun Dlg (TrueType)", u"AppInit_DLLs"
+                u"SimSun Dlg (TrueType)", u"AppInit_DLLs", u"MS Sans Serif"
             };
-            for (DWORD i = 0u; i < 17u; ++i) {
+            for (DWORD i = 0u; i < 18u; ++i) {
                 BOOL cr = 0u;
-                DWORD slot_idx = (i == 15u) ? 26u : ((i == 16u) ? 27u : i);
+                DWORD slot_idx = (i == 15u) ? 26u : ((i == 16u) ? 27u : ((i == 17u) ? 28u : i));
                 if (!yl_reg_backup_val_ex(hk_bk_m, k_bk_m_names[i], m_src_hks[i], k_m_src_vals[i], &cr)) {
                     prep_ok = 0u;
                     break;
@@ -3264,6 +3312,7 @@ static BOOL step_install_chinese_display(void)
                 const WCHAR *dlg_face = (i_s3 >= 0) ? u"SimSun Dlg" : u"SimSun";
                 if (commit_ok && !yl_tx_set_sz(&tx[13], dlg_face)) commit_ok = 0u;
                 if (commit_ok && !yl_tx_set_sz(&tx[14], dlg_face)) commit_ok = 0u;
+                if (commit_ok && i_s3 >= 0 && !yl_tx_set_sz(&tx[28], u"SimSun Dlg")) commit_ok = 0u;
             }
             if (commit_ok && has_ime_pkg && hk_run_cu) {
                 if (!yl_tx_set_sz(&tx[24], d_ime_quoted)) commit_ok = 0u;
@@ -3335,7 +3384,7 @@ static BOOL step_install_chinese_display(void)
                     reg_ok = 1u;
                 }
             } else {
-                BOOL rb_ok = yl_tx_rollback(tx, 28u);
+                BOOL rb_ok = yl_tx_rollback(tx, 29u);
                 BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0 &&
                               RegFlushKey(HKEY_CURRENT_USER) == 0) ? 1u : 0u;
                 if (rb_ok && fl_ok) {
@@ -3351,7 +3400,7 @@ static BOOL step_install_chinese_display(void)
 
         if (!reg_ok && clean_new_backups) {
             /* Clean ONLY backup markers newly created during this failed run (all touched values confirmed rolled back) */
-            for (DWORD i = 0u; i < 17u; ++i) {
+            for (DWORD i = 0u; i < 18u; ++i) {
                 if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
             }
             if (created_m_mask & (1u << 16)) {
@@ -3765,12 +3814,12 @@ static int yl_restore_zh_locale(void)
         return -1;
     }
 
-    static const WCHAR * const k_bk_m_names[17] = {
+    static const WCHAR * const k_bk_m_names[18] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
         u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
-        u"FontSimSunDlg", u"AppInitDlls"
+        u"FontSimSunDlg", u"AppInitDlls", u"MsSansSerif"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -3813,6 +3862,7 @@ static int yl_restore_zh_locale(void)
         if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"LangDefault", hk_lg, u"Default")) m_ok = 0u;
         if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"MsShellDlg", hk_fs, u"MS Shell Dlg")) m_ok = 0u;
         if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"MsShellDlg2", hk_fs, u"MS Shell Dlg 2")) m_ok = 0u;
+        if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"MsSansSerif", hk_fs, u"MS Sans Serif")) m_ok = 0u;
 
         /* Phase 2: Confirm active pointers no longer depend on mappings to be removed, then restore dependents */
         if (m_ok) {
@@ -3868,7 +3918,7 @@ static int yl_restore_zh_locale(void)
         /* Phase 3: Flush entire HKLM group BEFORE consuming backup markers */
         if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
         if (m_ok) {
-            for (DWORD i = 0u; i < 17u; ++i) {
+            for (DWORD i = 0u; i < 18u; ++i) {
                 if (!yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i])) m_ok = 0u;
             }
             if (!reg_del_val_ok(hk_bk_m, u"AppInitAdded")) m_ok = 0u;
