@@ -2987,7 +2987,6 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
 
     DWORD st_pos[6]  = { 0u, 0u, 0u, 0u, 0u, 0u };
     DWORD img_off[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-    DWORD st_pos10   = 0u;
     for (DWORD si = 0u; si < 6u; ++si) {
         BOOL found = 0u;
         for (DWORD k = 0u; k < num_strikes; ++k) {
@@ -3011,32 +3010,12 @@ static BOOL yl_patch_simsundlg_from_sserife_buf(BYTE *ttf, DWORD ttf_len,
         }
         if (!found) return 0u;
     }
-    /* Optional 10ppem alias strike (for positive lfHeight=+13 IconFont) sharing 11ppem EBDT slot */
-    for (DWORD k = 0u; k < num_strikes; ++k) {
-        const BYTE *sk = ttf + eblc_off + 8u + k * 48u;
-        if (sk[44] != 10u || sk[45] != 10u) continue;
-        DWORD idx_off = yl_ttf_be32(sk + 0u);
-        DWORD idx_sz  = yl_ttf_be32(sk + 4u);
-        if (idx_sz < 400u || idx_off > eblc_len - idx_sz) return 0u;
-        DWORD fg  = yl_ttf_be16(ttf + eblc_off + idx_off + 0u);
-        DWORD lg  = yl_ttf_be16(ttf + eblc_off + idx_off + 2u);
-        DWORD add = yl_ttf_be32(ttf + eblc_off + idx_off + 4u);
-        if (fg != 3u || lg != 97u || add + 8u + 96u * 4u > idx_sz) return 0u;
-        DWORD sp = eblc_off + idx_off + add;
-        if (yl_ttf_be16(ttf + sp) != 1u || yl_ttf_be16(ttf + sp + 2u) != 1u) return 0u;
-        if (yl_ttf_be32(ttf + sp + 4u) != img_off[0]) return 0u;
-        st_pos10 = sp;
-        break;
-    }
 
     /* 4. Splice all 6 EBDT slots + EBLC offset arrays in-place & recompute TTF checksums */
     for (DWORD si = 0u; si < 6u; ++si) {
         const BYTE *src = g_sserife_ebdt_stage + k_so[si];
         for (DWORD i = 0u; i < k_cap[si]; ++i) ttf[ebdt_off + img_off[si] + i] = src[i];
         for (DWORD i = 0u; i < 96u; ++i) yl_ttf_wr_be32(ttf + st_pos[si] + 8u + i * 4u, rel_offs[si][i]);
-    }
-    if (st_pos10) {
-        for (DWORD i = 0u; i < 96u; ++i) yl_ttf_wr_be32(ttf + st_pos10 + 8u + i * 4u, rel_offs[0][i]);
     }
 
     yl_ttf_wr_be32(ttf + eblc_dir + 4u, yl_ttf_csum(ttf + eblc_off, eblc_len));
@@ -3476,12 +3455,13 @@ static BOOL step_install_chinese_display(void)
     if (i_s3 >= 0) AddFontResourceW(f_simsundlg);
     PostMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0u, 0);
 
-    /* MS Sans Serif, MS Shell Dlg, and MS Shell Dlg 2 all map to our 6-strike SimSun Dlg
-     * (native SSERIFE.FON English bitmaps + SimSun Chinese). Keep stock WindowMetrics
-     * (MS Sans Serif) intact and retire any legacy SimSun NCM/IconFont override or logon
-     * /apply-fonts refresh left by an older YLSETUP installation. */
+    /* MS Sans Serif,0 -> SimSun Dlg,134 handles Caption/Menu/Status/Message fonts & all apps
+     * without any logon /apply-fonts refresh. Retire any legacy NCM override or Run entry,
+     * and persist IconFont once at -11px (8pt exact 11ppem hit, avoiding stock NT4's tiny
+     * 7-8ppem IconFont outline fallback on TrueType fonts). */
     BOOL ui_ok = 1u;
     {
+        extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
         if (yl_restore_zh_ui_fonts() < 0)
             ui_ok = 0u;
         HKEY hk_run = 0;
@@ -3491,6 +3471,39 @@ static BOOL step_install_chinese_display(void)
         if (orun == 0 && hk_run) {
             (void)reg_del_val_ok(hk_run, u"Yeeloong8089B_UiFonts");
             RegCloseKey(hk_run);
+        }
+        if (ui_ok && i_s3 >= 0) {
+            static const WCHAR k_ico_face[] = u"MS Sans Serif";
+            DWORD orig_ico[23], ico_lf[23];
+            for (DWORD wi = 0u; wi < 23u; ++wi) ico_lf[wi] = 0u;
+            if (SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, ico_lf, 0u)) {
+                for (DWORD wi = 0u; wi < 23u; ++wi) orig_ico[wi] = ico_lf[wi];
+                BYTE *ilf = (BYTE *)ico_lf;
+                *(INT *)(void *)ilf = -11;
+                *(INT *)(void *)(ilf + 16u) = 400;
+                ilf[23] = 0u; /* ANSI_CHARSET -> hits FontSubstitutes "MS Sans Serif,0" = "SimSun Dlg,134" */
+                ilf[27] = 0u;
+                for (DWORD bi = 28u; bi < 92u; ++bi) ilf[bi] = 0u;
+                for (DWORD ci = 0u; ci < 14u; ++ci) ((WCHAR *)(void *)(ilf + 28u))[ci] = k_ico_face[ci];
+                HKEY hk_ui = 0;
+                DWORD disp_ui = 0u;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                                    0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ui, &disp_ui) == 0 && hk_ui) {
+                    BOOL o_ok = (RegSetValueExW(hk_ui, u"OrigIconFont", 0u, 3u,
+                                                (const BYTE *)orig_ico, 92u) == 0);
+                    BOOL w_ok = (RegSetValueExW(hk_ui, u"WrittenIconFont", 0u, 3u,
+                                                (const BYTE *)ico_lf, 92u) == 0);
+                    RegCloseKey(hk_ui);
+                    if (o_ok && w_ok) {
+                        if (!yl_apply_ico_force(ico_lf, orig_ico))
+                            ui_ok = 0u;
+                    } else {
+                        ui_ok = 0u;
+                    }
+                } else {
+                    ui_ok = 0u;
+                }
+            }
         }
     }
 
