@@ -1753,8 +1753,9 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
         return true;
     /* Only permit reprogramming WIN3 if it is:
      *  (a) already an 8089B 0x80000000 DDR high-memory window, OR
-     *  (b) the Loongson-2F / Yeeloong 8089B PMON unused 1 MiB placeholder at
-     *      BASE=0xFFF00000, MASK=0x...FFF00000, MMAP=0 (DDR port 0, offset 0).
+     *  (b) the Loongson-2F / Yeeloong 8089B PMON unused 1 MiB reset placeholder at
+     *      BASE=0xFFFFFFFF_FFF00000 (or 0x000000FF_FFF00000 / 0x00000000_FFF00000),
+     *      MASK=0x...FFF00000, MMAP=0 (DDR port 0, offset 0).
      * Never touch low-RAM, PCI, or unrelated active high-address windows. */
     uint64_t inv = 0ULL;
     if (!ls2f_valid_xbar_mask(w3->mask, &inv))
@@ -1763,8 +1764,11 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
         return false;
     if (w3->base == 0x80000000ULL)
         return true;
-    return (w3->base == 0xfff00000ULL && inv == 0x000fffffULL &&
-            (w3->mmap & ~0xfffffULL) == 0ULL);
+    const uint32_t b_hi = (uint32_t)(w3->base >> 32);
+    const uint32_t b_lo = (uint32_t)(w3->base & 0xffffffffULL);
+    return (b_lo == 0xfff00000u &&
+            (b_hi == 0xffffffffu || b_hi == 0x000000ffu || b_hi == 0u) &&
+            inv == 0x000fffffULL && (w3->mmap & ~0xfffffULL) == 0ULL);
 }
 
 static void ls2f_read_all_xbar_wins(struct ls2f_xbar_win wins[4])
@@ -1780,6 +1784,7 @@ struct ls2f_xbar_diag {
     uint32_t reason;
     uint32_t w0_mask_hi;
     uint32_t w0_mask_lo;
+    uint32_t w3_base_hi;
     uint32_t w3_base_lo;
     uint32_t w3_mask_lo;
     uint32_t w3_mmap_lo;
@@ -1799,6 +1804,7 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
         diag->reason     = 0u;
         diag->w0_mask_hi = (uint32_t)(wins[0].mask >> 32);
         diag->w0_mask_lo = (uint32_t)(wins[0].mask & 0xffffffffULL);
+        diag->w3_base_hi = (uint32_t)(wins[3].base >> 32);
         diag->w3_base_lo = (uint32_t)(wins[3].base & 0xffffffffULL);
         diag->w3_mask_lo = (uint32_t)(wins[3].mask & 0xffffffffULL);
         diag->w3_mmap_lo = (uint32_t)(wins[3].mmap & 0xffffffffULL);
@@ -1896,7 +1902,7 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
                        ? (uint32_t)highmem : 0u;
     const bool cs5536_ok = (M0_DIAG->cs5536_valid[0] != 0u || M0_DIAG->cs5536_valid[1] != 0u);
     uint32_t xbar_rc = 0u;
-    struct ls2f_xbar_diag xdiag = {0u, 0u, 0u, 0u, 0u, 0u};
+    struct ls2f_xbar_diag xdiag = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (cand_mb > 0u && cs5536_ok)
         xbar_rc = ls2f_ensure_highmem_window((uint32_t)memsize, cand_mb, &xdiag);
     else if (cand_mb > 0u)
@@ -1929,7 +1935,8 @@ void pmon_native_main(uint32_t envp, uint32_t firmware)
             nt4_boot_hex(" XBAR=OFF r=0x", xdiag.reason);
             nt4_boot_hex(" w0=", xdiag.w0_mask_hi);
             nt4_boot_hex(":", xdiag.w0_mask_lo);
-            nt4_boot_hex(" w3=", xdiag.w3_base_lo);
+            nt4_boot_hex(" w3=", xdiag.w3_base_hi);
+            nt4_boot_hex(":", xdiag.w3_base_lo);
             nt4_boot_hex("/", xdiag.w3_mask_lo);
             nt4_boot_hex("/", xdiag.w3_mmap_lo);
             nt4_boot_puts(")");
