@@ -1646,6 +1646,25 @@ static bool ls2f_probe_highmem_multipoint(uint32_t base_lo, uint32_t size_mb)
     return ok;
 }
 
+/* Loongson-2F Datasheet §2.1.6 crossbar implements a 40-bit physical address space
+ * (bits [39:20] in BASE/MASK/MMAP; bits [63:40] read as 0 on real Loongson-2F silicon,
+ * or 0xFFFFFFFF on 64-bit sign-extended emulators). Validate contiguous 1 MiB..2 GiB
+ * masks across 32-, 40-, and 64-bit upper-bit encodings. */
+static bool ls2f_valid_xbar_mask(uint64_t mask, uint64_t *inv_out)
+{
+    if (mask == 0ULL || (mask & 0xfffffULL) != 0ULL)
+        return false;
+    const uint32_t hi = (uint32_t)(mask >> 32);
+    if (hi != 0xffffffffu && hi != 0x000000ffu && hi != 0x00000000u)
+        return false;
+    const uint32_t lo = (uint32_t)(mask & 0xffffffffULL);
+    const uint32_t inv_lo = ~lo;
+    if ((inv_lo & (inv_lo + 1u)) != 0u)
+        return false;
+    *inv_out = (uint64_t)inv_lo;
+    return true;
+}
+
 /* Strict Loongson-2F Datasheet §2.1.6 single-MiB crossbar resolution:
  *  - Window hit:  (PA & MASK) == BASE  (in hardware priority order WIN0..WIN3)
  *  - Output addr: (PA & ~MASK) | (MMAP & ~0xFFFFFULL)
@@ -1661,12 +1680,11 @@ static bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
     }
     if (w == 4u)
         return false;
-    const uint64_t mask = wins[w].mask;
+    uint64_t inv = 0ULL;
+    if (!ls2f_valid_xbar_mask(wins[w].mask, &inv))
+        return false;
     const uint64_t base = wins[w].base;
     const uint64_t mmap = wins[w].mmap;
-    const uint64_t inv  = ~mask;
-    if ((mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
-        return false;
     if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
         return false;
     if ((mmap & 3ULL) != 0ULL)
@@ -1727,8 +1745,8 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
         return true;
     /* Only permit reprogramming WIN3 if it is already an 8089B 0x80000000 DDR window
      * (never touch low-RAM, PCI, or unrelated active high-address windows). */
-    const uint64_t inv = ~w3->mask;
-    if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+    uint64_t inv = 0ULL;
+    if (!ls2f_valid_xbar_mask(w3->mask, &inv))
         return false;
     if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
         return false;
@@ -1766,7 +1784,7 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
     uint64_t win_bytes = 0x20000000ULL; /* 512 MiB min */
     while (win_bytes < total_bytes && win_bytes < 0x80000000ULL)
         win_bytes <<= 1;
-    const uint64_t win_mask = ~(win_bytes - 1ULL);
+    const uint64_t win_mask = (~(win_bytes - 1ULL)) & 0x000000ffffffffffULL;
 
     /* Try DDR MMAP=0x80000000 (Linux mem.c) first, then MMAP=0x00000000 (DDR offset 0). */
     static const uint64_t k_mmaps[2] = { 0x80000000ULL, 0x00000000ULL };
@@ -1774,12 +1792,16 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
         ls2f_write_xbar_u64(0x3ff00038u, 0ULL);                /* Disable WIN3 first */
         ls2f_write_xbar_u64(0x3ff00018u, 0x80000000ULL);       /* CPU_WIN3_BASE */
         ls2f_write_xbar_u64(0x3ff00058u, k_mmaps[t]);          /* CPU_WIN3_MMAP (port 0 = DDR) */
-        ls2f_write_xbar_u64(0x3ff00038u, win_mask);            /* CPU_WIN3_MASK */
+        ls2f_write_xbar_u64(0x3ff00038u, win_mask);            /* CPU_WIN3_MASK (40-bit) */
 
         /* Read back all 4 crossbar windows, verify exact WIN3 programming & full range. */
         struct ls2f_xbar_win rb[4];
         ls2f_read_all_xbar_wins(rb);
-        if (rb[3].base == 0x80000000ULL && rb[3].mask == win_mask && rb[3].mmap == k_mmaps[t] &&
+        uint64_t rb_inv = 0ULL;
+        if (rb[3].base == 0x80000000ULL &&
+            ls2f_valid_xbar_mask(rb[3].mask, &rb_inv) &&
+            (rb[3].mask & 0xffffffffULL) == (win_mask & 0xffffffffULL) &&
+            (rb[3].mmap & ~0xfffffULL) == k_mmaps[t] && (rb[3].mmap & 3ULL) == 0ULL &&
             ls2f_verify_highmem_windows(rb, 0x90000000ULL, highmem_mb) &&
             ls2f_probe_highmem_multipoint(0x90000000u, highmem_mb))
             return 2u;
