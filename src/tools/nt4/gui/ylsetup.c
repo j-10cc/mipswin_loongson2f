@@ -1746,6 +1746,229 @@ typedef struct {
     BYTE         data[540];
 } YL_REG_TX_SLOT;
 
+/* ZH-REG-01: Safe shared AppInit_DLLs manipulation & ownership-aware restore helpers.
+ * All operations bound strictly to the 540-byte (270 WCHAR incl. NUL) snapshot capacity,
+ * validate REG_SZ type and NUL termination, never truncate/clobber third-party entries,
+ * and on restore only undo YLSHELL.DLL when other software modified AppInit_DLLs. */
+#define YL_APPINIT_MAX_CCH 269u
+
+static BOOL yl_appinit_is_delim(WCHAR ch)
+{
+    return (ch == ' ' || ch == ',' || ch == '\t') ? 1u : 0u;
+}
+
+static BOOL yl_appinit_validate_sz(const BYTE *data, DWORD cb, DWORD *out_len)
+{
+    if (out_len) *out_len = 0u;
+    if ((cb & 1u) != 0u || cb > 540u) return 0u;
+    if (cb == 0u) return 1u;
+    const WCHAR *ws = (const WCHAR *)(const void *)data;
+    DWORD cch = cb >> 1;
+    if (ws[cch - 1u] != 0u) return 0u;
+    DWORD len = 0u;
+    while (len < cch && ws[len] != 0u) ++len;
+    if (len > YL_APPINIT_MAX_CCH) return 0u;
+    if (out_len) *out_len = len;
+    return 1u;
+}
+
+static BOOL yl_appinit_has_token(const WCHAR *s, const WCHAR *tok)
+{
+    if (!s || !tok) return 0u;
+    const WCHAR *p = s;
+    while (*p) {
+        while (*p && yl_appinit_is_delim(*p)) ++p;
+        if (!*p) break;
+        const WCHAR *q = p;
+        while (*q && !yl_appinit_is_delim(*q)) ++q;
+        DWORD tl = (DWORD)(q - p);
+        DWORD k = 0u;
+        BOOL match = 1u;
+        while (tok[k] != 0u) {
+            if (k >= tl) { match = 0u; break; }
+            WCHAR ca = p[k], cb = tok[k];
+            if (ca >= 'A' && ca <= 'Z') ca = (WCHAR)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (WCHAR)(cb + ('a' - 'A'));
+            if (ca != cb) { match = 0u; break; }
+            ++k;
+        }
+        if (match && k == tl) return 1u;
+        p = q;
+    }
+    return 0u;
+}
+
+/* Returns: 0 = error (refuse to truncate/clobber), 1 = already present (no-op), 2 = out_new ready to write */
+static INT yl_appinit_prepare_install(const YL_REG_TX_SLOT *slot, WCHAR *out_new, DWORD out_cap)
+{
+    static const WCHAR k_tok[] = u"YLSHELL.DLL";
+    const DWORD tok_len = 11u;
+    if (!slot || !slot->captured || !out_new || out_cap < 12u) return 0;
+    out_new[0] = 0u;
+
+    if (!slot->existed) {
+        for (DWORD i = 0u; i <= tok_len; ++i) out_new[i] = k_tok[i];
+        return 2;
+    }
+    if (slot->typ != REG_SZ) return 0;
+
+    DWORD orig_len = 0u;
+    if (!yl_appinit_validate_sz(slot->data, slot->cb, &orig_len)) return 0;
+    const WCHAR *orig = (orig_len > 0u) ? (const WCHAR *)(const void *)slot->data : u"";
+
+    if (yl_appinit_has_token(orig, k_tok)) return 1;
+
+    /* Check if orig is empty or delimiter-only */
+    BOOL has_non_delim = 0u;
+    for (DWORD i = 0u; i < orig_len; ++i) {
+        if (!yl_appinit_is_delim(orig[i])) { has_non_delim = 1u; break; }
+    }
+    if (!has_non_delim) {
+        for (DWORD i = 0u; i <= tok_len; ++i) out_new[i] = k_tok[i];
+        return 2;
+    }
+
+    DWORD need_sep = yl_appinit_is_delim(orig[orig_len - 1u]) ? 0u : 1u;
+    DWORD total_len = orig_len + need_sep + tok_len;
+    if (total_len > YL_APPINIT_MAX_CCH || total_len + 1u > out_cap) return 0;
+
+    for (DWORD i = 0u; i < orig_len; ++i) out_new[i] = orig[i];
+    DWORD pos = orig_len;
+    if (need_sep) out_new[pos++] = ' ';
+    for (DWORD i = 0u; i <= tok_len; ++i) out_new[pos + i] = k_tok[i];
+    return 2;
+}
+
+static BOOL yl_appinit_remove_token(const WCHAR *cur, const WCHAR *tok, WCHAR *out, DWORD out_cap, BOOL *out_removed)
+{
+    if (out_removed) *out_removed = 0u;
+    if (!cur || !tok || !out || out_cap == 0u) return 0u;
+    out[0] = 0u;
+
+    DWORD pos = 0u;
+    BOOL removed = 0u;
+    WCHAR pending_sep = 0u;
+    const WCHAR *p = cur;
+    while (*p) {
+        WCHAR lead_sep = 0u;
+        while (*p && yl_appinit_is_delim(*p)) {
+            if (!lead_sep) lead_sep = *p;
+            ++p;
+        }
+        if (!*p) break;
+        const WCHAR *q = p;
+        while (*q && !yl_appinit_is_delim(*q)) ++q;
+        DWORD tl = (DWORD)(q - p);
+        DWORD k = 0u;
+        BOOL match = 1u;
+        while (tok[k] != 0u) {
+            if (k >= tl) { match = 0u; break; }
+            WCHAR ca = p[k], cb = tok[k];
+            if (ca >= 'A' && ca <= 'Z') ca = (WCHAR)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (WCHAR)(cb + ('a' - 'A'));
+            if (ca != cb) { match = 0u; break; }
+            ++k;
+        }
+        if (match && k == tl) {
+            removed = 1u;
+            if (!pending_sep && lead_sep) pending_sep = lead_sep;
+        } else {
+            if (pos > 0u) {
+                WCHAR sep = lead_sep ? lead_sep : (pending_sep ? pending_sep : (WCHAR)' ');
+                if (pos + 1u >= out_cap) return 0u;
+                out[pos++] = sep;
+            }
+            if (pos + tl >= out_cap) return 0u;
+            for (DWORD i = 0u; i < tl; ++i) out[pos++] = p[i];
+            pending_sep = 0u;
+        }
+        p = q;
+    }
+    out[pos] = 0u;
+    if (out_removed) *out_removed = removed;
+    return 1u;
+}
+
+static BOOL yl_reg_apply_restore_appinit(HKEY hk_bk, HKEY hk_win)
+{
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    DWORD existed = 0u, ftyp = 0u, fcb = 4u;
+    LONG qrc = RegQueryValueExW(hk_bk, u"AppInitDlls_Existed", 0, &ftyp, (BYTE *)&existed, &fcb);
+    if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u; /* not backed up */
+    if (qrc != 0 || ftyp != 4u || fcb != 4u) return 0u;
+    if (!hk_win) return 0u;
+
+    /* Check ownership metadata recorded at install time */
+    DWORD added = 0u, atyp = 0u, acb = 4u;
+    LONG arc = RegQueryValueExW(hk_bk, u"AppInitAdded", 0, &atyp, (BYTE *)&added, &acb);
+    BOOL have_meta = (arc == 0 && atyp == 4u && acb == 4u) ? 1u : 0u;
+    if (arc != 0 && arc != 2) return 0u;
+    if (have_meta && added == 0u) return 1u; /* YLSHELL.DLL was pre-existing; leave untouched */
+
+    /* Read live AppInit_DLLs strictly */
+    BYTE live_buf[540];
+    DWORD ltyp = 0u, lcb = sizeof(live_buf);
+    LONG lrc = RegQueryValueExW(hk_win, u"AppInit_DLLs", 0, &ltyp, live_buf, &lcb);
+    if (lrc == 2 /* ERROR_FILE_NOT_FOUND */) return 1u; /* already absent; our token is gone */
+    if (lrc != 0 || ltyp != REG_SZ) return 0u; /* ERROR_MORE_DATA / access error / non-REG_SZ -> preserve backup */
+    DWORD live_len = 0u;
+    if (!yl_appinit_validate_sz(live_buf, lcb, &live_len)) return 0u;
+    const WCHAR *live_sz = (live_len > 0u) ? (const WCHAR *)(const void *)live_buf : u"";
+
+    /* Fast path: if live value matches AppInitWritten verbatim, exact pre-install restore */
+    if (have_meta) {
+        BYTE wr_buf[540];
+        DWORD wtyp = 0u, wcb = sizeof(wr_buf);
+        LONG wrc = RegQueryValueExW(hk_bk, u"AppInitWritten", 0, &wtyp, wr_buf, &wcb);
+        if (wrc == 0 && wtyp == REG_SZ) {
+            DWORD wr_len = 0u;
+            if (yl_appinit_validate_sz(wr_buf, wcb, &wr_len)) {
+                const WCHAR *wr_sz = (wr_len > 0u) ? (const WCHAR *)(const void *)wr_buf : u"";
+                if (wr_len == live_len) {
+                    BOOL same = 1u;
+                    for (DWORD i = 0u; i < live_len; ++i) {
+                        if (wr_sz[i] != live_sz[i]) { same = 0u; break; }
+                    }
+                    if (same) {
+                        return yl_reg_apply_restore_val(hk_bk, u"AppInitDlls", hk_win, u"AppInit_DLLs");
+                    }
+                }
+            }
+        }
+    } else if (yl_weq_ci(live_sz, u"YLSHELL.DLL")) {
+        /* Legacy backup without AppInitAdded/AppInitWritten, untouched single-token value */
+        return yl_reg_apply_restore_val(hk_bk, u"AppInitDlls", hk_win, u"AppInit_DLLs");
+    }
+
+    /* Other software modified AppInit_DLLs after install: surgically remove ONLY YLSHELL.DLL */
+    WCHAR cleaned[270];
+    BOOL removed = 0u;
+    if (!yl_appinit_remove_token(live_sz, u"YLSHELL.DLL", cleaned, 270u, &removed)) return 0u;
+    if (!removed) return 1u; /* YLSHELL.DLL already removed by third party; preserve current value */
+
+    if (cleaned[0] == 0u && existed == 0u) {
+        LONG drc = RegDeleteValueW(hk_win, u"AppInit_DLLs");
+        if (drc != 0 && drc != 2) return 0u;
+        DWORD ctyp = 0u, ccb = 0u;
+        return (RegQueryValueExW(hk_win, u"AppInit_DLLs", 0, &ctyp, 0, &ccb) == 2) ? 1u : 0u;
+    }
+
+    DWORD c_len = 0u;
+    while (cleaned[c_len] != 0u) ++c_len;
+    DWORD c_cb = (c_len + 1u) * 2u;
+    if (RegSetValueExW(hk_win, u"AppInit_DLLs", 0u, REG_SZ, (const BYTE *)cleaned, c_cb) != 0) return 0u;
+
+    BYTE chk[540];
+    DWORD rtyp = 0u, rcb = sizeof(chk);
+    if (RegQueryValueExW(hk_win, u"AppInit_DLLs", 0, &rtyp, chk, &rcb) != 0 ||
+        rtyp != REG_SZ || rcb != c_cb)
+        return 0u;
+    for (DWORD i = 0u; i < c_cb; ++i) {
+        if (chk[i] != ((const BYTE *)cleaned)[i]) return 0u;
+    }
+    return 1u;
+}
+
 static BOOL yl_tx_capture(YL_REG_TX_SLOT *s, HKEY hk, const WCHAR *val_name)
 {
     yl_zero(s, sizeof(*s));
@@ -3047,36 +3270,31 @@ static BOOL step_install_chinese_display(void)
                 if (commit_ok && hk_run_lm) (void)yl_tx_del(&tx[25]);
             }
             if (commit_ok && has_shell_pkg && hk_win) {
-                WCHAR cur_ai[256], new_ai[256];
-                cur_ai[0] = 0u; new_ai[0] = 0u;
-                DWORD at = 0u, acb = sizeof(cur_ai);
-                BOOL has_tok = 0u;
-                if (RegQueryValueExW(hk_win, u"AppInit_DLLs", 0, &at, (BYTE *)cur_ai, &acb) == 0 &&
-                    at == REG_SZ && acb >= 2u && cur_ai[0] != 0u) {
-                    cur_ai[255] = 0u;
-                    const WCHAR *p = cur_ai;
-                    while (*p) {
-                        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
-                        if (!*p) break;
-                        const WCHAR *q = p;
-                        while (*q && *q != ' ' && *q != ',' && *q != '\t') ++q;
-                        WCHAR tok[64];
-                        DWORD tl = (DWORD)(q - p);
-                        if (tl < 63u) {
-                            for (DWORD k = 0u; k < tl; ++k) tok[k] = p[k];
-                            tok[tl] = 0u;
-                            if (yl_weq_ci(tok, u"YLSHELL.DLL")) has_tok = 1u;
-                        }
-                        p = q;
-                    }
-                    yl_wcpy(new_ai, cur_ai, 240u);
-                    if (!has_tok) {
-                        yl_wcat_ascii(new_ai, " YLSHELL.DLL", 256u);
-                    }
+                WCHAR new_ai[270];
+                INT airc = yl_appinit_prepare_install(&tx[27], new_ai, 270u);
+                if (airc == 0) {
+                    commit_ok = 0u; /* refuse to truncate/clobber non-REG_SZ or oversized AppInit_DLLs */
                 } else {
-                    yl_wcpy(new_ai, u"YLSHELL.DLL", 256u);
+                    DWORD ex_added = 0u, ex_atyp = 0u, ex_acb = 4u;
+                    BOOL had_meta = (RegQueryValueExW(hk_bk_m, u"AppInitAdded", 0, &ex_atyp, (BYTE *)&ex_added, &ex_acb) == 0 &&
+                                     ex_atyp == 4u && ex_acb == 4u) ? 1u : 0u;
+                    if (airc == 2) {
+                        if (!yl_tx_set_sz(&tx[27], new_ai)) {
+                            commit_ok = 0u;
+                        } else {
+                            DWORD one = 1u;
+                            if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&one, 4u) != 0 ||
+                                !reg_set_sz(hk_bk_m, u"AppInitWritten", new_ai)) {
+                                commit_ok = 0u;
+                            }
+                        }
+                    } else if (!had_meta) {
+                        DWORD zero = 0u;
+                        if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&zero, 4u) != 0) {
+                            commit_ok = 0u;
+                        }
+                    }
                 }
-                if (!has_tok && !yl_tx_set_sz(&tx[27], new_ai)) commit_ok = 0u;
             }
             if (commit_ok && hk_np) {
                 WCHAR cur_face[64];
@@ -3135,6 +3353,10 @@ static BOOL step_install_chinese_display(void)
             /* Clean ONLY backup markers newly created during this failed run (all touched values confirmed rolled back) */
             for (DWORD i = 0u; i < 17u; ++i) {
                 if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
+            }
+            if (created_m_mask & (1u << 16)) {
+                (void)reg_del_val_ok(hk_bk_m, u"AppInitAdded");
+                (void)reg_del_val_ok(hk_bk_m, u"AppInitWritten");
             }
             for (DWORD i = 0u; i < 10u; ++i) {
                 if (created_u_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_u, k_bk_u_names[i]);
@@ -3563,7 +3785,7 @@ static int yl_restore_zh_locale(void)
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", 0u, KEY_ALL_ACCESS, &hk_lg) != 0 || !hk_lg) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, KEY_ALL_ACCESS, &hk_lc) != 0 || !hk_lc) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, KEY_ALL_ACCESS, &hk_fs) != 0 || !hk_fs) m_ok = 0u;
-        (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", 0u, KEY_ALL_ACCESS, &hk_win);
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", 0u, KEY_ALL_ACCESS, &hk_win) != 0 || !hk_win) m_ok = 0u;
 
         /* Preflight: verify backed-up ACP, OEMCP, and Language\Default targets & their dependent mappings */
         BOOL p_acp = 0u, ex_acp = 0u, p_oem = 0u, ex_oem = 0u, p_ldg = 0u, ex_ldg = 0u;
@@ -3640,7 +3862,7 @@ static int yl_restore_zh_locale(void)
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlSimSun", hk_fnt, u"Yeeloong 8089B SimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlNSimSun", hk_fnt, u"Yeeloong 8089B NSimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontSimSunDlg", hk_fnt, u"SimSun Dlg (TrueType)")) m_ok = 0u;
-            if (m_ok && hk_win && !yl_reg_apply_restore_val(hk_bk_m, u"AppInitDlls", hk_win, u"AppInit_DLLs")) m_ok = 0u;
+            if (m_ok && !yl_reg_apply_restore_appinit(hk_bk_m, hk_win)) m_ok = 0u;
         }
 
         /* Phase 3: Flush entire HKLM group BEFORE consuming backup markers */
@@ -3649,6 +3871,8 @@ static int yl_restore_zh_locale(void)
             for (DWORD i = 0u; i < 17u; ++i) {
                 if (!yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i])) m_ok = 0u;
             }
+            if (!reg_del_val_ok(hk_bk_m, u"AppInitAdded")) m_ok = 0u;
+            if (!reg_del_val_ok(hk_bk_m, u"AppInitWritten")) m_ok = 0u;
             if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
         }
         if (!m_ok) rc = -1;

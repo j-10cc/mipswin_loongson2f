@@ -1478,7 +1478,7 @@ static bool read_pmon_ram(void *context, uint32_t address, uint8_t *bytes, size_
 
 /* Loongson-2F CPU-to-DDR Crossbar address window helpers (PA 0x3FF00000..0x3FF00058).
  * Uses 64-bit XKPHYS uncached (0x9000_0000_0000_0000 | phys_lo) with CP0.Status.KX=1, IE=0
- * and pure 32-bit lw/sw pairs so no 64-bit ld/sd is emitted in O32 code. */
+ * and atomic 64-bit ld/sd (.set mips3; .set gp=64) matching Loongson-2F 64-bit crossbar bus. */
 struct ls2f_xbar_win {
     uint64_t base;
     uint64_t mask;

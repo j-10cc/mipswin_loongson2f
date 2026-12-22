@@ -448,7 +448,7 @@ int main(void) {{
     run_c_gate("gate_sserife_synth", c_code, tmp_dir)
 
 
-def gate_shell32_dbcs_pidl_hook() -> None:
+def gate_shell32_dbcs_pidl_hook(tmp_dir: Path) -> None:
     src = (SRC_DIR / "tools" / "nt4" / "ime" / "ylshell.c").read_text(encoding="utf-8")
     spec = (SRC_DIR / "tools" / "nt4" / "specs" / "ylshell.json").read_text(encoding="utf-8")
     setup = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
@@ -467,10 +467,265 @@ def gate_shell32_dbcs_pidl_hook() -> None:
     for imp in ('"GetModuleHandleW"', '"GetProcAddress"', '"WideCharToMultiByte"'):
         if imp not in spec:
             raise AssertionError(f"ylshell.json missing import: {imp}")
-    for tok in ('u"AppInit_DLLs"', 'u"YLSHELL.DLL"', 'u"AppInitDlls"'):
+    for tok in ('u"AppInit_DLLs"', 'u"YLSHELL.DLL"', 'u"AppInitDlls"', 'u"AppInitAdded"', 'u"AppInitWritten"'):
         if tok not in setup:
             raise AssertionError(f"ylsetup.c missing AppInit_DLLs registration/backup token: {tok}")
     print("  [Gate] Standalone AppInit_DLLs YLSHELL.DLL (KERNEL32-only) & Rollback: PASS")
+
+    # ZH-REG-01 host-side C gate: compile exact production AppInit_DLLs backup/install/restore code
+    a = setup.index("static BOOL yl_reg_backup_val_ex(")
+    b = setup.index("static BOOL yl_tx_set_sz(")
+    prod_code = setup[a:b].replace("extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);", "")
+
+    c_code = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t DWORD;
+typedef uint16_t WCHAR;
+typedef uint8_t  BYTE;
+typedef uint32_t BOOL;
+typedef int32_t  INT;
+typedef int32_t  LONG;
+typedef struct MockKey *HKEY;
+#define REG_SZ 1u
+
+static void yl_zero(void *p, size_t n) {{ memset(p, 0, n); }}
+static void yl_wcpy(WCHAR *d, const WCHAR *s, DWORD cap) {{
+    DWORD i = 0u;
+    while (i + 1u < cap && s[i]) {{ d[i] = s[i]; ++i; }}
+    d[i] = 0u;
+}}
+static void yl_wcat_ascii(WCHAR *d, const char *s, DWORD cap) {{
+    DWORD n = 0u;
+    while (n < cap && d[n]) ++n;
+    while (n + 1u < cap && *s) d[n++] = (WCHAR)(unsigned char)(*s++);
+    d[n] = 0u;
+}}
+static BOOL yl_weq_ci(const WCHAR *a, const WCHAR *b) {{
+    while (*a && *b) {{
+        WCHAR ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0u;
+    }}
+    return (*a == 0u && *b == 0u) ? 1u : 0u;
+}}
+
+typedef struct {{
+    WCHAR name[64];
+    DWORD typ;
+    DWORD cb;
+    BYTE  data[600];
+}} MockVal;
+
+struct MockKey {{
+    MockVal vals[32];
+    DWORD count;
+}};
+
+static MockVal *find_val(HKEY hk, const WCHAR *name) {{
+    if (!hk) return NULL;
+    for (DWORD i = 0u; i < hk->count; ++i) {{
+        if (yl_weq_ci(hk->vals[i].name, name)) return &hk->vals[i];
+    }}
+    return NULL;
+}}
+static LONG RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *rsv, DWORD *typ, BYTE *data, DWORD *cb) {{
+    (void)rsv;
+    MockVal *v = find_val(hk, name);
+    if (!v) return 2;
+    if (typ) *typ = v->typ;
+    if (!data) {{ if (cb) *cb = v->cb; return 0; }}
+    if (!cb || *cb < v->cb) {{ if (cb) *cb = v->cb; return 234; }}
+    memcpy(data, v->data, v->cb);
+    *cb = v->cb;
+    return 0;
+}}
+static LONG RegSetValueExW(HKEY hk, const WCHAR *name, DWORD rsv, DWORD typ, const BYTE *data, DWORD cb) {{
+    (void)rsv;
+    if (!hk || cb > sizeof(hk->vals[0].data)) return 5;
+    MockVal *v = find_val(hk, name);
+    if (!v) {{
+        assert(hk->count < 32u);
+        v = &hk->vals[hk->count++];
+        yl_wcpy(v->name, name, 64u);
+    }}
+    v->typ = typ; v->cb = cb;
+    if (cb) memcpy(v->data, data, cb);
+    return 0;
+}}
+static LONG RegDeleteValueW(HKEY hk, const WCHAR *name) {{
+    if (!hk) return 5;
+    for (DWORD i = 0u; i < hk->count; ++i) {{
+        if (yl_weq_ci(hk->vals[i].name, name)) {{
+            hk->vals[i] = hk->vals[--hk->count];
+            return 0;
+        }}
+    }}
+    return 2;
+}}
+static BOOL reg_del_val_ok(HKEY hk, const WCHAR *name) {{
+    LONG rc = RegDeleteValueW(hk, name);
+    return (rc == 0 || rc == 2) ? 1u : 0u;
+}}
+static BOOL yl_reg_read_sz_checked(HKEY hk, const WCHAR *name, WCHAR *out, DWORD cch_max) {{
+    BYTE buf[540]; DWORD typ = 0u, cb = sizeof(buf);
+    if (RegQueryValueExW(hk, name, 0, &typ, buf, &cb) != 0 || typ != REG_SZ || (cb & 1u) != 0u || cb < 2u) return 0u;
+    DWORD cch = cb >> 1;
+    if (cch > cch_max) return 0u;
+    memcpy(out, buf, cb);
+    return (out[cch - 1u] == 0u) ? 1u : 0u;
+}}
+
+{prod_code}
+
+static void set_wstr(HKEY hk, const WCHAR *name, const WCHAR *val) {{
+    DWORD n = 0u; while (val[n]) ++n;
+    assert(RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, (n + 1u) * 2u) == 0);
+}}
+static void get_wstr(HKEY hk, const WCHAR *name, WCHAR *out, DWORD cap) {{
+    DWORD typ = 0u, cb = cap * 2u;
+    assert(RegQueryValueExW(hk, name, 0, &typ, (BYTE *)out, &cb) == 0 && typ == REG_SZ);
+}}
+static BOOL has_val(HKEY hk, const WCHAR *name) {{ return find_val(hk, name) != NULL; }}
+
+static void make_len_str(WCHAR *buf, DWORD len) {{
+    for (DWORD i = 0u; i < len; ++i) buf[i] = (WCHAR)((i % 10u == 9u && i + 1u < len) ? ' ' : ('A' + (i % 26u)));
+    buf[len] = 0u;
+}}
+
+static BOOL run_install(HKEY hk_bk, HKEY hk_win, WCHAR *out_written) {{
+    BOOL cr = 0u;
+    if (!yl_reg_backup_val_ex(hk_bk, u"AppInitDlls", hk_win, u"AppInit_DLLs", &cr)) return 0u;
+    YL_REG_TX_SLOT slot;
+    if (!yl_tx_capture(&slot, hk_win, u"AppInit_DLLs")) return 0u;
+    WCHAR new_ai[270];
+    INT rc = yl_appinit_prepare_install(&slot, new_ai, 270u);
+    if (rc == 0) return 0u;
+    if (rc == 2) {{
+        set_wstr(hk_win, u"AppInit_DLLs", new_ai);
+        DWORD one = 1u;
+        RegSetValueExW(hk_bk, u"AppInitAdded", 0u, 4u, (const BYTE *)&one, 4u);
+        set_wstr(hk_bk, u"AppInitWritten", new_ai);
+        if (out_written) yl_wcpy(out_written, new_ai, 270u);
+    }} else {{
+        DWORD zero = 0u;
+        if (!has_val(hk_bk, u"AppInitAdded"))
+            RegSetValueExW(hk_bk, u"AppInitAdded", 0u, 4u, (const BYTE *)&zero, 4u);
+    }}
+    return 1u;
+}}
+
+int main(void) {{
+    struct MockKey bk, win;
+    WCHAR got[300], exp[300], orig[300];
+
+    /* 1. Missing value -> install sets YLSHELL.DLL -> restore deletes value */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    assert(run_install(&bk, &win, got));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"YLSHELL.DLL"));
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    assert(!has_val(&win, u"AppInit_DLLs"));
+
+    /* 2. Empty string -> install sets YLSHELL.DLL -> restore restores empty string */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    set_wstr(&win, u"AppInit_DLLs", u"");
+    assert(run_install(&bk, &win, got));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"YLSHELL.DLL"));
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(got[0] == 0u);
+
+    /* 3. Already contains YLSHELL.DLL -> untouched on install & restore */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL YLSHELL.DLL BAR.DLL");
+    assert(run_install(&bk, &win, NULL));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"FOO.DLL YLSHELL.DLL BAR.DLL"));
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"FOO.DLL YLSHELL.DLL BAR.DLL"));
+
+    /* 4. Codex length matrix: 20, 239, 240, 250, 255, 256, 257 must preserve full original + append */
+    const DWORD ok_lens[] = {{ 20u, 239u, 240u, 250u, 255u, 256u, 257u }};
+    for (size_t i = 0; i < sizeof(ok_lens)/sizeof(ok_lens[0]); ++i) {{
+        memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+        make_len_str(orig, ok_lens[i]);
+        set_wstr(&win, u"AppInit_DLLs", orig);
+        assert(run_install(&bk, &win, got));
+        yl_wcpy(exp, orig, 300u); yl_wcat_ascii(exp, " YLSHELL.DLL", 300u);
+        get_wstr(&win, u"AppInit_DLLs", got, 300u);
+        assert(yl_weq_ci(got, exp));
+        assert(yl_reg_apply_restore_appinit(&bk, &win));
+        get_wstr(&win, u"AppInit_DLLs", got, 300u);
+        assert(yl_weq_ci(got, orig));
+    }}
+
+    /* 5. Oversized (258, 269) & non-REG_SZ must FAIL install without touching original */
+    const DWORD big_lens[] = {{ 258u, 269u }};
+    for (size_t i = 0; i < sizeof(big_lens)/sizeof(big_lens[0]); ++i) {{
+        memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+        make_len_str(orig, big_lens[i]);
+        set_wstr(&win, u"AppInit_DLLs", orig);
+        assert(!run_install(&bk, &win, NULL));
+        get_wstr(&win, u"AppInit_DLLs", got, 300u);
+        assert(yl_weq_ci(got, orig));
+    }}
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    DWORD dw = 0x12345678u;
+    RegSetValueExW(&win, u"AppInit_DLLs", 0u, 4u, (const BYTE *)&dw, 4u);
+    assert(!run_install(&bk, &win, NULL));
+    assert(find_val(&win, u"AppInit_DLLs")->typ == 4u);
+
+    /* 6. Post-install third-party append (LATER) & comma-delimited -> restore removes ONLY YLSHELL.DLL */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL");
+    assert(run_install(&bk, &win, got));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL YLSHELL.DLL LATER");
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"FOO.DLL LATER"));
+
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    assert(run_install(&bk, &win, got));
+    set_wstr(&win, u"AppInit_DLLs", u"YLSHELL.DLL,LATER");
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"LATER"));
+
+    /* 7. Post-install third-party already removed YLSHELL.DLL -> preserve remaining third-party entry */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL");
+    assert(run_install(&bk, &win, got));
+    set_wstr(&win, u"AppInit_DLLs", u"LATER");
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"LATER"));
+
+    /* 8. Key unavailable on restore -> fails & preserves backup, then retry succeeds */
+    memset(&bk, 0, sizeof(bk)); memset(&win, 0, sizeof(win));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL");
+    assert(run_install(&bk, &win, got));
+    set_wstr(&win, u"AppInit_DLLs", u"FOO.DLL YLSHELL.DLL LATER");
+    assert(!yl_reg_apply_restore_appinit(&bk, NULL));
+    assert(has_val(&bk, u"AppInitDlls_Existed"));
+    assert(yl_reg_apply_restore_appinit(&bk, &win));
+    get_wstr(&win, u"AppInit_DLLs", got, 300u);
+    assert(yl_weq_ci(got, u"FOO.DLL LATER"));
+    assert(yl_reg_consume_backup_val(&bk, u"AppInitDlls"));
+    assert(!has_val(&bk, u"AppInitDlls_Existed"));
+    (void)yl_reg_peek_backup_sz;
+
+    puts("ZH-REG-01 Shared AppInit_DLLs Install/Restore/Length Matrix: PASS");
+    return 0;
+}}
+"""
+    run_c_gate("gate_zh_reg_01_appinit", c_code, tmp_dir)
 
 
 def main() -> int:
@@ -479,7 +734,7 @@ def main() -> int:
         gate_loongson2f_xbar(tmp)
         gate_fonts_order_tx(tmp)
         gate_sserife_synthesis(tmp)
-        gate_shell32_dbcs_pidl_hook()
+        gate_shell32_dbcs_pidl_hook(tmp)
     return 0
 
 
