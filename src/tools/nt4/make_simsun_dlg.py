@@ -1373,6 +1373,10 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     new_num_sub_13, blob_13 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, sserife_subtables[13])
     new_num_sub_16, blob_16 = build_augmented_strike_blob(num_sub16_orig, blob16_orig, sserife_subtables[16])
 
+    bst_10 = bytearray(bst12_orig)
+    struct.pack_into(">bbBbbbbbbbbb", bst_10, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
+    struct.pack_into(">HHBBBB", bst_10, 40, first_gid, 21983, 10, 10, 1, 1)
+
     bst_11 = bytearray(bst12_orig)
     struct.pack_into(">bbBbbbbbbbbb", bst_11, 16, 11, -2, 12, 1, 0, 0, 0, 0, 10, -2, 0, 0)
     struct.pack_into(">HHBBBB", bst_11, 40, first_gid, 21983, 11, 11, 1, 1)
@@ -1394,6 +1398,7 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     strike_32 = build_ascii_only_strike(32, 29, -8, 37, sserife_subtables[32])
 
     final_strikes: list[tuple[bytearray, int, bytes]] = [
+        (bst_10, new_num_sub_11, blob_11),
         (bst_11, new_num_sub_11, blob_11),
         (bst_12, new_num_sub_12, blob_12),
         (bst_13, new_num_sub_13, blob_13),

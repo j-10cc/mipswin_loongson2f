@@ -391,9 +391,16 @@ int main(void) {{
 def gate_sserife_synthesis(tmp_dir: Path) -> None:
     """Verify yl_patch_simsundlg_from_sserife_buf() patches all 6 strikes atomically and rejects bad FON."""
     src = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
-    for tok in ('u"MS Sans Serif"', 'u"MsSansSerif"', 'u"MS Shell Dlg"', 'u"MS Shell Dlg 2"'):
+    for tok in (
+        'u"MS Sans Serif,0"',
+        'u"SimSun Dlg,134"',
+        'u"MS Sans Serif 8,10,12,14,18,24 (VGA res)"',
+        'u"FontMsSansVga"',
+        'u"MS Shell Dlg"',
+        'u"MS Shell Dlg 2"',
+    ):
         if tok not in src:
-            raise AssertionError(f"ylsetup.c missing FontSubstitutes token: {tok}")
+            raise AssertionError(f"ylsetup.c missing FontSubstitutes/Fonts token: {tok}")
     a = src.index("static WORD yl_fon_le16")
     b = src.index("static BOOL yl_patch_simsundlg_from_sserife(")
     snippet = src[a:b]
