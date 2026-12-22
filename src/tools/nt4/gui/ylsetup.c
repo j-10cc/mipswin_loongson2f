@@ -1990,6 +1990,14 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     return ok;
 }
 
+#define YL_FTX_PREPARING        1u
+#define YL_FTX_READY            2u
+#define YL_FTX_MUTATING         3u
+
+#define YL_PROMOTE_FAILED_DIRTY (-1)
+#define YL_PROMOTE_SKIPPED      0
+#define YL_PROMOTE_OK           1
+
 typedef struct {
     WCHAR name[128];
     BYTE  data[256];
@@ -1997,120 +2005,517 @@ typedef struct {
     DWORD cb;
 } YL_FONT_ENUM_ENT;
 
-/* DLG-01: Promote SimSun (TrueType) to slot #1 and SimSun Dlg (TrueType) to slot #2 in
- * HKLM\...\Fonts enumeration order so Winlogon's first-frame Begin Logon dialog already
- * finds SimSun Dlg loaded on cold boot. Backed up & flushed before rewriting; restores
- * original entries in-place on any error. */
-static BOOL yl_promote_zh_fonts_order(HKEY hk_fnt)
+static BOOL yl_bytes_eq(const BYTE *a, const BYTE *b, DWORD n)
+{
+    for (DWORD i = 0u; i < n; ++i) {
+        if (a[i] != b[i]) return 0u;
+    }
+    return 1u;
+}
+
+static void yl_ftx_item_key(WCHAR out[8], WCHAR prefix, DWORD idx)
+{
+    out[0] = prefix;
+    out[1] = (WCHAR)('0' + ((idx / 100u) % 10u));
+    out[2] = (WCHAR)('0' + ((idx / 10u) % 10u));
+    out[3] = (WCHAR)('0' + (idx % 10u));
+    out[4] = 0u;
+}
+
+static INT yl_find_font_ent_ci(const YL_FONT_ENUM_ENT *ents, DWORD count, const WCHAR *name)
+{
+    for (DWORD i = 0u; i < count; ++i) {
+        if (yl_weq_ci(ents[i].name, name)) return (INT)i;
+    }
+    return -1;
+}
+
+static BOOL yl_enum_font_key_all(HKEY hk, YL_FONT_ENUM_ENT *ents, DWORD cap, DWORD *out_count)
+{
+    extern LONG RegEnumValueW(HKEY hKey, DWORD dwIndex, WCHAR *lpValueName, DWORD *lpcchValueName,
+                              DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData);
+    if (out_count) *out_count = 0u;
+    if (!hk || !ents) return 0u;
+    DWORD count = 0u;
+    for (DWORD idx = 0u; ; ++idx) {
+        WCHAR tmp_name[128];
+        BYTE  tmp_data[256];
+        DWORD nlen = 128u, typ = 0u, dlen = 256u;
+        LONG rc = RegEnumValueW(hk, idx, tmp_name, &nlen, 0, &typ, tmp_data, &dlen);
+        if (rc == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (rc != 0 || count >= cap || nlen >= 128u || dlen > 256u) return 0u;
+        tmp_name[nlen] = 0u;
+        for (DWORD c = 0u; c <= nlen; ++c) ents[count].name[c] = tmp_name[c];
+        for (DWORD b = 0u; b < dlen; ++b) ents[count].data[b] = tmp_data[b];
+        ents[count].typ = typ;
+        ents[count].cb  = dlen;
+        count++;
+    }
+    if (out_count) *out_count = count;
+    return 1u;
+}
+
+static BOOL yl_verify_fonts_exact_order(HKEY hk_fnt, const YL_FONT_ENUM_ENT *expected, DWORD expected_count)
+{
+    YL_FONT_ENUM_ENT *live = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+        0, 256u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!live) return 0u;
+    DWORD live_cnt = 0u;
+    BOOL ok = yl_enum_font_key_all(hk_fnt, live, 256u, &live_cnt);
+    if (ok && live_cnt != expected_count) ok = 0u;
+    for (DWORD i = 0u; ok && i < expected_count; ++i) {
+        if (!yl_weq_ci(live[i].name, expected[i].name) ||
+            live[i].typ != expected[i].typ ||
+            live[i].cb != expected[i].cb ||
+            !yl_bytes_eq(live[i].data, expected[i].data, expected[i].cb)) {
+            ok = 0u;
+        }
+    }
+    VirtualFree(live, 0u, MEM_RELEASE);
+    return ok;
+}
+
+static BOOL yl_clear_key_values_and_flush(HKEY hk)
 {
     extern LONG RegEnumValueW(HKEY hKey, DWORD dwIndex, WCHAR *lpValueName, DWORD *lpcchValueName,
                               DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData);
     extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
-    if (!hk_fnt) return 0u;
+    if (!hk) return 0u;
+    for (DWORD guard = 0u; guard < 1024u; ++guard) {
+        WCHAR nm[128];
+        DWORD nlen = 128u;
+        LONG erc = RegEnumValueW(hk, 0u, nm, &nlen, 0, 0, 0, 0);
+        if (erc == 259 /* ERROR_NO_MORE_ITEMS */) {
+            return (RegFlushKey(HKEY_LOCAL_MACHINE) == 0) ? 1u : 0u;
+        }
+        if (erc != 0 || nlen >= 128u) return 0u;
+        nm[nlen] = 0u;
+        LONG drc = RegDeleteValueW(hk, nm);
+        if (drc != 0 && drc != 2) return 0u;
+    }
+    return 0u;
+}
 
-    YL_FONT_ENUM_ENT *ents = (YL_FONT_ENUM_ENT *)VirtualAlloc(
-        0, 256u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ents) return 0u;
+static BOOL yl_read_ftx_dword(HKEY hk, const WCHAR *name, DWORD *out_val)
+{
+    DWORD val = 0u, typ = 0u, cb = 4u;
+    if (RegQueryValueExW(hk, name, 0, &typ, (BYTE *)&val, &cb) != 0 || typ != REG_DWORD || cb != 4u)
+        return 0u;
+    *out_val = val;
+    return 1u;
+}
+
+static BOOL yl_read_and_verify_ftx_items(HKEY hk_tx, YL_FONT_ENUM_ENT *out_ents, DWORD count,
+                                         const YL_FONT_ENUM_ENT *expect_opt)
+{
+    if (!hk_tx || !out_ents || count == 0u || count > 256u) return 0u;
+    for (DWORD i = 0u; i < count; ++i) {
+        WCHAR kn[8], kt[8], kd[8];
+        yl_ftx_item_key(kn, 'N', i);
+        yl_ftx_item_key(kt, 'T', i);
+        yl_ftx_item_key(kd, 'D', i);
+
+        WCHAR nm_buf[128];
+        DWORD ntyp = 0u, ncb = sizeof(nm_buf);
+        if (RegQueryValueExW(hk_tx, kn, 0, &ntyp, (BYTE *)nm_buf, &ncb) != 0 ||
+            ntyp != REG_SZ || ncb < 4u || (ncb & 1u) != 0u || ncb > sizeof(nm_buf))
+            return 0u;
+        DWORD nwlen = (ncb >> 1) - 1u;
+        if (nm_buf[nwlen] != 0u || nm_buf[0] == 0u) return 0u;
+
+        DWORD vtyp = 0u;
+        if (!yl_read_ftx_dword(hk_tx, kt, &vtyp)) return 0u;
+
+        BYTE dbuf[256];
+        DWORD dtyp = 0u, dcb = sizeof(dbuf);
+        if (RegQueryValueExW(hk_tx, kd, 0, &dtyp, dbuf, &dcb) != 0 || dtyp != vtyp || dcb > 256u)
+            return 0u;
+
+        for (DWORD c = 0u; c <= nwlen; ++c) out_ents[i].name[c] = nm_buf[c];
+        for (DWORD b = 0u; b < dcb; ++b) out_ents[i].data[b] = dbuf[b];
+        out_ents[i].typ = vtyp;
+        out_ents[i].cb  = dcb;
+
+        if (expect_opt) {
+            if (!yl_weq_ci(out_ents[i].name, expect_opt[i].name) ||
+                out_ents[i].typ != expect_opt[i].typ ||
+                out_ents[i].cb != expect_opt[i].cb ||
+                !yl_bytes_eq(out_ents[i].data, expect_opt[i].data, expect_opt[i].cb))
+                return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* DLG-03: Conflict-safe, order-preserving recovery of HKLM\...\Fonts from a snapshot.
+ *   1. Refuses to overwrite any live entry whose type or data differs from the snapshot (user conflict).
+ *   2. Fast-paths without mutating Fonts if all snapshot entries already exist in valid relative order.
+ *   3. Otherwise restores all snapshot entries in exact original order + appends any new extra entries,
+ *      read-back verifies every single entry and relative order, and flushes HKLM. */
+static BOOL yl_apply_snapshot_recovery(HKEY hk_fnt, const YL_FONT_ENUM_ENT *snap, DWORD snap_count)
+{
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    if (!hk_fnt || !snap || snap_count == 0u || snap_count > 256u) return 0u;
+
+    YL_FONT_ENUM_ENT *buf = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+        0, 512u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return 0u;
+    YL_FONT_ENUM_ENT *live   = &buf[0];
+    YL_FONT_ENUM_ENT *merged = &buf[256];
+
+    DWORD live_count = 0u;
+    if (!yl_enum_font_key_all(hk_fnt, live, 256u, &live_count)) {
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return 0u;
+    }
+
+    /* 1. Conflict check: never overwrite an existing entry modified after interruption */
+    DWORD present_count = 0u;
+    for (DWORD i = 0u; i < snap_count; ++i) {
+        INT li = yl_find_font_ent_ci(live, live_count, snap[i].name);
+        if (li >= 0) {
+            if (live[li].typ != snap[i].typ ||
+                live[li].cb != snap[i].cb ||
+                !yl_bytes_eq(live[li].data, snap[i].data, snap[i].cb)) {
+                VirtualFree(buf, 0u, MEM_RELEASE);
+                return 0u;
+            }
+            present_count++;
+        }
+    }
+
+    /* 2. Zero-mutation fast path if all snapshot items are already present in valid relative order
+     *    (either exact snapshot order, or promoted [#1 SimSun, #2 SimSun Dlg, ...rest in snap order]) */
+    if (present_count == snap_count) {
+        BOOL promoted_head = (live_count >= 2u &&
+                              yl_weq_ci(live[0].name, u"SimSun (TrueType)") &&
+                              yl_weq_ci(live[1].name, u"SimSun Dlg (TrueType)")) ? 1u : 0u;
+        BOOL rel_order_ok = 1u;
+        INT prev_si = -1;
+        BOOL seen_extra = 0u;
+        for (DWORD j = 0u; j < live_count; ++j) {
+            if (promoted_head && (j == 0u || j == 1u)) continue;
+            INT si = yl_find_font_ent_ci(snap, snap_count, live[j].name);
+            if (si < 0) {
+                seen_extra = 1u;
+            } else {
+                if (seen_extra || si <= prev_si) { rel_order_ok = 0u; break; }
+                prev_si = si;
+            }
+        }
+        if (rel_order_ok) {
+            BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0) ? 1u : 0u;
+            VirtualFree(buf, 0u, MEM_RELEASE);
+            return fl_ok;
+        }
+    }
+
+    /* 3. Order-preserving reconstruction: exact snapshot order + any newly added live entries */
+    DWORD merged_count = 0u;
+    for (DWORD i = 0u; i < snap_count; ++i) {
+        merged[merged_count++] = snap[i];
+    }
+    for (DWORD j = 0u; j < live_count; ++j) {
+        if (yl_find_font_ent_ci(snap, snap_count, live[j].name) < 0) {
+            if (merged_count >= 256u) {
+                VirtualFree(buf, 0u, MEM_RELEASE);
+                return 0u;
+            }
+            merged[merged_count++] = live[j];
+        }
+    }
+
+    /* 3a. Write missing snapshot items FIRST before deleting anything: if RegSetValueExW is
+     *     currently failing, all surviving live entries in Fonts remain intact! */
+    for (DWORD i = 0u; i < snap_count; ++i) {
+        if (yl_find_font_ent_ci(live, live_count, snap[i].name) < 0) {
+            if (RegSetValueExW(hk_fnt, snap[i].name, 0u, snap[i].typ,
+                               snap[i].data, snap[i].cb) != 0) {
+                VirtualFree(buf, 0u, MEM_RELEASE);
+                return 0u;
+            }
+        }
+    }
+
+    /* 3b. If order already matches merged[], verify & flush without any deletions; otherwise rewrite in exact order */
+    if (yl_verify_fonts_exact_order(hk_fnt, merged, merged_count)) {
+        BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0) ? 1u : 0u;
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return fl_ok;
+    }
+
+    BOOL ok = 1u;
+    for (DWORD i = 0u; i < merged_count; ++i) {
+        LONG drc = RegDeleteValueW(hk_fnt, merged[i].name);
+        if (drc != 0 && drc != 2) { ok = 0u; break; }
+    }
+    for (DWORD i = 0u; ok && i < merged_count; ++i) {
+        if (RegSetValueExW(hk_fnt, merged[i].name, 0u, merged[i].typ,
+                           merged[i].data, merged[i].cb) != 0) {
+            ok = 0u;
+        }
+    }
+    if (ok && !yl_verify_fonts_exact_order(hk_fnt, merged, merged_count)) ok = 0u;
+    if (ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) ok = 0u;
+
+    VirtualFree(buf, 0u, MEM_RELEASE);
+    return ok;
+}
+
+/* DLG-03: Shared Fonts reorder recovery invoked on startup, /recover, /restore-zh, and before promote.
+ * Returns 0 when clean or recovered, -1 when recovery failed/conflicted (preserving snapshot for retry). */
+static int yl_recover_fonts_order_tx(void)
+{
+    extern LONG RegEnumValueW(HKEY hKey, DWORD dwIndex, WCHAR *lpValueName, DWORD *lpcchValueName,
+                              DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData);
+    int rc = 0;
+
+    /* 1. Primary state-machine transaction key: ZhLocaleBackup\FontsOrderTx */
+    HKEY hk_tx = 0;
+    LONG orc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                             u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup\\FontsOrderTx",
+                             0u, KEY_ALL_ACCESS, &hk_tx);
+    if (orc != 0 && orc != 2 /* ERROR_FILE_NOT_FOUND */) {
+        return -1;
+    }
+    if (orc == 0 && hk_tx) {
+        WCHAR probe_nm[128];
+        DWORD probe_len = 128u;
+        LONG erc = RegEnumValueW(hk_tx, 0u, probe_nm, &probe_len, 0, 0, 0, 0);
+        if (erc != 259 /* not empty */) {
+            if (erc != 0) {
+                RegCloseKey(hk_tx);
+                return -1;
+            }
+            DWORD state = 0u, typ = 0u, cb = 4u;
+            LONG sq = RegQueryValueExW(hk_tx, u"State", 0, &typ, (BYTE *)&state, &cb);
+            if (sq == 2 /* State not written yet */ ||
+                (sq == 0 && typ == REG_DWORD && cb == 4u &&
+                 (state == YL_FTX_PREPARING || state == YL_FTX_READY))) {
+                /* Active Fonts table was never mutated: safe to discard incomplete/ready snapshot */
+                if (!yl_clear_key_values_and_flush(hk_tx)) rc = -1;
+            } else if (sq == 0 && typ == REG_DWORD && cb == 4u && state == YL_FTX_MUTATING) {
+                DWORD count = 0u;
+                YL_FONT_ENUM_ENT *snap = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+                    0, 256u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!snap || !yl_read_ftx_dword(hk_tx, u"Count", &count) ||
+                    !yl_read_and_verify_ftx_items(hk_tx, snap, count, 0)) {
+                    rc = -1;
+                } else {
+                    HKEY hk_fnt = 0;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                                      u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+                                      0u, KEY_ALL_ACCESS, &hk_fnt) != 0 || !hk_fnt) {
+                        rc = -1;
+                    } else {
+                        if (!yl_apply_snapshot_recovery(hk_fnt, snap, count)) {
+                            rc = -1;
+                        } else if (!yl_clear_key_values_and_flush(hk_tx)) {
+                            rc = -1;
+                        }
+                        RegCloseKey(hk_fnt);
+                    }
+                }
+                if (snap) VirtualFree(snap, 0u, MEM_RELEASE);
+            } else {
+                /* Corrupt or unrecognized State value: preserve snapshot & report failure */
+                rc = -1;
+            }
+        }
+        RegCloseKey(hk_tx);
+    }
+    if (rc < 0) return -1;
+
+    /* 2. Legacy compatibility: recover any non-empty ZhLocaleBackup\FontsOrderSnapshot key */
+    HKEY hk_leg = 0;
+    LONG lorc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                              u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup\\FontsOrderSnapshot",
+                              0u, KEY_ALL_ACCESS, &hk_leg);
+    if (lorc != 0 && lorc != 2) return -1;
+    if (lorc == 0 && hk_leg) {
+        YL_FONT_ENUM_ENT *lsnap = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+            0, 256u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD lcnt = 0u;
+        if (!lsnap || !yl_enum_font_key_all(hk_leg, lsnap, 256u, &lcnt)) {
+            rc = -1;
+        } else if (lcnt > 0u) {
+            HKEY hk_fnt = 0;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                              u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+                              0u, KEY_ALL_ACCESS, &hk_fnt) != 0 || !hk_fnt) {
+                rc = -1;
+            } else {
+                if (!yl_apply_snapshot_recovery(hk_fnt, lsnap, lcnt)) {
+                    rc = -1;
+                } else if (!yl_clear_key_values_and_flush(hk_leg)) {
+                    rc = -1;
+                }
+                RegCloseKey(hk_fnt);
+            }
+        }
+        if (lsnap) VirtualFree(lsnap, 0u, MEM_RELEASE);
+        RegCloseKey(hk_leg);
+    }
+    return rc;
+}
+
+/* DLG-01 / DLG-03: Crash-safe promotion of SimSun (TrueType) to slot #1 and SimSun Dlg (TrueType)
+ * to slot #2 in HKLM\...\Fonts enumeration order.
+ * Returns:
+ *   YL_PROMOTE_OK (1)           : promoted, read-back verified, flushed, and snapshot cleared
+ *   YL_PROMOTE_SKIPPED (0)      : skipped before mutating Fonts, or cleanly rolled back & verified
+ *   YL_PROMOTE_FAILED_DIRTY (-1): Fonts was mutated and recovery/flush could NOT be confirmed
+ *                                 (snapshot preserved at State=3; caller MUST fail installation) */
+static INT yl_promote_zh_fonts_order(HKEY hk_fnt)
+{
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    if (!hk_fnt) return YL_PROMOTE_SKIPPED;
+
+    /* First resolve any prior unfinished FontsOrderTx; refuse to proceed if still dirty */
+    if (yl_recover_fonts_order_tx() < 0) {
+        return YL_PROMOTE_FAILED_DIRTY;
+    }
+
+    YL_FONT_ENUM_ENT *buf = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+        0, 768u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return YL_PROMOTE_SKIPPED;
+    YL_FONT_ENUM_ENT *ents   = &buf[0];
+    YL_FONT_ENUM_ENT *target = &buf[256];
+    YL_FONT_ENUM_ENT *verify = &buf[512];
 
     DWORD count = 0u;
-    BOOL enum_ok = 1u;
-    for (DWORD idx = 0u; ; ++idx) {
-        if (count >= 256u) { enum_ok = 0u; break; }
-        DWORD nlen = 128u, typ = 0u, dlen = 256u;
-        LONG rc = RegEnumValueW(hk_fnt, idx, ents[count].name, &nlen, 0, &typ, ents[count].data, &dlen);
-        if (rc == 259 /* ERROR_NO_MORE_ITEMS */) break;
-        if (rc != 0) { enum_ok = 0u; break; }
-        ents[count].typ = typ;
-        ents[count].cb = dlen;
-        count++;
-    }
-    if (!enum_ok || count < 2u) {
-        VirtualFree(ents, 0u, MEM_RELEASE);
-        return 0u;
+    if (!yl_enum_font_key_all(hk_fnt, ents, 256u, &count) || count < 2u) {
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return YL_PROMOTE_SKIPPED;
     }
 
     /* Already in desired order (#1 SimSun, #2 SimSun Dlg): idempotent no-op */
     if (yl_weq_ci(ents[0].name, u"SimSun (TrueType)") &&
         yl_weq_ci(ents[1].name, u"SimSun Dlg (TrueType)")) {
-        VirtualFree(ents, 0u, MEM_RELEASE);
-        return 1u;
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return YL_PROMOTE_OK;
     }
 
-    INT idx_s1 = -1, idx_s3 = -1;
-    for (DWORD i = 0u; i < count; ++i) {
-        if (idx_s1 < 0 && yl_weq_ci(ents[i].name, u"SimSun (TrueType)")) idx_s1 = (INT)i;
-        else if (idx_s3 < 0 && yl_weq_ci(ents[i].name, u"SimSun Dlg (TrueType)")) idx_s3 = (INT)i;
-    }
+    INT idx_s1 = yl_find_font_ent_ci(ents, count, u"SimSun (TrueType)");
+    INT idx_s3 = yl_find_font_ent_ci(ents, count, u"SimSun Dlg (TrueType)");
     if (idx_s1 < 0 || idx_s3 < 0) {
-        VirtualFree(ents, 0u, MEM_RELEASE);
-        return 0u;
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return YL_PROMOTE_SKIPPED;
     }
 
-    /* Persist full snapshot under ZhLocaleBackup\FontsOrderSnapshot before mutating Fonts */
-    HKEY hk_snap = 0;
+    /* Build expected target order in memory */
+    DWORD ti = 0u;
+    target[ti++] = ents[idx_s1];
+    target[ti++] = ents[idx_s3];
+    for (DWORD i = 0u; i < count; ++i) {
+        if ((INT)i == idx_s1 || (INT)i == idx_s3) continue;
+        target[ti++] = ents[i];
+    }
+
+    /* Phase A: Write, flush, and read-back verify independent FontsOrderTx snapshot BEFORE mutating Fonts */
+    HKEY hk_tx = 0;
     DWORD disp = 0u;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                        u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup\\FontsOrderSnapshot",
-                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_snap, &disp) != 0 || !hk_snap) {
-        VirtualFree(ents, 0u, MEM_RELEASE);
-        return 0u;
-    }
-    BOOL snap_ok = 1u;
-    for (DWORD i = 0u; i < count; ++i) {
-        if (RegSetValueExW(hk_snap, ents[i].name, 0u, ents[i].typ, ents[i].data, ents[i].cb) != 0) {
-            snap_ok = 0u;
-            break;
-        }
-    }
-    if (snap_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) snap_ok = 0u;
-    if (!snap_ok) {
-        RegCloseKey(hk_snap);
-        VirtualFree(ents, 0u, MEM_RELEASE);
-        return 0u;
+                        u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup\\FontsOrderTx",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_tx, &disp) != 0 || !hk_tx) {
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return YL_PROMOTE_SKIPPED;
     }
 
-    /* Reorder: delete all values, then write #1 SimSun, #2 SimSun Dlg, then all others in original order */
+    BOOL prep_ok = yl_clear_key_values_and_flush(hk_tx);
+    DWORD st_prep = YL_FTX_PREPARING;
+    if (prep_ok && RegSetValueExW(hk_tx, u"State", 0u, REG_DWORD, (const BYTE *)&st_prep, 4u) != 0)
+        prep_ok = 0u;
+    if (prep_ok && RegSetValueExW(hk_tx, u"Count", 0u, REG_DWORD, (const BYTE *)&count, 4u) != 0)
+        prep_ok = 0u;
+    for (DWORD i = 0u; prep_ok && i < count; ++i) {
+        WCHAR kn[8], kt[8], kd[8];
+        yl_ftx_item_key(kn, 'N', i);
+        yl_ftx_item_key(kt, 'T', i);
+        yl_ftx_item_key(kd, 'D', i);
+        DWORD ncb = (yl_wlen(ents[i].name) + 1u) * 2u;
+        if (RegSetValueExW(hk_tx, kn, 0u, REG_SZ, (const BYTE *)ents[i].name, ncb) != 0 ||
+            RegSetValueExW(hk_tx, kt, 0u, REG_DWORD, (const BYTE *)&ents[i].typ, 4u) != 0 ||
+            RegSetValueExW(hk_tx, kd, 0u, ents[i].typ, ents[i].data, ents[i].cb) != 0) {
+            prep_ok = 0u;
+        }
+    }
+    DWORD st_ready = YL_FTX_READY;
+    if (prep_ok && RegSetValueExW(hk_tx, u"State", 0u, REG_DWORD, (const BYTE *)&st_ready, 4u) != 0)
+        prep_ok = 0u;
+    if (prep_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0)
+        prep_ok = 0u;
+
+    /* Read-back verify persisted READY snapshot before transitioning to MUTATING */
+    DWORD rb_state = 0u, rb_count = 0u;
+    if (prep_ok && (!yl_read_ftx_dword(hk_tx, u"State", &rb_state) || rb_state != YL_FTX_READY ||
+                    !yl_read_ftx_dword(hk_tx, u"Count", &rb_count) || rb_count != count ||
+                    !yl_read_and_verify_ftx_items(hk_tx, verify, count, ents))) {
+        prep_ok = 0u;
+    }
+
+    DWORD st_mut = YL_FTX_MUTATING;
+    if (prep_ok && (RegSetValueExW(hk_tx, u"State", 0u, REG_DWORD, (const BYTE *)&st_mut, 4u) != 0 ||
+                    RegFlushKey(HKEY_LOCAL_MACHINE) != 0 ||
+                    !yl_read_ftx_dword(hk_tx, u"State", &rb_state) || rb_state != YL_FTX_MUTATING)) {
+        prep_ok = 0u;
+    }
+
+    if (!prep_ok) {
+        /* Active Fonts table has NOT been touched; discard partial snapshot best-effort and skip */
+        (void)RegSetValueExW(hk_tx, u"State", 0u, REG_DWORD, (const BYTE *)&st_prep, 4u);
+        (void)yl_clear_key_values_and_flush(hk_tx);
+        RegCloseKey(hk_tx);
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        return YL_PROMOTE_SKIPPED;
+    }
+
+    /* Phase B: Active Fonts mutation (State == YL_FTX_MUTATING is persisted on disk) */
     BOOL ok = 1u;
     for (DWORD i = 0u; i < count; ++i) {
         LONG drc = RegDeleteValueW(hk_fnt, ents[i].name);
         if (drc != 0 && drc != 2) { ok = 0u; break; }
     }
-    if (ok) {
-        if (RegSetValueExW(hk_fnt, ents[idx_s1].name, 0u, ents[idx_s1].typ,
-                           ents[idx_s1].data, ents[idx_s1].cb) != 0) ok = 0u;
-    }
-    if (ok) {
-        if (RegSetValueExW(hk_fnt, ents[idx_s3].name, 0u, ents[idx_s3].typ,
-                           ents[idx_s3].data, ents[idx_s3].cb) != 0) ok = 0u;
-    }
     for (DWORD i = 0u; ok && i < count; ++i) {
-        if ((INT)i == idx_s1 || (INT)i == idx_s3) continue;
-        if (RegSetValueExW(hk_fnt, ents[i].name, 0u, ents[i].typ,
-                           ents[i].data, ents[i].cb) != 0) ok = 0u;
+        if (RegSetValueExW(hk_fnt, target[i].name, 0u, target[i].typ,
+                           target[i].data, target[i].cb) != 0) {
+            ok = 0u;
+        }
     }
-    if (!ok) {
-        /* Best-effort immediate restore from in-memory snapshot */
-        for (DWORD i = 0u; i < count; ++i) {
-            (void)RegSetValueExW(hk_fnt, ents[i].name, 0u, ents[i].typ, ents[i].data, ents[i].cb);
+    if (ok && !yl_verify_fonts_exact_order(hk_fnt, target, count)) ok = 0u;
+    if (ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) ok = 0u;
+
+    INT res;
+    if (ok) {
+        if (yl_clear_key_values_and_flush(hk_tx)) {
+            res = YL_PROMOTE_OK;
+        } else {
+            res = YL_PROMOTE_FAILED_DIRTY;
         }
-        (void)RegFlushKey(HKEY_LOCAL_MACHINE);
-    } else if (RegFlushKey(HKEY_LOCAL_MACHINE) == 0) {
-        /* Confirmed flushed: remove temporary snapshot values */
-        for (DWORD i = 0u; i < count; ++i) {
-            (void)RegDeleteValueW(hk_snap, ents[i].name);
+    } else {
+        /* Immediate verified rollback from snapshot; preserve State=3 snapshot if recovery or flush fails */
+        if (yl_apply_snapshot_recovery(hk_fnt, ents, count) &&
+            yl_clear_key_values_and_flush(hk_tx)) {
+            res = YL_PROMOTE_SKIPPED;
+        } else {
+            res = YL_PROMOTE_FAILED_DIRTY;
         }
-        (void)RegFlushKey(HKEY_LOCAL_MACHINE);
     }
 
-    RegCloseKey(hk_snap);
-    VirtualFree(ents, 0u, MEM_RELEASE);
-    return ok;
+    RegCloseKey(hk_tx);
+    VirtualFree(buf, 0u, MEM_RELEASE);
+    return res;
 }
 
 static int yl_restore_zh_locale(void);
 
 static BOOL step_install_chinese_display(void)
 {
+    if (yl_recover_fonts_order_tx() < 0) {
+        g_reg_rollback_failed = 1u;
+        return 0u;
+    }
+
     WCHAR fonts_dir[260], f_simsun[260], f_nsimsun[260], f_simsundlg[260], f_nls[260], f_nls_mac[260], f_prc[260], f_prcp[260];
     build_path2(fonts_dir, g_win_dir, u"Fonts");
     BOOL dir_ok = ensure_dir_w(fonts_dir);
@@ -2387,10 +2792,15 @@ static BOOL step_install_chinese_display(void)
             }
 
             if (commit_ok) {
-                if (i_s3 >= 0) {
-                    (void)yl_promote_zh_fonts_order(hk_fnt);
+                INT prc = (i_s3 >= 0) ? yl_promote_zh_fonts_order(hk_fnt) : YL_PROMOTE_SKIPPED;
+                if (prc == YL_PROMOTE_FAILED_DIRTY) {
+                    /* Active Fonts table was mutated and immediate recovery could NOT be confirmed:
+                     * preserve FontsOrderTx (State=3) AND ZhLocaleBackup/ZhUserBackup, fail install! */
+                    commit_ok = 0u;
+                    g_reg_rollback_failed = 1u;
+                } else {
+                    reg_ok = 1u;
                 }
-                reg_ok = 1u;
             } else {
                 BOOL rb_ok = yl_tx_rollback(tx, 27u);
                 BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0 &&
@@ -2797,6 +3207,12 @@ static BOOL yl_clean_legacy_ylime_run_val(HKEY hk_run, BOOL *out_deleted)
  *   4. Persist via RegFlushKey BEFORE consuming backup markers so failed runs remain bootable & retryable. */
 static int yl_restore_zh_locale(void)
 {
+    /* DLG-03: Recover any interrupted Fonts reorder snapshot FIRST so missing stock or
+     * third-party font entries are restored before our 5 Chinese font entries are removed. */
+    if (yl_recover_fonts_order_tx() < 0) {
+        return -1;
+    }
+
     int rc = 0;
     HKEY hk_bk_m = 0, hk_bk_u = 0;
     LONG morc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup",
@@ -3229,6 +3645,10 @@ static BOOL run_installation_core(BOOL gui_mode)
         old_cur = SetCursor(LoadCursorW(0, IDC_WAIT));
     }
     BOOL all_ok = 1u;
+    if (yl_recover_fonts_order_tx() < 0) {
+        g_reg_rollback_failed = 1u;
+        all_ok = 0u;
+    }
 
     if (g_checked[0]) {
         set_ui_status(u"Installing SM712 16-bit Display Driver (SM712.SYS + SM712FB.DLL)...",
@@ -3297,10 +3717,10 @@ static BOOL run_installation_core(BOOL gui_mode)
         }
     } else if (g_reg_rollback_failed) {
         static const WCHAR k_reg_rb_msg[] =
-            u"Registry auto-rollback was incomplete. Boot-critical NLS mappings and "
-            u"ZhLocaleBackup were preserved. Run 'YLSETUP /restore-zh' to recover.";
-        set_ui_status(u"CRITICAL: Registry rollback incomplete! Active mappings & backup preserved.",
-                      u"System remains bootable. Run 'YLSETUP /restore-zh' to complete restore.", 26u);
+            u"Registry or Fonts table recovery was incomplete. Boot-critical mappings and "
+            u"backups were preserved. Run 'YLSETUP /recover' or 'YLSETUP /restore-zh' to recover.";
+        set_ui_status(u"CRITICAL: Registry/Fonts rollback incomplete! Backups preserved.",
+                      u"Run 'YLSETUP /recover' or 'YLSETUP /restore-zh' to complete recovery.", 26u);
         if (gui_mode) {
             MessageBoxW(g_hwnd, k_reg_rb_msg,
                         u"Yeeloong 8089B Setup - Registry Recovery", MB_OK | MB_ICONWARNING);
@@ -3606,8 +4026,9 @@ static void init_paths(void)
         yl_wcpy(g_win_dir, u"C:\\WINNT", 260u);
 }
 
-static void recover_all_interrupted_targets(void)
+static int recover_all_interrupted_targets(void)
 {
+    int rc = 0;
     static const WCHAR * const rel_targets[] = {
         u"System32\\SM712FB.DLL",
         u"System32\\drivers\\sm712.sys",
@@ -3636,6 +4057,8 @@ static void recover_all_interrupted_targets(void)
         build_path2(p, g_win_dir, rel_targets[i]);
         (void)recover_interrupted_file(p);
     }
+    if (yl_recover_fonts_order_tx() < 0) rc = -1;
+    return rc;
 }
 
 void mainCRTStartup(void)
@@ -3646,10 +4069,11 @@ void mainCRTStartup(void)
     const WCHAR *cmd = GetCommandLineW();
     if (yl_whas_flag_ci(cmd, "apply-fonts"))
         ExitProcess((yl_apply_zh_ui_fonts() < 0) ? 1u : 0u);
-    recover_all_interrupted_targets();
+    int boot_rec_rc = recover_all_interrupted_targets();
     ylpk_init();
 
     if (yl_whas_flag_ci(cmd, "restore-zh")) {
+        if (boot_rec_rc < 0) ExitProcess(1u);
         int r1 = yl_restore_zh_locale();
         int r2 = yl_restore_zh_ui_fonts();
         ExitProcess((r1 < 0 || r2 < 0) ? 1u : 0u);
@@ -3657,7 +4081,7 @@ void mainCRTStartup(void)
     if (yl_whas_flag_ci(cmd, "restore-fonts"))
         ExitProcess((yl_restore_zh_ui_fonts() < 0) ? 1u : 0u);
     if (yl_whas_flag_ci(cmd, "recover"))
-        ExitProcess(0u);
+        ExitProcess((boot_rec_rc < 0) ? 1u : 0u);
     if (yl_whas_flag_ci(cmd, "nozh"))
         g_checked[5] = 0u;
     if (yl_whas_flag_ci(cmd, "only:audio")) {
