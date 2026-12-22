@@ -1751,14 +1751,20 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
     if (w3->mask == 0ULL)
         return true;
-    /* Only permit reprogramming WIN3 if it is already an 8089B 0x80000000 DDR window
-     * (never touch low-RAM, PCI, or unrelated active high-address windows). */
+    /* Only permit reprogramming WIN3 if it is:
+     *  (a) already an 8089B 0x80000000 DDR high-memory window, OR
+     *  (b) the Loongson-2F / Yeeloong 8089B PMON unused 1 MiB placeholder at
+     *      BASE=0xFFF00000, MASK=0x...FFF00000, MMAP=0 (DDR port 0, offset 0).
+     * Never touch low-RAM, PCI, or unrelated active high-address windows. */
     uint64_t inv = 0ULL;
     if (!ls2f_valid_xbar_mask(w3->mask, &inv))
         return false;
-    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
+    if ((w3->base & inv) != 0ULL || (w3->mmap & 3ULL) != 0ULL)
         return false;
-    return (w3->mmap & 3ULL) == 0ULL;
+    if (w3->base == 0x80000000ULL)
+        return true;
+    return (w3->base == 0xfff00000ULL && inv == 0x000fffffULL &&
+            (w3->mmap & ~0xfffffULL) == 0ULL);
 }
 
 static void ls2f_read_all_xbar_wins(struct ls2f_xbar_win wins[4])
@@ -1813,7 +1819,7 @@ static uint32_t ls2f_ensure_highmem_window(uint32_t memsize_mb, uint32_t highmem
     uint64_t win_bytes = 0x20000000ULL; /* 512 MiB min */
     while (win_bytes < total_bytes && win_bytes < 0x80000000ULL)
         win_bytes <<= 1;
-    const uint64_t win_mask = (~(win_bytes - 1ULL)) & 0x000000ffffffffffULL;
+    const uint64_t win_mask = ~(win_bytes - 1ULL);
 
     /* Try DDR MMAP=0x80000000 (Linux mem.c) first, then MMAP=0x00000000 (DDR offset 0). */
     static const uint64_t k_mmaps[2] = { 0x80000000ULL, 0x00000000ULL };
