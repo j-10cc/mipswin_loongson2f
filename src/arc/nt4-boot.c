@@ -1754,8 +1754,8 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
     /* Only permit reprogramming WIN3 if it is:
      *  (a) already an 8089B 0x80000000 DDR high-memory window, OR
      *  (b) the Loongson-2F / Yeeloong 8089B PMON unused 1 MiB reset placeholder at
-     *      BASE=0xFFFFFFFF_FFF00000 (or 0x000000FF_FFF00000 / 0x00000000_FFF00000),
-     *      MASK=0x...FFF00000, MMAP=0 (DDR port 0, offset 0).
+     *      BASE=0xFFFFFFFF_F0000000 (or 0x...FFF00000), MASK=0x...FFF00000,
+     *      MMAP=0 (DDR port 0, offset 0).
      * Never touch low-RAM, PCI, or unrelated active high-address windows. */
     uint64_t inv = 0ULL;
     if (!ls2f_valid_xbar_mask(w3->mask, &inv))
@@ -1766,7 +1766,7 @@ static bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
         return true;
     const uint32_t b_hi = (uint32_t)(w3->base >> 32);
     const uint32_t b_lo = (uint32_t)(w3->base & 0xffffffffULL);
-    return (b_lo == 0xfff00000u &&
+    return ((b_lo == 0xf0000000u || b_lo == 0xfff00000u) &&
             (b_hi == 0xffffffffu || b_hi == 0x000000ffu || b_hi == 0u) &&
             inv == 0x000fffffULL && (w3->mmap & ~0xfffffULL) == 0ULL);
 }

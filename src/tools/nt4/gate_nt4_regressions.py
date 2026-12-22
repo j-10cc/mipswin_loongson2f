@@ -111,7 +111,9 @@ int main(void) {{
     }};
     assert(ls2f_verify_highmem_windows(w64, 0x90000000ULL, 768u));
     assert(ls2f_win3_safe_to_reprogram(&w64[3]));
-    /* Real Yeeloong 8089B PMON unused WIN3 placeholder: BASE=0xFFFFFFFF_FFF00000 / 0x000000FF_FFF00000 / 0xFFF00000 */
+    /* Real Yeeloong 8089B PMON unused WIN3 placeholder: BASE=0xFFFFFFFF_F0000000 (verified on hardware) or 0x...FFF00000 */
+    struct ls2f_xbar_win pmon_unused_w3_hw = {{ 0xfffffffff0000000ULL, 0xfffffffffff00000ULL, 0x00000000ULL }};
+    assert(ls2f_win3_safe_to_reprogram(&pmon_unused_w3_hw));
     struct ls2f_xbar_win pmon_unused_w3_64 = {{ 0xfffffffffff00000ULL, 0xfffffffffff00000ULL, 0x00000000ULL }};
     assert(ls2f_win3_safe_to_reprogram(&pmon_unused_w3_64));
     struct ls2f_xbar_win pmon_unused_w3_40 = {{ 0x000000fffff00000ULL, 0x000000fffff00000ULL, 0x00000000ULL }};
