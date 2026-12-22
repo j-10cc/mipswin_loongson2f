@@ -37,13 +37,13 @@ def run_c_gate(name: str, c_source: str, tmp_dir: Path) -> None:
 
 def gate_loongson2f_xbar(tmp_dir: Path) -> None:
     src = (SRC_DIR / "arc" / "nt4-boot.c").read_text(encoding="utf-8")
-    # Guard against 32-bit lw/sw on 64-bit Loongson-2F crossbar registers (0x3ff00000)
+    # Guard against 32-bit lw/sw (or gas O32 macro expansion of ld/sd without .set gp=64)
     rd_fn = src[src.index("static uint64_t ls2f_read_xbar_u64"):src.index("static void ls2f_write_xbar_u64")]
     wr_fn = src[src.index("static void ls2f_write_xbar_u64"):src.index("static uint32_t ls2f_xkphys_read_u32")]
-    if '"ld     %[lo], 0(%[xk])\\n\\t"' not in rd_fn or "4(%[xk])" in rd_fn:
-        raise AssertionError("ls2f_read_xbar_u64 must use atomic 64-bit ld, not 32-bit lw +4")
-    if '"sd     %[v64], 0(%[xk])\\n\\t"' not in wr_fn or "4(%[xk])" in wr_fn:
-        raise AssertionError("ls2f_write_xbar_u64 must use atomic 64-bit sd, not 32-bit sw +4")
+    if '".set gp=64\\n\\t"' not in rd_fn or '"ld     %[lo], 0(%[xk])\\n\\t"' not in rd_fn or "4(%[xk])" in rd_fn:
+        raise AssertionError("ls2f_read_xbar_u64 must use .set gp=64 + atomic 64-bit ld")
+    if '".set gp=64\\n\\t"' not in wr_fn or '"sd     %[v64], 0(%[xk])\\n\\t"' not in wr_fn or "4(%[xk])" in wr_fn:
+        raise AssertionError("ls2f_write_xbar_u64 must use .set gp=64 + atomic 64-bit sd")
 
     # Guard M0_DIAG_BLOCK HMEM handoff ABI between pmon-m0-diag.h and nt4_ylramd.c
     hdr_path = SRC_DIR / "arc" / "pmon-m0-diag.h"

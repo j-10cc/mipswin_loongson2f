@@ -1491,6 +1491,8 @@ static uint64_t ls2f_read_xbar_u64(uint32_t phys_lo)
     uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u;
     __asm__ volatile(
         ".set push\n\t"
+        ".set mips3\n\t"
+        ".set gp=64\n\t"
         ".set noreorder\n\t"
         ".set noat\n\t"
         "mfc0   %[old], $12\n\t"
@@ -1526,6 +1528,8 @@ static void ls2f_write_xbar_u64(uint32_t phys_lo, uint64_t val)
     uint32_t sr_old = 0u, sr_new = 0u, xk_reg = 0u, tmp = 0u, v64 = 0u;
     __asm__ volatile(
         ".set push\n\t"
+        ".set mips3\n\t"
+        ".set gp=64\n\t"
         ".set noreorder\n\t"
         ".set noat\n\t"
         "mfc0   %[old], $12\n\t"
