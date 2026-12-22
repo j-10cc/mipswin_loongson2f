@@ -310,11 +310,91 @@ int main(void) {{
     put_sz(0, "StockFont_05 (TrueType)", REG_SZ, "STOCK05.TTF");
     assert(yl_recover_fonts_order_tx() == 0);
 
-    printf("FontsOrderTx Crash-Safety & Recovery (DLG-03): PASS\\n");
+    /* DLG-04: Secondary failure while rewriting post-crash added AfterCrash (TrueType)
+     * MUST NOT drop AfterCrash on retry recovery! */
+    seed();
+    orig = g_keys[0];
+    g_fail_del_on_key = 0; g_fail_del_after = 2;
+    g_fail_set_on_key = 0; g_fail_set_after = 0;
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_FAILED_DIRTY);
+    reset_faults();
+    put_sz(0, "AfterCrash (TrueType)", REG_SZ, "AFTERCRASH.TTF");
+    /* Allow 2 missing writes + orig.count rewrites into Fonts, fail ONLY the final AfterCrash write! */
+    g_fail_set_on_key = 0;
+    g_fail_set_after  = 2 + (int)orig.count;
+    assert(yl_recover_fonts_order_tx() == -1);
+    reset_faults();
+    assert(yl_recover_fonts_order_tx() == 0);
+    assert(g_keys[0].count == orig.count + 1u);
+    for (DWORD i = 0; i < orig.count; ++i) assert(yl_weq_ci(g_keys[0].vals[i].name, orig.vals[i].name));
+    WCHAR wac[64]; wfrom_ascii(wac, "AfterCrash (TrueType)");
+    assert(yl_weq_ci(g_keys[0].vals[orig.count].name, wac));
+
+    printf("FontsOrderTx Crash-Safety & Recovery (DLG-03/DLG-04): PASS\\n");
     return 0;
 }}
 """
     run_c_gate("gate_fonts_order_tx", c_code, tmp_dir)
+
+
+def gate_sserife_synthesis(tmp_dir: Path) -> None:
+    """Verify yl_patch_simsundlg_from_sserife_buf() rejects corrupt/wrong FON without modifying TTF."""
+    src = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
+    a = src.index("static WORD yl_fon_le16")
+    b = src.index("static BOOL yl_patch_simsundlg_from_sserife(")
+    snippet = src[a:b]
+
+    # Build fresh SIMSUNDLG.TTF into tmp_dir so we test against the real generated font structure
+    simsun = SRC_DIR / "assets" / "zh-display" / "SIMSUN.TTF"
+    dlg_ttf = tmp_dir / "SIMSUNDLG_GATE.TTF"
+    subprocess.run(
+        [sys.executable, str(SRC_DIR / "tools" / "nt4" / "make_simsun_dlg.py"),
+         "--base", str(simsun), "--out", str(dlg_ttf)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+    c_code = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t  BYTE;
+typedef uint16_t WORD;
+typedef uint32_t DWORD;
+typedef uint32_t BOOL;
+
+{snippet}
+
+int main(void) {{
+    FILE *fp = fopen("{dlg_ttf}", "rb");
+    assert(fp != NULL);
+    fseek(fp, 0, SEEK_END);
+    DWORD tlen = (DWORD)ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    BYTE *ttf = (BYTE *)malloc(tlen);
+    BYTE *orig = (BYTE *)malloc(tlen);
+    assert(ttf && orig && fread(ttf, 1, tlen, fp) == tlen);
+    fclose(fp);
+    memcpy(orig, ttf, tlen);
+    assert(yl_ttf_csum(ttf, tlen) == 0xB1B0AFBAu);
+
+    /* Reject truncated/garbage FON and guarantee ttf stays byte-for-byte untouched */
+    BYTE bad_fon[4096];
+    memset(bad_fon, 0x55, sizeof(bad_fon));
+    bad_fon[0] = 'M'; bad_fon[1] = 'Z';
+    assert(yl_patch_simsundlg_from_sserife_buf(ttf, tlen, bad_fon, sizeof(bad_fon)) == 0u);
+    assert(memcmp(ttf, orig, tlen) == 0);
+
+    free(ttf);
+    free(orig);
+    printf("SimSun Dlg SSERIFE.FON Synthesizer Bounds & Fallback (DLG-05): PASS\\n");
+    return 0;
+}}
+"""
+    run_c_gate("gate_sserife_synth", c_code, tmp_dir)
 
 
 def main() -> int:
@@ -322,6 +402,7 @@ def main() -> int:
         tmp = Path(td)
         gate_loongson2f_xbar(tmp)
         gate_fonts_order_tx(tmp)
+        gate_sserife_synthesis(tmp)
     return 0
 
 

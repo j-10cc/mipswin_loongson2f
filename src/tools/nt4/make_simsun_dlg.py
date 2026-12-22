@@ -1246,17 +1246,26 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     struct.pack_into(">hhhHH", os2, 68, 220, -36, 47, 256, 47)
     tables[b"OS/2"] = bytes(os2)
 
-    # 4. Append clean-room 8pt ASCII EBDT bitmaps to the END of SIMSUN.TTF's EBDT
-    #    (keeping the original 1.84 MB EBDT prefix 100% byte-identical for TTF_PATCH!)
+    # 4. Append clean-room ASCII EBDT bitmaps to the END of SIMSUN.TTF's EBDT
+    #    (keeping the original 1.84 MB EBDT prefix 100% byte-identical for TTF_PATCH!).
+    #    Keep 12x12 and 11x11 ASCII subtables strictly separate, and reserve a fixed
+    #    2048-byte slot at the end of EBDT for 11x11 so YLSETUP.EXE can synthesize
+    #    target-machine SSERIFE.FON 8pt bitmaps in-place with zero file-size change.
     orig_ebdt = tables[b"EBDT"]
-    ascii_ebdt_off = len(orig_ebdt)
     ascii_ebdt_bytes, ascii_rel_offsets = encode_ascii_ebdt_image_fmt1(gid_chars)
-    tables[b"EBDT"] = orig_ebdt + ascii_ebdt_bytes
-    ascii_subtable_bytes = build_index_subtable_fmt1(ascii_ebdt_off, ascii_rel_offsets)
+    assert len(ascii_ebdt_bytes) <= 2048, f"11ppem ASCII EBDT {len(ascii_ebdt_bytes)} > 2048"
+
+    ebdt_12_off = len(orig_ebdt)
+    ebdt_11_off = ebdt_12_off + len(ascii_ebdt_bytes)
+    ebdt_11_slot = ascii_ebdt_bytes + b"\x00" * (2048 - len(ascii_ebdt_bytes))
+    tables[b"EBDT"] = orig_ebdt + ascii_ebdt_bytes + ebdt_11_slot
+
+    ascii_subtable_12 = build_index_subtable_fmt1(ebdt_12_off, ascii_rel_offsets)
+    ascii_subtable_11 = build_index_subtable_fmt1(ebdt_11_off, ascii_rel_offsets)
 
     # 5. Rebuild EBLC:
-    #    - Prepend new Strike 0: 11x11 (8pt) with ASCII subtable + zero-copy 12x12 CJK subtables
-    #    - Augment Strike 1: 12x12 (9pt) with the same ASCII subtable + its original CJK subtables
+    #    - Prepend new Strike 0: 11x11 (8pt) with dedicated 11ppem ASCII subtable + zero-copy 12x12 CJK subtables
+    #    - Augment Strike 1: 12x12 (9pt) with independent 12ppem ASCII subtable + its original CJK subtables
     #    - Keep Strikes 2..4 (14x14, 15x15, 16x16) intact
     orig_eblc = tables[b"EBLC"]
     eblc_ver, orig_num_strikes = struct.unpack_from(">II", orig_eblc, 0)
@@ -1270,7 +1279,9 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
         blob = orig_eblc[idx_off : idx_off + idx_size]
         orig_strikes.append((bst, num_sub, blob))
 
-    def build_augmented_strike_blob(orig_num_sub: int, orig_blob: bytes) -> tuple[int, bytes]:
+    def build_augmented_strike_blob(
+        orig_num_sub: int, orig_blob: bytes, ascii_subtable_bytes: bytes
+    ) -> tuple[int, bytes]:
         """Prepend ASCII (GID 3..97) IndexSubTableArray entry + body to an existing strike."""
         new_num_sub = orig_num_sub + 1
         arr_size = new_num_sub * 8
@@ -1295,9 +1306,10 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
                 bodies += b"\x00" * pad
         return new_num_sub, bytes(arr + bodies)
 
-    # Build 11x11 strike cloned from Strike 0 (12x12) + ASCII subtable
+    # Build 11x11 strike cloned from Strike 0 (12x12) + dedicated 11ppem ASCII subtable
     bst12_orig, num_sub12_orig, blob12_orig = orig_strikes[0]
-    new_num_sub_11, blob_11 = build_augmented_strike_blob(num_sub12_orig, blob12_orig)
+    new_num_sub_11, blob_11 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, ascii_subtable_11)
+    new_num_sub_12, blob_12 = build_augmented_strike_blob(num_sub12_orig, blob12_orig, ascii_subtable_12)
 
     bst_11 = bytearray(bst12_orig)
     # hori SbitLineMetrics: ascender=11, descender=-2, widthMax=12, caretSlopeNum=1, ... maxBeforeBL=10, minAfterBL=-2
@@ -1311,7 +1323,7 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
 
     final_strikes: list[tuple[bytearray, int, bytes]] = [
         (bst_11, new_num_sub_11, blob_11),
-        (bst_12, new_num_sub_11, blob_11),
+        (bst_12, new_num_sub_12, blob_12),
         orig_strikes[1],
         orig_strikes[2],
         orig_strikes[3],
