@@ -32,7 +32,7 @@ description: >-
    - 北桥 PCI 中断极性（`BONITO_INTPOL`）仅在初始化阶段配置一次，运行时严禁动态翻转。
 6. **高位内存（`>256 MiB`）Crossbar 原子 64 位访存与安装目标严格隔离**：
    - **`.set gp=64` 强制单条 `ld`/`sd`**：在 `-march=mips3 -mabi=32` 下 GNU `as` 默认处于 `gp=32`，会将内联汇编 `ld`/`sd` 静默展开为两条 32 位 `lw`/`sw` 寄存器对宏指令（直接破坏 64 位 Crossbar 寄存器高 32 位！）。所有 64 位 XKPHYS MMIO 读写例程必须加 `.set gp=64`（并配合 `CP0 Status.KX=1, IE=0` 与 `sync`），且通过 ELF 反汇编门禁校验 `0` 条 `lw`/`sw`。
-   - **Datasheet §2.1.6 全解码区间零重叠**：配置 `CPU_WIN3`（`0x3FF00018/38/58`）前必须校验低 `256 MiB` 与完整 2 的幂解码区间 `[0x80000000, 0x80000000 + win_bytes)`（含前缀与尾部）对 `WIN0..WIN2` 零冲突；切换时**严禁写 `MASK=0` 中间态**（改停放至 36-bit PA 之外的 `0xFFFFFFF000000000ULL`）；预检失败必须执行 **0 次硬件 MMIO 写入**。
+   - **Datasheet §2.1.6 全解码区间零重叠与 40-bit 真机读回兼容**：配置 `CPU_WIN3`（`0x3FF00018/38/58`）前必须校验低 `256 MiB` 与完整 2 的幂解码区间 `[0x80000000, 0x80000000 + win_bytes)`（含前缀与尾部）对 `WIN0..WIN2` 零冲突；切换时**严禁写 `MASK=0` 中间态**（改停放至 40-bit 合法但位于 36-bit PA 之外的 `0x000000F000000000ULL`）；且因真实龙芯 2F Crossbar 仅实现 40-bit PA（`bits [63:40]` 恒读回为 `0`），掩码校验与读回比对必须兼容 `hi == 0x000000ff / 0xffffffff / 0x00000000`；预检失败必须执行 **0 次硬件 MMIO 写入**。
    - **Mode 2 Setup 严格目标分区判定**：仅在用户选定 Mode 2 安装后才评估 `SystemPartition`，绝不参考任何分区上的 `OSLOADER.EXE`；仅允许唯一合法 23 字节 `NTDEST.TAG` 或严格单分区盘（`part_count == 1`）的 `\SET899\SETUPLDR`，多分区歧义一律中止。
 
 ## 标准适配流程

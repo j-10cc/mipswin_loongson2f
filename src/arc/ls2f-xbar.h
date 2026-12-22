@@ -20,14 +20,32 @@ struct ls2f_xbar_ops {
     bool     (*probe_multipoint)(uint32_t base_lo, uint32_t size_mb);
 };
 
-/* Unreachable 64-bit parking address outside 36-bit MIPS PA space [0, 64 GiB).
- * Used instead of MASK=0 (which per §2.1.6 matches ALL addresses) while transitioning WIN3. */
-#define LS2F_XBAR_PARK_BASE 0xFFFFFFF000000000ULL
-#define LS2F_XBAR_PARK_MASK 0xFFFFFFFFF0000000ULL
+/* Unreachable 40-bit parking address outside 36-bit MIPS PA space [0, 64 GiB).
+ * Loongson-2F Datasheet §2.1.6 crossbar implements 40-bit PA (bits [39:20]; bits [63:40] read as 0
+ * on real silicon). Used instead of MASK=0 (which matches ALL addresses) while transitioning WIN3. */
+#define LS2F_XBAR_PARK_BASE 0x000000F000000000ULL
+#define LS2F_XBAR_PARK_MASK 0x000000FFF0000000ULL
 
 static inline bool ls2f_win_is_unused(const struct ls2f_xbar_win *w)
 {
     return (w->base == 0ULL && w->mask == 0ULL && w->mmap == 0ULL);
+}
+
+/* Validate contiguous 1 MiB..4 GiB crossbar masks across 32-bit, 40-bit (real Loongson-2F silicon,
+ * bits [63:40] == 0 -> hi == 0x000000ff), and 64-bit sign-extended emulator encodings (hi == 0xffffffff). */
+static inline bool ls2f_valid_xbar_mask(uint64_t mask, uint64_t *inv_out)
+{
+    if (mask == 0ULL || (mask & 0xfffffULL) != 0ULL)
+        return false;
+    const uint32_t hi = (uint32_t)(mask >> 32);
+    if (hi != 0xffffffffu && hi != 0x000000ffu && hi != 0x00000000u)
+        return false;
+    const uint32_t lo = (uint32_t)(mask & 0xffffffffULL);
+    const uint32_t inv_lo = ~lo;
+    if ((inv_lo & (inv_lo + 1u)) != 0u)
+        return false;
+    *inv_out = (uint64_t)inv_lo;
+    return true;
 }
 
 /* Strict Loongson-2F Datasheet §2.1.6 single-MiB crossbar resolution:
@@ -54,12 +72,11 @@ static inline bool ls2f_resolve_ddr_1mb(const struct ls2f_xbar_win wins[4],
     if (hits != 1u || hit_w >= 4u)
         return false;
 
-    const uint64_t mask = wins[hit_w].mask;
+    uint64_t inv = 0ULL;
+    if (!ls2f_valid_xbar_mask(wins[hit_w].mask, &inv))
+        return false;
     const uint64_t base = wins[hit_w].base;
     const uint64_t mmap = wins[hit_w].mmap;
-    const uint64_t inv  = ~mask;
-    if (mask == 0ULL || (mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
-        return false;
     if ((base & 0xfffffULL) != 0ULL || (base & inv) != 0ULL)
         return false;
     if ((mmap & 3ULL) != 0ULL)
@@ -117,8 +134,8 @@ static inline bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4
     for (unsigned w = 0u; w < 4u; ++w) {
         if (ls2f_win_is_unused(&wins[w]) || wins[w].mask == 0ULL)
             continue;
-        const uint64_t inv = ~wins[w].mask;
-        if ((inv & (inv + 1ULL)) != 0ULL)
+        uint64_t inv = 0ULL;
+        if (!ls2f_valid_xbar_mask(wins[w].mask, &inv))
             continue;
         const uint64_t w_base  = wins[w].base;
         const uint64_t w_bytes = inv + 1ULL;
@@ -143,10 +160,8 @@ static inline bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
     if (ls2f_win_is_unused(w3))
         return true;
-    if (w3->mask == 0ULL)
-        return false; /* Active MASK=0 slot (non-zero BASE or MMAP): refuse takeover */
-    const uint64_t inv = ~w3->mask;
-    if ((w3->mask & 0xfffffULL) != 0ULL || (inv & (inv + 1ULL)) != 0ULL)
+    uint64_t inv = 0ULL;
+    if (!ls2f_valid_xbar_mask(w3->mask, &inv))
         return false;
     if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
         return false;
@@ -203,7 +218,7 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
     uint64_t win_bytes = 0x20000000ULL; /* 512 MiB min */
     while (win_bytes < total_bytes && win_bytes < 0x80000000ULL)
         win_bytes <<= 1;
-    const uint64_t win_mask = ~(win_bytes - 1ULL);
+    const uint64_t win_mask = (~(win_bytes - 1ULL)) & 0x000000ffffffffffULL;
 
     /* Try DDR MMAP=0x80000000 (Linux mem.c) first, then MMAP=0x00000000 (DDR offset 0).
      * Never write MASK=0 to "disable" WIN3; park at unreachable LS2F_XBAR_PARK_BASE instead.
@@ -234,7 +249,11 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
 
         struct ls2f_xbar_win rb[4];
         ls2f_read_all_xbar_wins_ops(ops, rb);
-        if (rb[3].base == 0x80000000ULL && rb[3].mask == win_mask && rb[3].mmap == k_mmaps[t] &&
+        uint64_t rb_inv = 0ULL;
+        if (rb[3].base == 0x80000000ULL &&
+            ls2f_valid_xbar_mask(rb[3].mask, &rb_inv) &&
+            (rb[3].mask & 0xffffffffULL) == (win_mask & 0xffffffffULL) &&
+            (rb[3].mmap & ~0xfffffULL) == k_mmaps[t] && (rb[3].mmap & 3ULL) == 0ULL &&
             ls2f_verify_full_win_decode(rb, 0x80000000ULL, win_bytes) &&
             ls2f_verify_highmem_windows(rb, 0x90000000ULL, highmem_mb) &&
             ops->probe_multipoint(0x90000000u, highmem_mb))

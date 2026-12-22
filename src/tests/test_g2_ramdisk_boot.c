@@ -275,23 +275,28 @@ static int g_xbar_probe_ok        = 1;
 static int g_xbar_corrupt_restore = 0;
 static int g_xbar_wrote_mask_zero = 0;
 static int g_xbar_write_count     = 0;
+static int g_xbar_truncate_40bit  = 0;
 
 static uint64_t mock_xbar_read(uint32_t pa)
 {
     unsigned idx = (pa & 0x18u) >> 3;
-    if ((pa & 0x60u) == 0x00u) return g_mock_xbar[idx].base;
-    if ((pa & 0x60u) == 0x20u) return g_mock_xbar[idx].mask;
-    return g_mock_xbar[idx].mmap;
+    uint64_t v;
+    if ((pa & 0x60u) == 0x00u) v = g_mock_xbar[idx].base;
+    else if ((pa & 0x60u) == 0x20u) v = g_mock_xbar[idx].mask;
+    else v = g_mock_xbar[idx].mmap;
+    return g_xbar_truncate_40bit ? (v & 0x000000ffffffffffULL) : v;
 }
 
 static void mock_xbar_write(uint32_t pa, uint64_t val)
 {
     ++g_xbar_write_count;
     unsigned idx = (pa & 0x18u) >> 3;
+    if (g_xbar_truncate_40bit)
+        val &= 0x000000ffffffffffULL;
     if ((pa & 0x60u) == 0x20u && val == 0ULL && g_mock_xbar[idx].mask != 0ULL)
         g_xbar_wrote_mask_zero = 1;
     if (g_xbar_corrupt_restore && g_xbar_write_count > 10 && (pa & 0x60u) == 0x20u) {
-        g_mock_xbar[idx].mask = 0xDEADBEEF00000000ULL;
+        g_mock_xbar[idx].mask = 0x000000de00000000ULL;
         return;
     }
     if ((pa & 0x60u) == 0x00u)      g_mock_xbar[idx].base = val;
@@ -668,6 +673,35 @@ int main(void)
     g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 1; g_xbar_write_count = 0;
     CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 3u,
           "R1: rollback readback mismatch returns fatal rc=3");
+
+    /* Real Loongson-2F silicon 40-bit crossbar readback (bits [63:40] == 0) */
+    const struct ls2f_xbar_win pmon_40bit[4] = {
+        { 0x00000000ULL, 0x000000FFF0000000ULL, 0x00000000ULL },
+        { 0x10000000ULL, 0x000000FFF0000000ULL, 0x10000001ULL },
+        { 0ULL, 0ULL, 0ULL },
+        { 0ULL, 0ULL, 0ULL }
+    };
+    g_xbar_truncate_40bit = 1;
+    memcpy(g_mock_xbar, pmon_40bit, sizeof(g_mock_xbar));
+    g_xbar_probe_ok = 1; g_xbar_corrupt_restore = 0; g_xbar_wrote_mask_zero = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u &&
+          g_mock_xbar[3].mask == 0x000000FFC0000000ULL && !g_xbar_wrote_mask_zero,
+          "R1-40b: real Loongson-2F 40-bit MASK/MMAP readback programs WIN3 (rc=2)");
+
+    /* 40-bit PMON-preconfigured WIN3 (with non-port low MMAP attr bits) -> XBAR=OK (rc=1) */
+    g_mock_xbar[3].base = 0x80000000ULL;
+    g_mock_xbar[3].mask = 0x000000FFC0000000ULL;
+    g_mock_xbar[3].mmap = 0x80000010ULL; /* DDR port 0 with reserved/cache attr bit */
+    g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 1u && g_xbar_write_count == 0,
+          "R1-40b: preconfigured 40-bit PMON WIN3 accepted as XBAR=OK (rc=1, 0 writes)");
+
+    /* 40-bit probe failure -> clean rollback -> rc=0 */
+    memcpy(g_mock_xbar, pmon_40bit, sizeof(g_mock_xbar));
+    g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u && ls2f_win_is_unused(&g_mock_xbar[3]),
+          "R1-40b: 40-bit probe failure rolls back WIN3 cleanly -> rc=0");
+    g_xbar_truncate_40bit = 0;
 
     /* === 2. NT351-R2: Pre-Mapped Power-of-2 Anchor + Fine Grid Probe & A25 End-to-End === */
     /* Keep BOTH 5 MiB hole and 6 MiB hole on 128 MiB */
