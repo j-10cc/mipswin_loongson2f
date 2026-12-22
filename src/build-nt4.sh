@@ -334,6 +334,7 @@ PY
 
 ZH_DIR="$SRC_DIR/assets/zh-display"
 INF_DIR="$SRC_DIR/tools/nt4/inf"
+python3 "$SRC_DIR/tools/nt4/gate_nt4_regressions.py"
 python3 "$SRC_DIR/tools/nt4/make_simsun_dlg.py" --base "$ZH_DIR/SIMSUN.TTF" --out "$DIST_TMP/SIMSUNDLG.TTF"
 python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --exe "$DIST_TMP/YLSETUP_RAW.EXE" \

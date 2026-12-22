@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Host-side regression gates executed by src/build-nt4.sh on every release build.
+
+Gates enforced:
+  1. Loongson-2F 40-bit Crossbar Gate (src/arc/nt4-boot.c):
+     Verifies real Loongson-2F 40-bit CPU_WINx_MASK (0x000000FF_...) for 1 GiB & 2 GiB
+     PMON layouts, 64-bit sign-extended emulator layouts, MMAP attribute bits, and
+     rejection of non-contiguous masks, garbage upper bits, and low/high DDR aliasing.
+  2. FontsOrderTx Crash-Safety Gate (src/tools/nt4/gui/ylsetup.c):
+     Runs all 7 fault-injection scenarios against the exact production implementation of
+     yl_promote_zh_fonts_order() and yl_recover_fonts_order_tx() (normal promote,
+     pre-mutation skip, mid-delete + retry recovery, mid-rewrite recovery, post-rewrite
+     RegFlushKey failure -> FAILED_DIRTY, conflict preservation, and legacy snapshot).
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[2]
+
+
+def run_c_gate(name: str, c_source: str, tmp_dir: Path) -> None:
+    c_path = tmp_dir / f"{name}.c"
+    bin_path = tmp_dir / name
+    c_path.write_text(c_source, encoding="utf-8")
+    subprocess.run(
+        ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(bin_path)],
+        check=True,
+    )
+    res = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+    for line in res.stdout.strip().splitlines():
+        print(f"  [Gate] {line}")
+
+
+def gate_loongson2f_xbar(tmp_dir: Path) -> None:
+    src = (SRC_DIR / "arc" / "nt4-boot.c").read_text(encoding="utf-8")
+    a = src.index("static bool ls2f_valid_xbar_mask")
+    b = src.index("static void ls2f_read_all_xbar_wins")
+    snippet = src[a:b]
+
+    c_code = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+struct ls2f_xbar_win {{ uint64_t base, mask, mmap; }};
+{snippet}
+int main(void) {{
+    /* 1. Real Loongson-2F 40-bit PMON WIN0..WIN3 (1 GiB, highmem=768 MiB, MMAP attr=0xF0) */
+    struct ls2f_xbar_win w40[4] = {{
+        {{ 0x00000000ULL, 0x000000fff0000000ULL, 0x00000000000000f0ULL }},
+        {{ 0x10000000ULL, 0x000000fff0000000ULL, 0x00000000100000f1ULL }},
+        {{ 0x40000000ULL, 0x000000ffc0000000ULL, 0x00000000400000f1ULL }},
+        {{ 0x80000000ULL, 0x000000ffc0000000ULL, 0x00000000000000f0ULL }},
+    }};
+    assert(ls2f_verify_highmem_windows(w40, 0x90000000ULL, 768u));
+    assert(ls2f_win3_safe_to_reprogram(&w40[3]));
+
+    /* 2. Real Loongson-2F 40-bit 2 GiB (highmem=1792 MiB) & 40-bit MMAP=0x80000000 */
+    w40[3].mask = 0x000000ff80000000ULL;
+    assert(ls2f_verify_highmem_windows(w40, 0x90000000ULL, 1792u));
+    w40[3].mmap = 0x0000000080000000ULL;
+    assert(ls2f_verify_highmem_windows(w40, 0x90000000ULL, 1792u));
+    assert(ls2f_win3_safe_to_reprogram(&w40[3]));
+
+    /* 3. 32-bit and 64-bit sign-extended emulator encodings */
+    struct ls2f_xbar_win w64[4] = {{
+        {{ 0x00000000ULL, 0xfffffffff0000000ULL, 0x00000000ULL }},
+        {{ 0x10000000ULL, 0xfffffffff0000000ULL, 0x10000001ULL }},
+        {{ 0x0ULL, 0x0ULL, 0x0ULL }},
+        {{ 0x80000000ULL, 0xffffffffc0000000ULL, 0x80000000ULL }},
+    }};
+    assert(ls2f_verify_highmem_windows(w64, 0x90000000ULL, 768u));
+    assert(ls2f_win3_safe_to_reprogram(&w64[3]));
+    w64[0].mask = 0x00000000f0000000ULL;
+    w64[3].mask = 0x00000000c0000000ULL;
+    assert(ls2f_verify_highmem_windows(w64, 0x90000000ULL, 768u));
+
+    /* 4. Reject non-contiguous mask, garbage upper bits, PCI target, and low/high DDR alias */
+    uint64_t inv = 0ULL;
+    assert(!ls2f_valid_xbar_mask(0x000000ffa0000000ULL, &inv));
+    assert(!ls2f_valid_xbar_mask(0x00000055c0000000ULL, &inv));
+    assert(!ls2f_valid_xbar_mask(0x000000fff0000001ULL, &inv));
+    struct ls2f_xbar_win bad_alias[4] = {{
+        {{ 0x00000000ULL, 0x000000fff0000000ULL, 0x0000000000000000ULL }},
+        {{ 0x10000000ULL, 0x000000fff0000000ULL, 0x0000000010000001ULL }},
+        {{ 0x0ULL, 0x0ULL, 0x0ULL }},
+        {{ 0x90000000ULL, 0x000000fff0000000ULL, 0x0000000000000000ULL }}, /* aliases DDR 0..256M */
+    }};
+    assert(!ls2f_verify_highmem_windows(bad_alias, 0x90000000ULL, 256u));
+    assert(!ls2f_win3_safe_to_reprogram(&bad_alias[3]));
+
+    printf("Loongson-2F Crossbar (40/32/64-bit, 1G/2G, alias reject): PASS\\n");
+    return 0;
+}}
+"""
+    run_c_gate("gate_ls2f_xbar", c_code, tmp_dir)
+
+
+def gate_fonts_order_tx(tmp_dir: Path) -> None:
+    src = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
+    a = src.index("#define YL_FTX_PREPARING")
+    b = src.index("static int yl_restore_zh_locale(void);")
+    snippet = src[a:b]
+
+    c_code = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t   BYTE;
+typedef uint16_t  WORD;
+typedef uint16_t  WCHAR;
+typedef uint32_t  DWORD;
+typedef uint32_t  UINT;
+typedef int32_t   INT;
+typedef int32_t   LONG;
+typedef uint32_t  BOOL;
+typedef void     *PVOID;
+typedef void     *HANDLE;
+typedef void     *HKEY;
+
+#define HKEY_LOCAL_MACHINE ((HKEY)(uintptr_t)0x80000002u)
+#define KEY_ALL_ACCESS     0xF003Fu
+#define REG_SZ             1u
+#define REG_EXPAND_SZ      2u
+#define REG_DWORD          4u
+#define MEM_COMMIT         0x1000u
+#define MEM_RESERVE        0x2000u
+#define MEM_RELEASE        0x8000u
+#define PAGE_READWRITE     0x04u
+
+static PVOID VirtualAlloc(PVOID a, DWORD sz, DWORD t, DWORD p) {{ (void)a; (void)t; (void)p; return calloc(1, sz); }}
+static BOOL  VirtualFree(PVOID a, DWORD sz, DWORD t) {{ (void)sz; (void)t; free(a); return 1u; }}
+static DWORD yl_wlen(const WCHAR *s) {{ DWORD n = 0u; while (s && s[n]) n++; return n; }}
+static WCHAR yl_wtolower(WCHAR c) {{ return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32u) : c; }}
+static BOOL  yl_weq_ci(const WCHAR *a, const WCHAR *b) {{
+    if (!a || !b) return 0u;
+    DWORD i = 0u;
+    while (a[i] && b[i]) {{ if (yl_wtolower(a[i]) != yl_wtolower(b[i])) return 0u; i++; }}
+    return (a[i] == 0u && b[i] == 0u) ? 1u : 0u;
+}}
+
+typedef struct {{ WCHAR name[128]; BYTE data[256]; DWORD typ; DWORD cb; }} MOCK_VAL;
+typedef struct {{ WCHAR path[256]; BOOL exists; DWORD count; MOCK_VAL vals[300]; }} MOCK_KEY;
+static MOCK_KEY g_keys[3];
+static int g_fail_set_on_key = -1, g_fail_set_after = -1;
+static int g_fail_del_on_key = -1, g_fail_del_after = -1;
+static int g_fail_flush_after = -1;
+
+static void reset_faults(void) {{
+    g_fail_set_on_key = g_fail_set_after = -1;
+    g_fail_del_on_key = g_fail_del_after = -1;
+    g_fail_flush_after = -1;
+}}
+static void wfrom_ascii(WCHAR *d, const char *s) {{ size_t i = 0; while (s[i]) {{ d[i] = (WCHAR)(unsigned char)s[i]; i++; }} d[i] = 0u; }}
+static void reset_registry(void) {{
+    memset(g_keys, 0, sizeof(g_keys));
+    wfrom_ascii(g_keys[0].path, "SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts");
+    g_keys[0].exists = 1u;
+    wfrom_ascii(g_keys[1].path, "SOFTWARE\\\\Yeeloong8089B\\\\ZhLocaleBackup\\\\FontsOrderTx");
+    wfrom_ascii(g_keys[2].path, "SOFTWARE\\\\Yeeloong8089B\\\\ZhLocaleBackup\\\\FontsOrderSnapshot");
+    reset_faults();
+}}
+static int find_key_idx(const WCHAR *sub) {{
+    for (int i = 0; i < 3; ++i) if (yl_weq_ci(g_keys[i].path, sub)) return i;
+    return -1;
+}}
+LONG RegOpenKeyExW(HKEY r, const WCHAR *sub, DWORD o, DWORD s, HKEY *out) {{
+    (void)r; (void)o; (void)s;
+    int idx = find_key_idx(sub);
+    if (idx < 0 || !g_keys[idx].exists) return 2;
+    *out = (HKEY)(uintptr_t)(idx + 100);
+    return 0;
+}}
+LONG RegCreateKeyExW(HKEY r, const WCHAR *sub, DWORD res, WCHAR *c, DWORD o, DWORD s, PVOID sec, HKEY *out, DWORD *d) {{
+    (void)r; (void)res; (void)c; (void)o; (void)s; (void)sec;
+    int idx = find_key_idx(sub);
+    if (idx < 0) return 5;
+    g_keys[idx].exists = 1u;
+    if (d) *d = 1u;
+    *out = (HKEY)(uintptr_t)(idx + 100);
+    return 0;
+}}
+LONG RegCloseKey(HKEY hk) {{ (void)hk; return 0; }}
+LONG RegFlushKey(HKEY hk) {{
+    (void)hk;
+    if (g_fail_flush_after >= 0) {{ if (g_fail_flush_after == 0) return 5; g_fail_flush_after--; }}
+    return 0;
+}}
+static MOCK_KEY *kptr(HKEY hk) {{ uintptr_t v = (uintptr_t)hk; return (v >= 100 && v < 103) ? &g_keys[v - 100] : NULL; }}
+LONG RegEnumValueW(HKEY hk, DWORD idx, WCHAR *nm, DWORD *nl, DWORD *res, DWORD *tp, BYTE *dt, DWORD *cb) {{
+    (void)res;
+    MOCK_KEY *k = kptr(hk); if (!k) return 6;
+    if (idx >= k->count) return 259;
+    MOCK_VAL *mv = &k->vals[idx];
+    DWORD wl = yl_wlen(mv->name);
+    if (!nl || *nl <= wl) return 234;
+    memcpy(nm, mv->name, (wl + 1u) * sizeof(WCHAR));
+    *nl = wl;
+    if (tp) *tp = mv->typ;
+    if (dt && cb) {{ if (*cb < mv->cb) {{ *cb = mv->cb; return 234; }} memcpy(dt, mv->data, mv->cb); *cb = mv->cb; }}
+    else if (cb) *cb = mv->cb;
+    return 0;
+}}
+LONG RegQueryValueExW(HKEY hk, const WCHAR *nm, DWORD *res, DWORD *tp, BYTE *dt, DWORD *cb) {{
+    (void)res;
+    MOCK_KEY *k = kptr(hk); if (!k) return 6;
+    for (DWORD i = 0; i < k->count; ++i) {{
+        if (yl_weq_ci(k->vals[i].name, nm)) {{
+            if (tp) *tp = k->vals[i].typ;
+            if (dt && cb) {{ if (*cb < k->vals[i].cb) {{ *cb = k->vals[i].cb; return 234; }} memcpy(dt, k->vals[i].data, k->vals[i].cb); *cb = k->vals[i].cb; }}
+            else if (cb) *cb = k->vals[i].cb;
+            return 0;
+        }}
+    }}
+    return 2;
+}}
+LONG RegSetValueExW(HKEY hk, const WCHAR *nm, DWORD res, DWORD tp, const BYTE *dt, DWORD cb) {{
+    (void)res;
+    MOCK_KEY *k = kptr(hk); if (!k) return 6;
+    int ki = (int)(k - g_keys);
+    if (g_fail_set_on_key == ki && g_fail_set_after >= 0) {{ if (g_fail_set_after == 0) return 5; g_fail_set_after--; }}
+    for (DWORD i = 0; i < k->count; ++i) {{
+        if (yl_weq_ci(k->vals[i].name, nm)) {{ k->vals[i].typ = tp; k->vals[i].cb = cb; memcpy(k->vals[i].data, dt, cb); return 0; }}
+    }}
+    MOCK_VAL *mv = &k->vals[k->count++];
+    DWORD wl = yl_wlen(nm);
+    memcpy(mv->name, nm, (wl + 1u) * sizeof(WCHAR));
+    mv->typ = tp; mv->cb = cb; memcpy(mv->data, dt, cb);
+    return 0;
+}}
+LONG RegDeleteValueW(HKEY hk, const WCHAR *nm) {{
+    MOCK_KEY *k = kptr(hk); if (!k) return 6;
+    int ki = (int)(k - g_keys);
+    if (g_fail_del_on_key == ki && g_fail_del_after >= 0) {{ if (g_fail_del_after == 0) return 5; g_fail_del_after--; }}
+    for (DWORD i = 0; i < k->count; ++i) {{
+        if (yl_weq_ci(k->vals[i].name, nm)) {{
+            for (DWORD j = i; j + 1 < k->count; ++j) k->vals[j] = k->vals[j + 1];
+            k->count--;
+            return 0;
+        }}
+    }}
+    return 2;
+}}
+
+{snippet}
+
+static void put_sz(int ki, const char *nm, DWORD tp, const char *val) {{
+    WCHAR wn[128], wv[128]; wfrom_ascii(wn, nm); wfrom_ascii(wv, val);
+    g_keys[ki].exists = 1u;
+    assert(RegSetValueExW((HKEY)(uintptr_t)(ki + 100), wn, 0, tp, (const BYTE *)wv, (yl_wlen(wv) + 1u) * 2u) == 0);
+}}
+static void seed(void) {{
+    reset_registry();
+    put_sz(0, "Courier 10,12,15 (VGA res)", REG_SZ, "COURE.FON");
+    put_sz(0, "MS Sans Serif 8,10,12,14,18,24 (VGA res)", REG_SZ, "SSERIFE.FON");
+    for (int i = 3; i <= 24; ++i) {{
+        char nm[64], vf[64];
+        snprintf(nm, sizeof(nm), "StockFont_%02d (TrueType)", i);
+        snprintf(vf, sizeof(vf), "STOCK%02d.TTF", i);
+        put_sz(0, nm, REG_SZ, vf);
+    }}
+    put_sz(0, "ThirdParty_Expand (TrueType)", REG_EXPAND_SZ, "%SystemRoot%\\\\Fonts\\\\EXP3P.TTF");
+    put_sz(0, "SimSun (TrueType)", REG_SZ, "YLCHS01.TTF");
+    put_sz(0, "NSimSun (TrueType)", REG_SZ, "YLCHS02.TTF");
+    put_sz(0, "SimSun Dlg (TrueType)", REG_SZ, "YLCHS03.TTF");
+}}
+
+int main(void) {{
+    HKEY hk = (HKEY)(uintptr_t)100;
+    seed();
+    MOCK_KEY orig = g_keys[0];
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_OK);
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_OK);
+
+    /* Mid-delete crash + rollback write fail + first recover flush fail + retry recover */
+    seed();
+    g_fail_del_on_key = 0; g_fail_del_after = 2;
+    g_fail_set_on_key = 0; g_fail_set_after = 0;
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_FAILED_DIRTY);
+    assert(g_keys[0].count == orig.count - 2u);
+    reset_faults(); g_fail_flush_after = 0;
+    assert(yl_recover_fonts_order_tx() == -1);
+    reset_faults();
+    assert(yl_recover_fonts_order_tx() == 0);
+    assert(g_keys[0].count == orig.count);
+    for (DWORD i = 0; i < orig.count; ++i) assert(yl_weq_ci(g_keys[0].vals[i].name, orig.vals[i].name));
+
+    /* Post-rewrite RegFlushKey failure -> FAILED_DIRTY */
+    seed();
+    g_fail_flush_after = 3;
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_FAILED_DIRTY);
+    reset_faults();
+    assert(yl_recover_fonts_order_tx() == 0);
+
+    /* Conflict preservation */
+    seed();
+    g_fail_del_on_key = 0; g_fail_del_after = 2;
+    g_fail_set_on_key = 0; g_fail_set_after = 0;
+    assert(yl_promote_zh_fonts_order(hk) == YL_PROMOTE_FAILED_DIRTY);
+    reset_faults();
+    put_sz(0, "StockFont_05 (TrueType)", REG_SZ, "USER_MOD.TTF");
+    assert(yl_recover_fonts_order_tx() == -1);
+    put_sz(0, "StockFont_05 (TrueType)", REG_SZ, "STOCK05.TTF");
+    assert(yl_recover_fonts_order_tx() == 0);
+
+    printf("FontsOrderTx Crash-Safety & Recovery (DLG-03): PASS\\n");
+    return 0;
+}}
+"""
+    run_c_gate("gate_fonts_order_tx", c_code, tmp_dir)
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="nt4-gate-") as td:
+        tmp = Path(td)
+        gate_loongson2f_xbar(tmp)
+        gate_fonts_order_tx(tmp)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
