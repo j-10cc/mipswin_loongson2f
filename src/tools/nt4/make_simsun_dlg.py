@@ -37,7 +37,7 @@ ASCII_ADVANCE_8PT: dict[str, int] = {
     "8": 6, "9": 6, ":": 3, ";": 3, "<": 6, "=": 6, ">": 6, "?": 6,
     "@": 11, "A": 7, "B": 7, "C": 7, "D": 8, "E": 7, "F": 6, "G": 8,
     "H": 8, "I": 3, "J": 5, "K": 7, "L": 6, "M": 9, "N": 8, "O": 8,
-    "P": 7, "Q": 8, "R": 7, "S": 7, "T": 7, "U": 8, "V": 7, "W": 11,
+    "P": 7, "Q": 8, "R": 8, "S": 7, "T": 7, "U": 8, "V": 7, "W": 11,
     "X": 7, "Y": 7, "Z": 7, "[": 3, "\\": 5, "]": 3, "^": 6, "_": 6,
     "`": 3, "a": 6, "b": 6, "c": 6, "d": 6, "e": 6, "f": 3, "g": 6,
     "h": 6, "i": 2, "j": 2, "k": 6, "l": 2, "m": 8, "n": 6, "o": 6,
@@ -498,14 +498,14 @@ GLYPHS_8PT: dict[str, tuple[int, int, list[str]]] = {
         "......#",
     ]),
     "R": (1, 8, [
-        "####.",
-        "#...#",
-        "#...#",
-        "#...#",
-        "####.",
-        "#..#.",
-        "#...#",
-        "#...#",
+        "#####.",
+        "#....#",
+        "#....#",
+        "#####.",
+        "#..#..",
+        "#...#.",
+        "#....#",
+        "#....#",
     ]),
     "S": (0, 8, [
         ".####.",
@@ -1056,6 +1056,132 @@ def build_name_table(orig_name: bytes) -> bytes:
     return bytes(out)
 
 
+def scale_simple_glyph_x(raw_glyph: bytes, adv_fu: int) -> tuple[bytes, int]:
+    """Scale/center a simple TrueType glyph horizontally to match proportional adv_fu.
+
+    Strips original half-width grid-fitting instructions on the ASCII glyph so TrueType
+    hinting at 10pt/12pt/Large Fonts does not pull contours back to 128 FUnits.
+    Returns (encoded_glyph_bytes, new_lsb).
+    """
+    if not raw_glyph:
+        return b"", 0
+    nc, xmin, ymin, xmax, ymax = struct.unpack_from(">hhhhh", raw_glyph, 0)
+    assert nc > 0, f"Expected simple glyph, got numberOfContours={nc}"
+    pos = 10
+    end_pts = struct.unpack_from(f">{nc}H", raw_glyph, pos)
+    pos += 2 * nc
+    num_pts = end_pts[-1] + 1
+    inst_len = struct.unpack_from(">H", raw_glyph, pos)[0]
+    pos += 2 + inst_len
+
+    # Decode flags
+    flags: list[int] = []
+    while len(flags) < num_pts:
+        f = raw_glyph[pos]
+        pos += 1
+        flags.append(f)
+        if f & 0x08:  # REPEAT_FLAG
+            cnt = raw_glyph[pos]
+            pos += 1
+            flags.extend([f] * cnt)
+    assert len(flags) == num_pts
+
+    # Decode X coordinates
+    xs: list[int] = []
+    cur_x = 0
+    for f in flags:
+        if f & 0x02:  # X_SHORT_VECTOR
+            dx = raw_glyph[pos]
+            pos += 1
+            cur_x += dx if (f & 0x10) else -dx
+        elif not (f & 0x10):  # 16-bit signed delta
+            dx = struct.unpack_from(">h", raw_glyph, pos)[0]
+            pos += 2
+            cur_x += dx
+        xs.append(cur_x)
+
+    # Decode Y coordinates
+    ys: list[int] = []
+    cur_y = 0
+    for f in flags:
+        if f & 0x04:  # Y_SHORT_VECTOR
+            dy = raw_glyph[pos]
+            pos += 1
+            cur_y += dy if (f & 0x20) else -dy
+        elif not (f & 0x20):  # 16-bit signed delta
+            dy = struct.unpack_from(">h", raw_glyph, pos)[0]
+            pos += 2
+            cur_y += dy
+        ys.append(cur_y)
+
+    orig_xmin = min(xs)
+    orig_xmax = max(xs)
+    orig_w = orig_xmax - orig_xmin
+    margin = max(4, min(14, int(round(adv_fu * 0.08))))
+    avail_w = max(12, adv_fu - 2 * margin)
+
+    if orig_w > 0:
+        if orig_w > avail_w:
+            scale = avail_w / float(orig_w)
+            target_w = avail_w
+        elif adv_fu >= 140 and orig_w < avail_w * 0.78:
+            # Gently widen wide glyphs (e.g. W, M, m, w, @) without over-stretching
+            scale = min(1.55, (avail_w * 0.88) / float(orig_w))
+            target_w = orig_w * scale
+        else:
+            scale = 1.0
+            target_w = float(orig_w)
+        target_xmin = (adv_fu - target_w) * 0.5
+        new_xs = [int(round(target_xmin + (x - orig_xmin) * scale)) for x in xs]
+    else:
+        new_xs = list(xs)
+
+    new_xmin = min(new_xs)
+    new_xmax = max(new_xs)
+    new_ymin = min(ys)
+    new_ymax = max(ys)
+
+    # Re-encode flags, dx, dy
+    out_flags = bytearray()
+    out_x = bytearray()
+    out_y = bytearray()
+    px = 0
+    py = 0
+    for f, nx, ny in zip(flags, new_xs, ys):
+        nf = f & 0x01  # preserve ON_CURVE_POINT only
+        dx = nx - px
+        dy = ny - py
+        px, py = nx, ny
+
+        if dx == 0:
+            nf |= 0x10
+        elif -255 <= dx <= 255:
+            nf |= 0x02 | (0x10 if dx > 0 else 0)
+            out_x.append(abs(dx))
+        else:
+            out_x += struct.pack(">h", dx)
+
+        if dy == 0:
+            nf |= 0x20
+        elif -255 <= dy <= 255:
+            nf |= 0x04 | (0x20 if dy > 0 else 0)
+            out_y.append(abs(dy))
+        else:
+            out_y += struct.pack(">h", dy)
+
+        out_flags.append(nf)
+
+    out = bytearray()
+    out += struct.pack(">hhhhh", nc, new_xmin, new_ymin, new_xmax, new_ymax)
+    out += struct.pack(f">{nc}H", *end_pts)
+    out += struct.pack(">H", 0)  # instructionLength = 0
+    out += out_flags + out_x + out_y
+    pad = (-len(out)) & 3
+    if pad:
+        out += b"\x00" * pad
+    return bytes(out), new_xmin
+
+
 def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     raw = simsun_path.read_bytes()
     sfnt, tables = parse_ttf(raw)
@@ -1070,16 +1196,40 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     for idx, (gid, _) in enumerate(gid_chars):
         assert gid == first_gid + idx, "ASCII GIDs are not contiguous"
 
-    # 2. Update hmtx for ASCII GIDs (3..97) to proportional MS Sans Serif 8pt widths
+    # 2. Scale ASCII glyf outlines (GID 3..97) & update hmtx + loca consistently
+    #    Keep GID 98..22020 in glyf & loca 100% byte-identical for compact TTF_PATCH!
+    head = tables[b"head"]
+    loca_fmt = struct.unpack_from(">h", head, 50)[0]
+    assert loca_fmt == 1, f"Expected 32-bit loca format, got {loca_fmt}"
+    orig_loca = tables[b"loca"]
+    orig_glyf = tables[b"glyf"]
+    loca_vals = list(struct.unpack(f">{len(orig_loca) // 4}I", orig_loca))
+    cjk_start_off = loca_vals[last_gid + 1]
+
     hhea = bytearray(tables[b"hhea"])
     num_hmetrics = struct.unpack_from(">H", hhea, 34)[0]
     assert last_gid < num_hmetrics
     hmtx = bytearray(tables[b"hmtx"])
+
+    ascii_glyf_prefix = bytearray(orig_glyf[: loca_vals[first_gid]])
+    new_loca_vals = list(loca_vals)
     for gid, ch in gid_chars:
         adv_fu = int(round(ASCII_ADVANCE_8PT[ch] * 256.0 / 11.0))
-        bx = GLYPHS_8PT[ch][0]
-        lsb_fu = int(round(bx * 256.0 / 11.0))
-        struct.pack_into(">Hh", hmtx, gid * 4, adv_fu, lsb_fu)
+        g_raw = orig_glyf[loca_vals[gid] : loca_vals[gid + 1]]
+        new_loca_vals[gid] = len(ascii_glyf_prefix)
+        scaled_g, new_lsb = scale_simple_glyph_x(g_raw, adv_fu)
+        ascii_glyf_prefix += scaled_g
+        struct.pack_into(">Hh", hmtx, gid * 4, adv_fu, new_lsb)
+
+    assert len(ascii_glyf_prefix) <= cjk_start_off, (
+        f"Rebuilt ASCII glyf prefix ({len(ascii_glyf_prefix)}) exceeds CJK start ({cjk_start_off})"
+    )
+    if len(ascii_glyf_prefix) < cjk_start_off:
+        ascii_glyf_prefix += b"\x00" * (cjk_start_off - len(ascii_glyf_prefix))
+    new_loca_vals[last_gid + 1] = cjk_start_off
+
+    tables[b"glyf"] = bytes(ascii_glyf_prefix) + orig_glyf[cjk_start_off:]
+    tables[b"loca"] = struct.pack(f">{len(new_loca_vals)}I", *new_loca_vals)
     tables[b"hmtx"] = bytes(hmtx)
 
     # 3. Update vertical metrics in hhea & OS/2 to match MS Sans Serif 8pt

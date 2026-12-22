@@ -202,7 +202,7 @@ PMON> set ShowBootMenu no
 
 进入 Windows NT 4.0 桌面后，打开 `My Computer`，进入引导分区（或将 `YLSETUP.EXE` 复制到任意目录），直接双击运行 **`YLSETUP.EXE`**。
 
-> `YLSETUP.EXE` 为针对原版英文 NT 4.0 设计的**纯英文界面单文件自解压安装器**（内嵌全部 **27 个**经 CRC32 校验的驱动、工具、简体中文字库/NLS 与原生智能拼音输入法载荷），在尚未安装任何中文字体的全新英文系统上 100% 清晰无乱码。
+> `YLSETUP.EXE` 为针对原版英文 NT 4.0 设计的**纯英文界面单文件自解压安装器**（内嵌全部 **28 个**经 CRC32 校验的驱动、工具、简体中文字库/NLS 与原生智能拼音输入法载荷），在尚未安装任何中文字体的全新英文系统上 100% 清晰无乱码。安装过程中会更新系统驱动与 NT 4.0 字体注册表顺序，**请勿中途断电或强制复位**。
 
 ![逸珑 8089B 驱动与语言安装程序主界面](images/ylsetup-main.png)
 
@@ -213,7 +213,7 @@ PMON> set ShowBootMenu no
 3. **`KB3310B EC Power, Battery, Backlight & Soft-Off`**：安装电源与 EC 管理驱动（电池/温度/风扇监控、背光调节与「Shut Down」自动断电），当场热启动服务。
 4. **`USB 1.1/2.0 Stack (Wheel Mouse, S: Card, U:/V:)`**：安装 NEC + CS5536 EHCI/OHCI 主机栈、原生滚轮键鼠驱动及 `USBMON.EXE` Explorer 动态盘符守护进程。
 5. **`RTL8139 Ethernet & RTL8187B WPA2 Wi-Fi Drivers`**：部署有线与板载无线网卡驱动，并自动生成标准 NCPA 安装目录 `C:\DRV8089\Ethernet` 与 `C:\DRV8089\WiFi`。
-6. **`Simplified Chinese Support (SimSun, CP936 & Pinyin IME)`**（默认勾选；若需保持纯英文区域可取消勾选或在静默安装时附加 `/nozh`）：部署 `SimSun`/`NSimSun` 宋体字库、经结构校验与自愈的 `C_936.NLS`/`C_10008.NLS`/`PRC.NLS`/`PRCP.NLS`、将系统活动代码页与默认区域切换为 `CP936` / `0804` 并配置 `MS Shell Dlg -> SimSun`、桌面/图标/记事本/IE 中文字体（安装前自动备份原注册表值），同时安装并自动启用原生 **智能拼音输入法 (`YLIME.EXE` + `YLIMEHK.DLL`)**。
+6. **`Simplified Chinese Support (SimSun, CP936 & Pinyin IME)`**（默认勾选；若需保持纯英文区域可取消勾选或在静默安装时附加 `/nozh`）：部署 `SimSun`（标题栏/菜单/桌面图标）、`NSimSun`（记事本/控制台等宽）与专用对话框字体 `SimSun Dlg`（对齐原生 `MS Sans Serif 8pt` 英文度量并内嵌 12×12 宋体汉字点阵）以及经结构校验与自愈的 `C_936.NLS`/`C_10008.NLS`/`PRC.NLS`/`PRCP.NLS`，将系统活动代码页与默认区域切换为 `CP936` / `0804`，并将 `MS Shell Dlg` 与 `MS Shell Dlg 2` 映射至 `SimSun Dlg`（安装前自动备份原注册表值并将 `SimSun` 与 `SimSun Dlg` 置顶以保证冷启动登录框首帧正常），同时安装并自动启用原生 **智能拼音输入法 (`YLIME.EXE` + `YLIMEHK.DLL`)**。
 7. **`8089B Control Center & Start Menu Shortcuts`**：安装 `YLPANEL.EXE`，在开始菜单创建 **`Yeeloong 8089B`** 程序组，并将全套命令行工具归档至 `C:\DRV8089\CLI\`。
 8. **`High-Memory RAM Disk Driver (R: >256MB RAM)`**（默认不勾选）：适用于物理内存超过 256 MB 的设备，将超出 256 MB 的高端内存挂载为 `R:` 内存盘。
 

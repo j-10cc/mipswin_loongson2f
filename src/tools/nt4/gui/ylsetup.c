@@ -1990,6 +1990,123 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     return ok;
 }
 
+typedef struct {
+    WCHAR name[128];
+    BYTE  data[256];
+    DWORD typ;
+    DWORD cb;
+} YL_FONT_ENUM_ENT;
+
+/* DLG-01: Promote SimSun (TrueType) to slot #1 and SimSun Dlg (TrueType) to slot #2 in
+ * HKLM\...\Fonts enumeration order so Winlogon's first-frame Begin Logon dialog already
+ * finds SimSun Dlg loaded on cold boot. Backed up & flushed before rewriting; restores
+ * original entries in-place on any error. */
+static BOOL yl_promote_zh_fonts_order(HKEY hk_fnt)
+{
+    extern LONG RegEnumValueW(HKEY hKey, DWORD dwIndex, WCHAR *lpValueName, DWORD *lpcchValueName,
+                              DWORD *lpReserved, DWORD *lpType, BYTE *lpData, DWORD *lpcbData);
+    extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);
+    if (!hk_fnt) return 0u;
+
+    YL_FONT_ENUM_ENT *ents = (YL_FONT_ENUM_ENT *)VirtualAlloc(
+        0, 256u * sizeof(YL_FONT_ENUM_ENT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ents) return 0u;
+
+    DWORD count = 0u;
+    BOOL enum_ok = 1u;
+    for (DWORD idx = 0u; ; ++idx) {
+        if (count >= 256u) { enum_ok = 0u; break; }
+        DWORD nlen = 128u, typ = 0u, dlen = 256u;
+        LONG rc = RegEnumValueW(hk_fnt, idx, ents[count].name, &nlen, 0, &typ, ents[count].data, &dlen);
+        if (rc == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (rc != 0) { enum_ok = 0u; break; }
+        ents[count].typ = typ;
+        ents[count].cb = dlen;
+        count++;
+    }
+    if (!enum_ok || count < 2u) {
+        VirtualFree(ents, 0u, MEM_RELEASE);
+        return 0u;
+    }
+
+    /* Already in desired order (#1 SimSun, #2 SimSun Dlg): idempotent no-op */
+    if (yl_weq_ci(ents[0].name, u"SimSun (TrueType)") &&
+        yl_weq_ci(ents[1].name, u"SimSun Dlg (TrueType)")) {
+        VirtualFree(ents, 0u, MEM_RELEASE);
+        return 1u;
+    }
+
+    INT idx_s1 = -1, idx_s3 = -1;
+    for (DWORD i = 0u; i < count; ++i) {
+        if (idx_s1 < 0 && yl_weq_ci(ents[i].name, u"SimSun (TrueType)")) idx_s1 = (INT)i;
+        else if (idx_s3 < 0 && yl_weq_ci(ents[i].name, u"SimSun Dlg (TrueType)")) idx_s3 = (INT)i;
+    }
+    if (idx_s1 < 0 || idx_s3 < 0) {
+        VirtualFree(ents, 0u, MEM_RELEASE);
+        return 0u;
+    }
+
+    /* Persist full snapshot under ZhLocaleBackup\FontsOrderSnapshot before mutating Fonts */
+    HKEY hk_snap = 0;
+    DWORD disp = 0u;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        u"SOFTWARE\\Yeeloong8089B\\ZhLocaleBackup\\FontsOrderSnapshot",
+                        0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_snap, &disp) != 0 || !hk_snap) {
+        VirtualFree(ents, 0u, MEM_RELEASE);
+        return 0u;
+    }
+    BOOL snap_ok = 1u;
+    for (DWORD i = 0u; i < count; ++i) {
+        if (RegSetValueExW(hk_snap, ents[i].name, 0u, ents[i].typ, ents[i].data, ents[i].cb) != 0) {
+            snap_ok = 0u;
+            break;
+        }
+    }
+    if (snap_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) snap_ok = 0u;
+    if (!snap_ok) {
+        RegCloseKey(hk_snap);
+        VirtualFree(ents, 0u, MEM_RELEASE);
+        return 0u;
+    }
+
+    /* Reorder: delete all values, then write #1 SimSun, #2 SimSun Dlg, then all others in original order */
+    BOOL ok = 1u;
+    for (DWORD i = 0u; i < count; ++i) {
+        LONG drc = RegDeleteValueW(hk_fnt, ents[i].name);
+        if (drc != 0 && drc != 2) { ok = 0u; break; }
+    }
+    if (ok) {
+        if (RegSetValueExW(hk_fnt, ents[idx_s1].name, 0u, ents[idx_s1].typ,
+                           ents[idx_s1].data, ents[idx_s1].cb) != 0) ok = 0u;
+    }
+    if (ok) {
+        if (RegSetValueExW(hk_fnt, ents[idx_s3].name, 0u, ents[idx_s3].typ,
+                           ents[idx_s3].data, ents[idx_s3].cb) != 0) ok = 0u;
+    }
+    for (DWORD i = 0u; ok && i < count; ++i) {
+        if ((INT)i == idx_s1 || (INT)i == idx_s3) continue;
+        if (RegSetValueExW(hk_fnt, ents[i].name, 0u, ents[i].typ,
+                           ents[i].data, ents[i].cb) != 0) ok = 0u;
+    }
+    if (!ok) {
+        /* Best-effort immediate restore from in-memory snapshot */
+        for (DWORD i = 0u; i < count; ++i) {
+            (void)RegSetValueExW(hk_fnt, ents[i].name, 0u, ents[i].typ, ents[i].data, ents[i].cb);
+        }
+        (void)RegFlushKey(HKEY_LOCAL_MACHINE);
+    } else if (RegFlushKey(HKEY_LOCAL_MACHINE) == 0) {
+        /* Confirmed flushed: remove temporary snapshot values */
+        for (DWORD i = 0u; i < count; ++i) {
+            (void)RegDeleteValueW(hk_snap, ents[i].name);
+        }
+        (void)RegFlushKey(HKEY_LOCAL_MACHINE);
+    }
+
+    RegCloseKey(hk_snap);
+    VirtualFree(ents, 0u, MEM_RELEASE);
+    return ok;
+}
+
 static int yl_restore_zh_locale(void);
 
 static BOOL step_install_chinese_display(void)
@@ -2270,6 +2387,9 @@ static BOOL step_install_chinese_display(void)
             }
 
             if (commit_ok) {
+                if (i_s3 >= 0) {
+                    (void)yl_promote_zh_fonts_order(hk_fnt);
+                }
                 reg_ok = 1u;
             } else {
                 BOOL rb_ok = yl_tx_rollback(tx, 27u);
@@ -3137,7 +3257,7 @@ static BOOL run_installation_core(BOOL gui_mode)
     }
     if (g_checked[5]) {
         set_ui_status(u"Installing Simplified Chinese Display Support (SimSun + CP936)...",
-                      u"Extracting SimSun/NSimSun TrueType fonts and c_936.nls...", 21u);
+                      u"Updating Fonts table & CP936 - DO NOT power off...", 21u);
         if (!step_install_chinese_display()) all_ok = 0u;
     }
     if (g_checked[6]) {
@@ -3439,6 +3559,12 @@ static LONG setup_wnd_proc(HWND hwnd, UINT msg, UINT wp, LONG lp)
             return 0;
         }
         if (id == ID_BTN_INSTALL) {
+            if (MessageBoxW(hwnd,
+                    u"Installation will update system drivers and the Windows NT 4.0 Fonts registry table.\r\n\r\n"
+                    u"Please DO NOT power off or reset your computer until installation finishes.\r\n\r\n"
+                    u"Continue?",
+                    u"Yeeloong 8089B Setup", 0x00000021u /* MB_OKCANCEL | MB_ICONQUESTION */) != 1 /* IDOK */)
+                return 0;
             run_installation_core(1u);
             return 0;
         }

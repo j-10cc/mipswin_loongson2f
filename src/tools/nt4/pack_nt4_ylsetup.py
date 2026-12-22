@@ -251,6 +251,19 @@ def build_ttf_patch(base_ttf: bytes, target_ttf: bytes) -> bytes:
             common = min(l1, l2)
             if common > 0 and base_ttf[o1 : o1 + common] == target_ttf[o2 : o2 + common]:
                 spans.append((o2, o2 + common, o1))
+            elif l1 == l2 and l1 >= 4096:
+                # Copy large shared tail (e.g. CJK glyf/loca suffix when only ASCII prefix changed)
+                b1 = base_ttf[o1 : o1 + l1]
+                b2 = target_ttf[o2 : o2 + l2]
+                lo, hi = 0, l1
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if b1[mid:] == b2[mid:]:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                if l1 - lo >= 4096:
+                    spans.append((o2 + lo, o2 + l2, o1 + lo))
     spans.sort()
 
     ops = bytearray()

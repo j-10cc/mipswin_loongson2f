@@ -9,7 +9,7 @@
   - HAL8089B.DLL  逸珑 8089B 平台基础 HAL（从原版光盘全新安装时拷入第 1 分区 MIPS\）
   - SM712.SYS     SM712 视频微端口驱动（全新安装时拷入第 1 分区 MIPS\）
   - SM712FB.DLL   SM712 影子帧缓冲 GDI 驱动（全新安装时拷入第 1 分区 MIPS\）
-  - YLSETUP.EXE   单文件自解压纯英文图形安装程序（内嵌 27 项驱动、控制中心、简体中文显示包与智能拼音输入法）
+  - YLSETUP.EXE   单文件自解压纯英文图形安装程序（内嵌 28 项驱动、控制中心、简体中文显示包与智能拼音输入法）
   - DESKTEXT.EXE  Explorer 桌面图标文字背景透明切换小工具（双击切换透明/恢复，支持 /on 参数）
   - README.txt    本离线使用说明（完整图文教程见仓库 docs/USER_MANUAL.md）
   - SHA256SUMS    发布文件 SHA-256 校验清单
@@ -32,7 +32,7 @@
 
 三、一键安装全套驱动、简体中文支持与智能拼音输入法
 1. 进入 Windows NT 4.0 桌面后，直接双击运行单文件 YLSETUP.EXE（界面全程纯英文，原版英文系统下
-   零乱码），默认勾选前 7 项组件（第 8 项按需勾选）并点击「Install Selected」：
+   零乱码；安装期间会更新驱动与字体表，请勿中途断电），默认勾选前 7 项组件（第 8 项按需勾选）并点击「Install Selected」：
      [1] SM712 Display Driver (1024x600 High Color, 60Hz)
      [2] CS5536 AC'97 Full-Duplex Audio, Mixer & GM MIDI（当场热启动并启用托盘小喇叭）
      [3] KB3310B EC Power, Battery, Backlight & Soft-Off（当场热启动）

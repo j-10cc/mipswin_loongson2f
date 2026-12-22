@@ -124,6 +124,7 @@
       "RegCloseKey",
       "RegCreateKeyExW",
       "RegDeleteValueW",
+      "RegEnumValueW",
       "RegFlushKey",
       "RegOpenKeyExW",
       "RegQueryValueExW",
