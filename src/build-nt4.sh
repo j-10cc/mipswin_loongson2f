@@ -53,6 +53,8 @@ build_inner() {
         --subsystem 2 --entry mainCRTStartup --base 0x00400000
     $py --source "$work/tools/nt4/ime/ylimehk.c"     --output-dir "$out/ylimehk"  --output-name YLIMEHK.DLL  --spec "$sp/ylimehk.json" \
         --subsystem 2 --entry DllMain --base 0x10000000 --dll --exports YlImeInstallHook,YlImeRemoveHook,YlImeCommitWide
+    $py --source "$work/tools/nt4/ime/ylshell.c"     --output-dir "$out/ylshell"  --output-name YLSHELL.DLL  --spec "$sp/ylshell.json" \
+        --subsystem 2 --entry DllMain --base 0x10040000 --dll
     $py --source "$work/tools/nt4/ime/ylime.c"       --output-dir "$out/ylime"    --output-name YLIME.EXE    --spec "$sp/ylime.json" \
         --subsystem 2 --entry mainCRTStartup --base 0x00400000
 
@@ -140,6 +142,7 @@ targets = [
     ("ylpanel",  "YLPANEL.EXE",  True),
     ("desktext", "DESKTEXT.EXE", True),
     ("ylimehk",  "YLIMEHK.DLL",  True),
+    ("ylshell",  "YLSHELL.DLL",  True),
     ("ylime",    "YLIME.EXE",    True),
 ]
 for subdir, fname, strict_ops in targets:
@@ -261,6 +264,7 @@ PY
     cp "$out/ylpanel/YLPANEL.EXE"                "$work/dist-nt4/YLPANEL.EXE"
     cp "$out/desktext/DESKTEXT.EXE"              "$work/dist-nt4/DESKTEXT.EXE"
     cp "$out/ylimehk/YLIMEHK.DLL"                "$work/dist-nt4/YLIMEHK.DLL"
+    cp "$out/ylshell/YLSHELL.DLL"                "$work/dist-nt4/YLSHELL.DLL"
     cp "$out/ylime/YLIME.EXE"                    "$work/dist-nt4/YLIME.EXE"
 }
 
@@ -366,7 +370,8 @@ python3 "$SRC_DIR/tools/nt4/pack_nt4_ylsetup.py" pack \
     --add "PRC.NLS=$ZH_DIR/PRC.NLS" \
     --add "PRCP.NLS=$ZH_DIR/PRCP.NLS" \
     --add "YLIME.EXE=$DIST_TMP/YLIME.EXE" \
-    --add "YLIMEHK.DLL=$DIST_TMP/YLIMEHK.DLL"
+    --add "YLIMEHK.DLL=$DIST_TMP/YLIMEHK.DLL" \
+    --add "YLSHELL.DLL=$DIST_TMP/YLSHELL.DLL"
 
 (
     cd "$REL"

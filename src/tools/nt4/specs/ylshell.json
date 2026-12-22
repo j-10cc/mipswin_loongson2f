@@ -1,0 +1,11 @@
+[
+  [
+    "KERNEL32.dll",
+    "../tools/nt4/refs/kernel32_ref.dll",
+    [
+      "GetModuleHandleW",
+      "GetProcAddress",
+      "WideCharToMultiByte"
+    ]
+  ]
+]

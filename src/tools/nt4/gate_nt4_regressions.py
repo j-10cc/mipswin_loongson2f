@@ -449,8 +449,9 @@ int main(void) {{
 
 
 def gate_shell32_dbcs_pidl_hook() -> None:
-    src = (SRC_DIR / "tools" / "nt4" / "ime" / "ylimehk.c").read_text(encoding="utf-8")
-    spec = (SRC_DIR / "tools" / "nt4" / "specs" / "ylimehk.json").read_text(encoding="utf-8")
+    src = (SRC_DIR / "tools" / "nt4" / "ime" / "ylshell.c").read_text(encoding="utf-8")
+    spec = (SRC_DIR / "tools" / "nt4" / "specs" / "ylshell.json").read_text(encoding="utf-8")
+    setup = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
     for req in (
         "yl_shell32_wctomb",
         "yl_find_shell32_wctomb_slot",
@@ -460,11 +461,16 @@ def gate_shell32_dbcs_pidl_hook() -> None:
         "__builtin_return_address(0)",
     ):
         if req not in src:
-            raise AssertionError(f"ylimehk.c missing SHELL32 DBCS PIDL fix token: {req}")
-    for imp in ('"GetModuleHandleW"', '"GetProcAddress"'):
+            raise AssertionError(f"ylshell.c missing SHELL32 DBCS PIDL fix token: {req}")
+    if "USER32" in spec or "GDI32" in spec:
+        raise AssertionError("ylshell.json (AppInit_DLLs) MUST ONLY import from KERNEL32.dll")
+    for imp in ('"GetModuleHandleW"', '"GetProcAddress"', '"WideCharToMultiByte"'):
         if imp not in spec:
-            raise AssertionError(f"ylimehk.json missing import: {imp}")
-    print("  [Gate] SHELL32 DBCS PIDL Runtime IAT Fix & Clean Restore: PASS")
+            raise AssertionError(f"ylshell.json missing import: {imp}")
+    for tok in ('u"AppInit_DLLs"', 'u"YLSHELL.DLL"', 'u"AppInitDlls"'):
+        if tok not in setup:
+            raise AssertionError(f"ylsetup.c missing AppInit_DLLs registration/backup token: {tok}")
+    print("  [Gate] Standalone AppInit_DLLs YLSHELL.DLL (KERNEL32-only) & Rollback: PASS")
 
 
 def main() -> int:

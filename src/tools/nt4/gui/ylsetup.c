@@ -1857,7 +1857,10 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
     HKEY hk_lg  = slots[8].hk;
     HKEY hk_fs  = slots[13].hk;
 
-    /* Phase 1a: User-scoped & Run slots (25..15) */
+    /* Phase 1a: User-scoped & Run slots (25..15) + AppInit_DLLs (27) */
+    if (count > 27u && slots[27].touched) {
+        if (!yl_tx_rollback_slot(&slots[27])) ok = 0u;
+    }
     for (DWORD rev = 26u; rev > 15u; --rev) {
         if (!yl_tx_rollback_slot(&slots[rev - 1u])) ok = 0u;
     }
@@ -2873,10 +2876,11 @@ static BOOL step_install_chinese_display(void)
         }
     }
 
-    /* Stage 1c: Extract & verify YLIME binaries ONLY (defer HKCU\Run write until Stage 3 commit!) */
+    /* Stage 1c: Extract & verify YLIME + standalone YLSHELL.DLL (AppInit_DLLs) binaries */
     BOOL has_ime_pkg = (find_pkg_entry("YLIME.EXE") >= 0 && find_pkg_entry("YLIMEHK.DLL") >= 0) ? 1u : 0u;
+    BOOL has_shell_pkg = (find_pkg_entry("YLSHELL.DLL") >= 0) ? 1u : 0u;
     BOOL ime_files_ok = 1u;
-    WCHAR d_ime_exe[260], d_ime_dll[260], d_ime_quoted[268];
+    WCHAR d_ime_exe[260], d_ime_dll[260], d_shell_dll[260], d_ime_quoted[268];
     d_ime_quoted[0] = 0u;
     if (has_ime_pkg) {
         build_path2(d_ime_exe, g_win_dir, u"System32\\YLIME.EXE");
@@ -2889,18 +2893,22 @@ static BOOL step_install_chinese_display(void)
             yl_wcat_ascii(d_ime_quoted, "\"", 268u);
         }
     }
+    if (has_shell_pkg) {
+        build_path2(d_shell_dll, g_win_dir, u"System32\\YLSHELL.DLL");
+        if (!extract_pkg_file("YLSHELL.DLL", d_shell_dll) || !file_nonempty_w(d_shell_dll)) ime_files_ok = 0u;
+    }
 
-    /* Gate ALL registry mutations behind complete, verified font + NLS + IME file payloads */
+    /* Gate ALL registry mutations behind complete, verified font + NLS + IME + YLSHELL file payloads */
     if (!ok_s1 || !ok_s2 || !ok_s3 || !ok_nls || !ok_extra_nls || !ok_lintl || !ime_files_ok) {
         return 0u;
     }
 
-    static const WCHAR * const k_bk_m_names[16] = {
+    static const WCHAR * const k_bk_m_names[17] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
         u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
-        u"FontSimSunDlg"
+        u"FontSimSunDlg", u"AppInitDlls"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -2916,7 +2924,7 @@ static BOOL step_install_chinese_display(void)
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_bk_m, &disp_bk) == 0 && hk_bk_m &&
         RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\ZhUserBackup",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_bk_u, &disp_bk) == 0 && hk_bk_u) {
-        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_cu_int = 0, hk_fs = 0;
+        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_cu_int = 0, hk_fs = 0, hk_win = 0;
         HKEY hk_np = 0, hk_con = 0, hk_ie = 0, hk_run_cu = 0, hk_run_lm = 0;
         BOOL prep_ok = 1u;
 
@@ -2926,6 +2934,7 @@ static BOOL step_install_chinese_display(void)
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_lc, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Control Panel\\International", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_cu_int, &disp) != 0) prep_ok = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_fs, &disp) != 0) prep_ok = 0u;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_win, &disp) != 0) prep_ok = 0u;
         if (has_ime_pkg) {
             if (RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_run_cu, &disp) != 0) prep_ok = 0u;
             (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0u, KEY_ALL_ACCESS, &hk_run_lm);
@@ -2934,30 +2943,30 @@ static BOOL step_install_chinese_display(void)
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Console", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_con, &disp);
         (void)RegCreateKeyExW(HKEY_CURRENT_USER, u"Software\\Microsoft\\Internet Explorer\\International\\936", 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk_ie, &disp);
 
-        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 27u * sizeof(YL_REG_TX_SLOT),
+        YL_REG_TX_SLOT *tx = (YL_REG_TX_SLOT *)VirtualAlloc(0, 28u * sizeof(YL_REG_TX_SLOT),
                                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!tx) prep_ok = 0u;
 
         /* Stage 2: Backup ALL machine & user values + capture pre-run transaction snapshots */
         if (prep_ok) {
-            HKEY m_src_hks[16] = {
+            HKEY m_src_hks[17] = {
                 hk_fnt, hk_fnt, hk_fnt, hk_fnt,
                 hk_cp, hk_cp, hk_cp, hk_cp,
                 hk_lg, hk_lg, hk_lg,
                 hk_lc, hk_lc, hk_fs, hk_fs,
-                hk_fnt
+                hk_fnt, hk_win
             };
-            static const WCHAR * const k_m_src_vals[16] = {
+            static const WCHAR * const k_m_src_vals[17] = {
                 u"SimSun (TrueType)", u"NSimSun (TrueType)",
                 u"Yeeloong 8089B SimSun (TrueType)", u"Yeeloong 8089B NSimSun (TrueType)",
                 u"936", u"10008", u"ACP", u"OEMCP",
                 u"0804", u"1004", u"Default",
                 u"00000804", u"00001004", u"MS Shell Dlg", u"MS Shell Dlg 2",
-                u"SimSun Dlg (TrueType)"
+                u"SimSun Dlg (TrueType)", u"AppInit_DLLs"
             };
-            for (DWORD i = 0u; i < 16u; ++i) {
+            for (DWORD i = 0u; i < 17u; ++i) {
                 BOOL cr = 0u;
-                DWORD slot_idx = (i == 15u) ? 26u : i;
+                DWORD slot_idx = (i == 15u) ? 26u : ((i == 16u) ? 27u : i);
                 if (!yl_reg_backup_val_ex(hk_bk_m, k_bk_m_names[i], m_src_hks[i], k_m_src_vals[i], &cr)) {
                     prep_ok = 0u;
                     break;
@@ -3037,6 +3046,38 @@ static BOOL step_install_chinese_display(void)
                 if (!yl_tx_set_sz(&tx[24], d_ime_quoted)) commit_ok = 0u;
                 if (commit_ok && hk_run_lm) (void)yl_tx_del(&tx[25]);
             }
+            if (commit_ok && has_shell_pkg && hk_win) {
+                WCHAR cur_ai[256], new_ai[256];
+                cur_ai[0] = 0u; new_ai[0] = 0u;
+                DWORD at = 0u, acb = sizeof(cur_ai);
+                BOOL has_tok = 0u;
+                if (RegQueryValueExW(hk_win, u"AppInit_DLLs", 0, &at, (BYTE *)cur_ai, &acb) == 0 &&
+                    at == REG_SZ && acb >= 2u && cur_ai[0] != 0u) {
+                    cur_ai[255] = 0u;
+                    const WCHAR *p = cur_ai;
+                    while (*p) {
+                        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
+                        if (!*p) break;
+                        const WCHAR *q = p;
+                        while (*q && *q != ' ' && *q != ',' && *q != '\t') ++q;
+                        WCHAR tok[64];
+                        DWORD tl = (DWORD)(q - p);
+                        if (tl < 63u) {
+                            for (DWORD k = 0u; k < tl; ++k) tok[k] = p[k];
+                            tok[tl] = 0u;
+                            if (yl_weq_ci(tok, u"YLSHELL.DLL")) has_tok = 1u;
+                        }
+                        p = q;
+                    }
+                    yl_wcpy(new_ai, cur_ai, 240u);
+                    if (!has_tok) {
+                        yl_wcat_ascii(new_ai, " YLSHELL.DLL", 256u);
+                    }
+                } else {
+                    yl_wcpy(new_ai, u"YLSHELL.DLL", 256u);
+                }
+                if (!has_tok && !yl_tx_set_sz(&tx[27], new_ai)) commit_ok = 0u;
+            }
             if (commit_ok && hk_np) {
                 WCHAR cur_face[64];
                 DWORD ftyp = 0u, fcb = sizeof(cur_face);
@@ -3076,7 +3117,7 @@ static BOOL step_install_chinese_display(void)
                     reg_ok = 1u;
                 }
             } else {
-                BOOL rb_ok = yl_tx_rollback(tx, 27u);
+                BOOL rb_ok = yl_tx_rollback(tx, 28u);
                 BOOL fl_ok = (RegFlushKey(HKEY_LOCAL_MACHINE) == 0 &&
                               RegFlushKey(HKEY_CURRENT_USER) == 0) ? 1u : 0u;
                 if (rb_ok && fl_ok) {
@@ -3092,7 +3133,7 @@ static BOOL step_install_chinese_display(void)
 
         if (!reg_ok && clean_new_backups) {
             /* Clean ONLY backup markers newly created during this failed run (all touched values confirmed rolled back) */
-            for (DWORD i = 0u; i < 16u; ++i) {
+            for (DWORD i = 0u; i < 17u; ++i) {
                 if (created_m_mask & (1u << i)) (void)yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i]);
             }
             for (DWORD i = 0u; i < 10u; ++i) {
@@ -3109,6 +3150,7 @@ static BOOL step_install_chinese_display(void)
         if (hk_lc) RegCloseKey(hk_lc);
         if (hk_cu_int) RegCloseKey(hk_cu_int);
         if (hk_fs) RegCloseKey(hk_fs);
+        if (hk_win) RegCloseKey(hk_win);
         if (hk_np) RegCloseKey(hk_np);
         if (hk_con) RegCloseKey(hk_con);
         if (hk_ie) RegCloseKey(hk_ie);
@@ -3501,12 +3543,12 @@ static int yl_restore_zh_locale(void)
         return -1;
     }
 
-    static const WCHAR * const k_bk_m_names[16] = {
+    static const WCHAR * const k_bk_m_names[17] = {
         u"FontSimSun", u"FontNSimSun", u"FontYlSimSun", u"FontYlNSimSun",
         u"CP936", u"CP10008", u"ACP", u"OEMCP",
         u"Lang0804", u"Lang1004", u"LangDefault",
         u"Loc0804", u"Loc1004", u"MsShellDlg", u"MsShellDlg2",
-        u"FontSimSunDlg"
+        u"FontSimSunDlg", u"AppInitDlls"
     };
     static const WCHAR * const k_bk_u_names[10] = {
         u"CuLocale", u"NpFace", u"NpCharset", u"NpPtSize",
@@ -3515,12 +3557,13 @@ static int yl_restore_zh_locale(void)
 
     if (morc == 0 && hk_bk_m) {
         BOOL m_ok = 1u;
-        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_fs = 0;
+        HKEY hk_fnt = 0, hk_cp = 0, hk_lg = 0, hk_lc = 0, hk_fs = 0, hk_win = 0;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0u, KEY_ALL_ACCESS, &hk_fnt) != 0 || !hk_fnt) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", 0u, KEY_ALL_ACCESS, &hk_cp) != 0 || !hk_cp) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", 0u, KEY_ALL_ACCESS, &hk_lg) != 0 || !hk_lg) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Control\\Nls\\Locale", 0u, KEY_ALL_ACCESS, &hk_lc) != 0 || !hk_lc) m_ok = 0u;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes", 0u, KEY_ALL_ACCESS, &hk_fs) != 0 || !hk_fs) m_ok = 0u;
+        (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", 0u, KEY_ALL_ACCESS, &hk_win);
 
         /* Preflight: verify backed-up ACP, OEMCP, and Language\Default targets & their dependent mappings */
         BOOL p_acp = 0u, ex_acp = 0u, p_oem = 0u, ex_oem = 0u, p_ldg = 0u, ex_ldg = 0u;
@@ -3597,12 +3640,13 @@ static int yl_restore_zh_locale(void)
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlSimSun", hk_fnt, u"Yeeloong 8089B SimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontYlNSimSun", hk_fnt, u"Yeeloong 8089B NSimSun (TrueType)")) m_ok = 0u;
             if (m_ok && !yl_reg_apply_restore_val(hk_bk_m, u"FontSimSunDlg", hk_fnt, u"SimSun Dlg (TrueType)")) m_ok = 0u;
+            if (m_ok && hk_win && !yl_reg_apply_restore_val(hk_bk_m, u"AppInitDlls", hk_win, u"AppInit_DLLs")) m_ok = 0u;
         }
 
         /* Phase 3: Flush entire HKLM group BEFORE consuming backup markers */
         if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
         if (m_ok) {
-            for (DWORD i = 0u; i < 16u; ++i) {
+            for (DWORD i = 0u; i < 17u; ++i) {
                 if (!yl_reg_consume_backup_val(hk_bk_m, k_bk_m_names[i])) m_ok = 0u;
             }
             if (m_ok && RegFlushKey(HKEY_LOCAL_MACHINE) != 0) m_ok = 0u;
@@ -3614,6 +3658,7 @@ static int yl_restore_zh_locale(void)
         if (hk_lg) RegCloseKey(hk_lg);
         if (hk_lc) RegCloseKey(hk_lc);
         if (hk_fs) RegCloseKey(hk_fs);
+        if (hk_win) RegCloseKey(hk_win);
         RegCloseKey(hk_bk_m);
     }
 
@@ -4320,6 +4365,7 @@ static int recover_all_interrupted_targets(void)
         u"System32\\prcp.nls",
         u"System32\\YLIME.EXE",
         u"System32\\YLIMEHK.DLL",
+        u"System32\\YLSHELL.DLL",
         u"Fonts\\YLCHS01.TTF",
         u"Fonts\\YLCHS02.TTF",
         u"Fonts\\YLCHS03.TTF",
