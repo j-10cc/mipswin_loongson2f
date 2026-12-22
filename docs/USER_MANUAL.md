@@ -219,8 +219,8 @@ PMON> set ShowBootMenu no
 
 > **命令行静默安装与恢复参数**：
 > - `YLSETUP.EXE /silent`：静默安装默认勾选的 7 项组件（可附加 `/nozh` 跳过简体中文与输入法）；
-> - `YLSETUP.EXE /restore-fonts`：仅将当前用户的桌面标题栏/菜单/图标字体恢复为安装前设置，保留系统 `CP936` 中文支持；
-> - `YLSETUP.EXE /restore-zh`：按三阶段依赖安全顺序将 `ACP`/`OEMCP`/`Language\Default`/`MS Shell Dlg` 与输入法自启动完整回退至安装前的原始英文系统状态（重启后生效）。
+> - `YLSETUP.EXE /restore-fonts`：仅还原当前用户的图标/桌面字体设置（保留系统 `CP936` 与机器级 `MS Sans Serif -> SimSun Dlg` 映射；注意在保留机器级替换时还原默认 `-8` 图标字体可能导致桌面与资源管理器图标字偏小）；
+> - `YLSETUP.EXE /restore-zh`：按三阶段依赖安全顺序将 `ACP`/`OEMCP`/`Language\Default`、原生 `SSERIFE.FON` 注册、`FontSubstitutes`、`AppInit_DLLs` 与输入法自启动完整回退至安装前的原始英文系统状态（重启后生效）。
 
 ![驱动与可选中文显示包安装完成](images/ylsetup-done.png)
 

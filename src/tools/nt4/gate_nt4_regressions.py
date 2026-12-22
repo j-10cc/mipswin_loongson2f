@@ -14,6 +14,7 @@ Gates enforced:
 """
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
 import tempfile
@@ -414,6 +415,28 @@ def gate_sserife_synthesis(tmp_dir: Path) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
     )
+
+    # Verify hdmx (ppem=11: 12px full-width CJK advance + exact 8pt ASCII advance) and head.flags bit 4
+    ttf_bytes = dlg_ttf.read_bytes()
+    ntbl = struct.unpack_from(">H", ttf_bytes, 4)[0]
+    tbls = {}
+    for i in range(ntbl):
+        tag, _, off, ln = struct.unpack_from(">4sIII", ttf_bytes, 12 + i * 16)
+        tbls[tag] = (off, ln)
+    assert b"hdmx" in tbls, "SIMSUNDLG.TTF missing hdmx table for 12px CJK spacing!"
+    head_off, _ = tbls[b"head"]
+    head_flags = struct.unpack_from(">H", ttf_bytes, head_off + 16)[0]
+    assert (head_flags & 0x0010) != 0, "SIMSUNDLG.TTF head.flags bit 4 not set!"
+    hdmx_off, hdmx_ln = tbls[b"hdmx"]
+    hver, hnum, hsz = struct.unpack_from(">HHI", ttf_bytes, hdmx_off)
+    assert hver == 0 and hnum == 1 and hdmx_ln == 8 + hsz
+    num_glyphs = struct.unpack_from(">H", ttf_bytes, tbls[b"maxp"][0] + 4)[0]
+    rec_ppem = ttf_bytes[hdmx_off + 8]
+    rec_maxw = ttf_bytes[hdmx_off + 9]
+    assert rec_ppem == 11 and rec_maxw == 12, f"Unexpected hdmx ppem={rec_ppem} maxw={rec_maxw}"
+    widths = ttf_bytes[hdmx_off + 10 : hdmx_off + 10 + num_glyphs]
+    assert widths[3] == 3 and widths[3 + (ord("A") - 32)] == 7, "hdmx ASCII widths mismatch!"
+    assert widths[1000] == 12 and widths[5000] == 12, "hdmx CJK widths must be 12px at 11ppem!"
 
     c_code = f"""
 #include <assert.h>
@@ -830,6 +853,246 @@ int main(void) {{
     run_c_gate("gate_zh_reg_01_appinit", c_code, tmp_dir)
 
 
+def gate_zh_font_01_tx_rollback(tmp_dir: Path) -> None:
+    """ZH-FONT-01: Verify preflight AppInit_DLLs rejection + full 32-slot rollback (slots 28..31 & ,134 suffix)."""
+    setup = (SRC_DIR / "tools" / "nt4" / "gui" / "ylsetup.c").read_text(encoding="utf-8")
+    a = setup.index("static BOOL yl_reg_backup_val_ex(")
+    b = setup.index("#define YL_FTX_PREPARING")
+    prod_code = setup[a:b].replace("extern LONG RegDeleteValueW(HKEY hKey, const WCHAR *lpValueName);", "")
+
+    c_code = f"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t DWORD;
+typedef uint16_t WCHAR;
+typedef uint8_t  BYTE;
+typedef uint32_t BOOL;
+typedef int32_t  INT;
+typedef int32_t  LONG;
+typedef struct MockKey *HKEY;
+#define REG_SZ 1u
+#define REG_BINARY 3u
+#define REG_DWORD 4u
+
+static WCHAR g_win_dir[260] = {{ 0 }};
+static void yl_zero(void *p, size_t n) {{ memset(p, 0, n); }}
+static void yl_wcpy(WCHAR *d, const WCHAR *s, DWORD cap) {{
+    DWORD i = 0u;
+    while (i + 1u < cap && s[i]) {{ d[i] = s[i]; ++i; }}
+    d[i] = 0u;
+}}
+static void yl_wcat(WCHAR *d, const WCHAR *s, DWORD cap) {{
+    DWORD n = 0u; while (n < cap && d[n]) ++n;
+    while (n + 1u < cap && *s) d[n++] = *s++;
+    d[n] = 0u;
+}}
+static void yl_wcat_ascii(WCHAR *d, const char *s, DWORD cap) {{
+    DWORD n = 0u; while (n < cap && d[n]) ++n;
+    while (n + 1u < cap && *s) d[n++] = (WCHAR)(unsigned char)(*s++);
+    d[n] = 0u;
+}}
+static BOOL yl_weq_ci(const WCHAR *a, const WCHAR *b) {{
+    while (*a && *b) {{
+        WCHAR ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0u;
+    }}
+    return (*a == 0u && *b == 0u) ? 1u : 0u;
+}}
+static void build_path2(WCHAR *d, const WCHAR *a, const WCHAR *b) {{ yl_wcpy(d, a, 260u); yl_wcat(d, b, 260u); }}
+static BOOL file_exists_w(const WCHAR *p) {{ (void)p; return 0u; }}
+static BOOL yl_verify_cp_nls_file(const WCHAR *p, DWORD cp, DWORD sz) {{ (void)p; (void)cp; (void)sz; return 1u; }}
+
+typedef struct {{ WCHAR name[80]; DWORD typ; DWORD cb; BYTE data[600]; }} MockVal;
+struct MockKey {{ MockVal vals[40]; DWORD count; }};
+
+static const WCHAR *g_fail_del_name = NULL;
+static const WCHAR *g_fail_set_name = NULL;
+
+static MockVal *find_val(HKEY hk, const WCHAR *name) {{
+    if (!hk) return NULL;
+    for (DWORD i = 0u; i < hk->count; ++i)
+        if (yl_weq_ci(hk->vals[i].name, name)) return &hk->vals[i];
+    return NULL;
+}}
+static LONG RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *rsv, DWORD *typ, BYTE *data, DWORD *cb) {{
+    (void)rsv;
+    MockVal *v = find_val(hk, name);
+    if (!v) return 2;
+    if (typ) *typ = v->typ;
+    if (!data) {{ if (cb) *cb = v->cb; return 0; }}
+    if (!cb || *cb < v->cb) {{ if (cb) *cb = v->cb; return 234; }}
+    memcpy(data, v->data, v->cb); *cb = v->cb; return 0;
+}}
+static LONG RegSetValueExW(HKEY hk, const WCHAR *name, DWORD rsv, DWORD typ, const BYTE *data, DWORD cb) {{
+    (void)rsv;
+    if (!hk || cb > sizeof(hk->vals[0].data)) return 5;
+    if (g_fail_set_name && yl_weq_ci(name, g_fail_set_name)) return 5;
+    MockVal *v = find_val(hk, name);
+    if (!v) {{ assert(hk->count < 40u); v = &hk->vals[hk->count++]; yl_wcpy(v->name, name, 80u); }}
+    v->typ = typ; v->cb = cb;
+    if (cb) memcpy(v->data, data, cb);
+    return 0;
+}}
+static LONG RegDeleteValueW(HKEY hk, const WCHAR *name) {{
+    if (!hk) return 5;
+    if (g_fail_del_name && yl_weq_ci(name, g_fail_del_name)) return 5;
+    for (DWORD i = 0u; i < hk->count; ++i) {{
+        if (yl_weq_ci(hk->vals[i].name, name)) {{ hk->vals[i] = hk->vals[--hk->count]; return 0; }}
+    }}
+    return 2;
+}}
+static BOOL reg_del_val_ok(HKEY hk, const WCHAR *name) {{ LONG rc = RegDeleteValueW(hk, name); return (rc == 0 || rc == 2) ? 1u : 0u; }}
+static BOOL reg_set_sz(HKEY hk, const WCHAR *name, const WCHAR *val) {{
+    DWORD n = 0u; while (val[n]) ++n;
+    return (RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, (n + 1u) * 2u) == 0) ? 1u : 0u;
+}}
+static BOOL reg_set_dword(HKEY hk, const WCHAR *name, DWORD v) {{
+    return (RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&v, 4u) == 0) ? 1u : 0u;
+}}
+static BOOL yl_reg_read_sz_checked(HKEY hk, const WCHAR *name, WCHAR *out, DWORD cch_max) {{
+    BYTE buf[540]; DWORD typ = 0u, cb = sizeof(buf);
+    if (RegQueryValueExW(hk, name, 0, &typ, buf, &cb) != 0 || typ != REG_SZ || (cb & 1u) != 0u || cb < 2u) return 0u;
+    DWORD cch = cb >> 1; if (cch > cch_max) return 0u;
+    memcpy(out, buf, cb); return (out[cch - 1u] == 0u) ? 1u : 0u;
+}}
+static BOOL yl_verify_reg_cp_mapping(HKEY hk, const WCHAR *v, DWORD a, DWORD b) {{ (void)hk; (void)v; (void)a; (void)b; return 1u; }}
+static BOOL yl_verify_reg_lang_mapping(HKEY hk, const WCHAR *v) {{ (void)hk; (void)v; return 1u; }}
+
+{prod_code}
+
+static void set_sz(HKEY hk, const WCHAR *nm, const WCHAR *v) {{
+    DWORD n = 0u; while (v[n]) ++n;
+    assert(RegSetValueExW(hk, nm, 0u, REG_SZ, (const BYTE *)v, (n + 1u) * 2u) == 0);
+}}
+static BOOL eq_sz(HKEY hk, const WCHAR *nm, const WCHAR *exp) {{
+    WCHAR buf[300];
+    return yl_reg_read_sz_checked(hk, nm, buf, 300u) && yl_weq_ci(buf, exp);
+}}
+
+static void seed_env(struct MockKey *fnt, struct MockKey *cp, struct MockKey *lg,
+                     struct MockKey *lc, struct MockKey *fs, struct MockKey *win) {{
+    memset(fnt, 0, sizeof(*fnt)); memset(cp, 0, sizeof(*cp)); memset(lg, 0, sizeof(*lg));
+    memset(lc, 0, sizeof(*lc)); memset(fs, 0, sizeof(*fs)); memset(win, 0, sizeof(*win));
+    set_sz(fnt, u"MS Sans Serif 8,10,12,14,18,24 (VGA res)", u"SSERIFE.FON");
+    set_sz(fnt, u"MS Sans Serif 8,10,12,14,18,24 (8514/a res)", u"SSERIFF.FON");
+    set_sz(cp, u"ACP", u"1252"); set_sz(cp, u"OEMCP", u"437");
+    set_sz(lg, u"Default", u"0409");
+    set_sz(fs, u"MS Shell Dlg", u"MS Sans Serif");
+    set_sz(win, u"AppInit_DLLs", u"");
+}}
+
+static void capture_32(YL_REG_TX_SLOT *tx, HKEY fnt, HKEY cp, HKEY lg, HKEY lc, HKEY fs, HKEY win) {{
+    memset(tx, 0, 32u * sizeof(*tx));
+    assert(yl_tx_capture(&tx[0], fnt, u"SimSun (TrueType)"));
+    assert(yl_tx_capture(&tx[1], fnt, u"NSimSun (TrueType)"));
+    assert(yl_tx_capture(&tx[2], fnt, u"Yeeloong 8089B SimSun (TrueType)"));
+    assert(yl_tx_capture(&tx[3], fnt, u"Yeeloong 8089B NSimSun (TrueType)"));
+    assert(yl_tx_capture(&tx[4], cp,  u"936"));
+    assert(yl_tx_capture(&tx[5], cp,  u"10008"));
+    assert(yl_tx_capture(&tx[6], cp,  u"ACP"));
+    assert(yl_tx_capture(&tx[7], cp,  u"OEMCP"));
+    assert(yl_tx_capture(&tx[8], lg,  u"0804"));
+    assert(yl_tx_capture(&tx[9], lg,  u"1004"));
+    assert(yl_tx_capture(&tx[10], lg, u"Default"));
+    assert(yl_tx_capture(&tx[11], lc, u"00000804"));
+    assert(yl_tx_capture(&tx[12], lc, u"00001004"));
+    assert(yl_tx_capture(&tx[13], fs, u"MS Shell Dlg"));
+    assert(yl_tx_capture(&tx[14], fs, u"MS Shell Dlg 2"));
+    assert(yl_tx_capture(&tx[26], fnt, u"SimSun Dlg (TrueType)"));
+    assert(yl_tx_capture(&tx[27], win, u"AppInit_DLLs"));
+    assert(yl_tx_capture(&tx[28], fs,  u"MS Sans Serif"));
+    assert(yl_tx_capture(&tx[29], fs,  u"MS Sans Serif,0"));
+    assert(yl_tx_capture(&tx[30], fnt, u"MS Sans Serif 8,10,12,14,18,24 (VGA res)"));
+    assert(yl_tx_capture(&tx[31], fnt, u"MS Sans Serif 8,10,12,14,18,24 (8514/a res)"));
+}}
+
+int main(void) {{
+    struct MockKey fnt, cp, lg, lc, fs, win;
+    YL_REG_TX_SLOT tx[32];
+    WCHAR new_ai[270];
+
+    /* 1. Suffix-aware SimSun matcher */
+    assert(yl_is_simsun_subst(u"SimSun"));
+    assert(yl_is_simsun_subst(u"SimSun Dlg"));
+    assert(yl_is_simsun_subst(u"SimSun Dlg,134"));
+    assert(yl_is_simsun_subst(u"simsun,134"));
+    assert(!yl_is_simsun_subst(u"MS Sans Serif"));
+    assert(!yl_is_simsun_subst(u"SimSun Dlg Extra"));
+
+    /* 2. Preflight rejects REG_BINARY AppInit_DLLs (2 zero bytes) & oversized string BEFORE any write */
+    seed_env(&fnt, &cp, &lg, &lc, &fs, &win);
+    BYTE bin2[2] = {{ 0u, 0u }};
+    assert(RegSetValueExW(&win, u"AppInit_DLLs", 0u, REG_BINARY, bin2, 2u) == 0);
+    capture_32(tx, &fnt, &cp, &lg, &lc, &fs, &win);
+    assert(yl_appinit_prepare_install(&tx[27], new_ai, 270u) == 0);
+    assert(eq_sz(&fnt, u"MS Sans Serif 8,10,12,14,18,24 (VGA res)", u"SSERIFE.FON"));
+    assert(find_val(&fs, u"MS Sans Serif,0") == NULL);
+
+    seed_env(&fnt, &cp, &lg, &lc, &fs, &win);
+    WCHAR big[265];
+    for (DWORD i = 0u; i < 260u; ++i) big[i] = (WCHAR)('A' + (i % 26u));
+    big[260] = 0u;
+    set_sz(&win, u"AppInit_DLLs", big);
+    capture_32(tx, &fnt, &cp, &lg, &lc, &fs, &win);
+    assert(yl_appinit_prepare_install(&tx[27], new_ai, 270u) == 0);
+
+    /* 3. Fault after each of slots 28, 29, 30, 31 -> full rollback restores VGA, 8514/a, MS Sans Serif,0 & cleans SimSun Dlg */
+    for (int step = 0; step < 4; ++step) {{
+        seed_env(&fnt, &cp, &lg, &lc, &fs, &win);
+        capture_32(tx, &fnt, &cp, &lg, &lc, &fs, &win);
+        assert(yl_tx_set_sz(&tx[0], u"YLCHS01.TTF"));
+        assert(yl_tx_set_sz(&tx[26], u"YLCHS03.TTF"));
+        assert(yl_tx_set_sz(&tx[13], u"SimSun Dlg"));
+        assert(yl_tx_del(&tx[28]));
+        if (step >= 1) assert(yl_tx_set_sz(&tx[29], u"SimSun Dlg,134"));
+        if (step >= 2) assert(yl_tx_del(&tx[30]));
+        if (step >= 3) assert(yl_tx_del(&tx[31]));
+        assert(yl_tx_rollback(tx, 32u) == 1u);
+        assert(eq_sz(&fnt, u"MS Sans Serif 8,10,12,14,18,24 (VGA res)", u"SSERIFE.FON"));
+        assert(eq_sz(&fnt, u"MS Sans Serif 8,10,12,14,18,24 (8514/a res)", u"SSERIFF.FON"));
+        assert(eq_sz(&fs, u"MS Shell Dlg", u"MS Sans Serif"));
+        assert(find_val(&fs, u"MS Sans Serif,0") == NULL);
+        assert(find_val(&fnt, u"SimSun Dlg (TrueType)") == NULL);
+        assert(find_val(&fnt, u"SimSun (TrueType)") == NULL);
+    }}
+
+    /* 4. Rollback fault on MS Sans Serif,0 (stuck at SimSun Dlg,134) MUST keep SimSun Dlg registered & return 0, then retry succeeds */
+    seed_env(&fnt, &cp, &lg, &lc, &fs, &win);
+    capture_32(tx, &fnt, &cp, &lg, &lc, &fs, &win);
+    assert(yl_tx_set_sz(&tx[0], u"YLCHS01.TTF"));
+    assert(yl_tx_set_sz(&tx[26], u"YLCHS03.TTF"));
+    assert(yl_tx_set_sz(&tx[13], u"SimSun Dlg"));
+    assert(yl_tx_del(&tx[28]));
+    assert(yl_tx_set_sz(&tx[29], u"SimSun Dlg,134"));
+    assert(yl_tx_del(&tx[30]));
+    assert(yl_tx_del(&tx[31]));
+    g_fail_del_name = u"MS Sans Serif,0";
+    assert(yl_tx_rollback(tx, 32u) == 0u);
+    assert(eq_sz(&fnt, u"MS Sans Serif 8,10,12,14,18,24 (VGA res)", u"SSERIFE.FON"));
+    assert(eq_sz(&fnt, u"MS Sans Serif 8,10,12,14,18,24 (8514/a res)", u"SSERIFF.FON"));
+    assert(eq_sz(&fnt, u"SimSun Dlg (TrueType)", u"YLCHS03.TTF")); /* preserved while MS Sans Serif,0 still points to SimSun Dlg,134! */
+    g_fail_del_name = NULL;
+    assert(yl_tx_rollback(tx, 32u) == 1u);
+    assert(find_val(&fs, u"MS Sans Serif,0") == NULL);
+    assert(find_val(&fnt, u"SimSun Dlg (TrueType)") == NULL);
+
+    (void)yl_reg_backup_val_ex;
+    (void)yl_reg_apply_restore_appinit;
+    (void)yl_reg_consume_backup_val;
+    (void)yl_reg_peek_backup_sz;
+    (void)yl_tx_set_dword;
+    puts("ZH-FONT-01 32-Slot Tx Rollback & ,134 Dependency Gate: PASS");
+    return 0;
+}}
+"""
+    run_c_gate("gate_zh_font_01_tx", c_code, tmp_dir)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nt4-gate-") as td:
         tmp = Path(td)
@@ -837,6 +1100,7 @@ def main() -> int:
         gate_fonts_order_tx(tmp)
         gate_sserife_synthesis(tmp)
         gate_shell32_dbcs_pidl_hook(tmp)
+        gate_zh_font_01_tx_rollback(tmp)
     return 0
 
 

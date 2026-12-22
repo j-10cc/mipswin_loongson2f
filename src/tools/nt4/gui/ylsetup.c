@@ -2071,6 +2071,30 @@ static BOOL yl_tx_rollback_slot(YL_REG_TX_SLOT *s)
  *            FIRST with read-back verification (confirming target NLS mapping before switching).
  *   Phase 2: Re-read live ACP/OEMCP/Default/MS Shell Dlg and NEVER delete or clobber a dependent
  *            mapping (936, 10008, 0804, 1004, SimSun) while any active pointer still references it! */
+static BOOL yl_is_simsun_subst(const WCHAR *s)
+{
+    if (!s) return 0u;
+    /* Match "SimSun", "SimSun Dlg", "SimSun,134", "SimSun Dlg,134", etc. */
+    static const WCHAR k_ss[] = u"SimSun";
+    static const WCHAR k_sd[] = u"SimSun Dlg";
+    BOOL m_sd = 1u;
+    for (DWORD i = 0u; k_sd[i]; ++i) {
+        WCHAR a = s[i], b = k_sd[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) { m_sd = 0u; break; }
+    }
+    if (m_sd && (s[10] == 0u || s[10] == u',')) return 1u;
+    BOOL m_ss = 1u;
+    for (DWORD i = 0u; k_ss[i]; ++i) {
+        WCHAR a = s[i], b = k_ss[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) { m_ss = 0u; break; }
+    }
+    return (m_ss && (s[6] == 0u || s[6] == u',')) ? 1u : 0u;
+}
+
 static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
 {
     if (!slots || count < 26u) return 0u;
@@ -2113,9 +2137,14 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
             ok = 0u;
         }
     }
+    /* ZH-FONT-01: Restore native MS Sans Serif font registrations (slots 30/31) FIRST,
+     * then restore all FontSubstitutes aliases (13, 14, 28, 29) before removing SimSun Dlg. */
+    if (count > 30u && !yl_tx_rollback_slot(&slots[30])) ok = 0u;
+    if (count > 31u && !yl_tx_rollback_slot(&slots[31])) ok = 0u;
     if (!yl_tx_rollback_slot(&slots[13])) ok = 0u;
     if (!yl_tx_rollback_slot(&slots[14])) ok = 0u;
     if (count > 28u && !yl_tx_rollback_slot(&slots[28])) ok = 0u;
+    if (count > 29u && !yl_tx_rollback_slot(&slots[29])) ok = 0u;
 
     /* Phase 2a: Dependent CodePage mappings (936=4, 10008=5) — preserve if live ACP/OEMCP still needs them */
     WCHAR live_acp[32], live_oem[32];
@@ -2178,28 +2207,26 @@ static BOOL yl_tx_rollback(YL_REG_TX_SLOT *slots, DWORD count)
         if ((need_1004 && !slots[12].existed) || !yl_tx_rollback_slot(&slots[12])) ok = 0u;
     }
 
-    /* Phase 2c: Dependent Font registrations (0..3, 26) — preserve if live MS Shell Dlg still points to SimSun / SimSun Dlg */
+    /* Phase 2c: Dependent Font registrations (0..3, 26) — preserve if ANY live FontSubstitutes
+     * alias still points to SimSun / SimSun Dlg (including charset-qualified ",134" values)
+     * or if native MS Sans Serif registration could not be restored. */
     BOOL dlg_uses_simsun = 0u;
     if (!hk_fs || !hk_fnt) {
         dlg_uses_simsun = 1u;
     } else {
-        WCHAR d1[64], d2[64], d3[64];
-        DWORD t1 = 0u, cb1 = sizeof(d1), t2 = 0u, cb2 = sizeof(d2), t3 = 0u, cb3 = sizeof(d3);
-        LONG q1 = RegQueryValueExW(hk_fs, u"MS Shell Dlg", 0, &t1, (BYTE *)d1, &cb1);
-        LONG q2 = RegQueryValueExW(hk_fs, u"MS Shell Dlg 2", 0, &t2, (BYTE *)d2, &cb2);
-        LONG q3 = RegQueryValueExW(hk_fs, u"MS Sans Serif", 0, &t3, (BYTE *)d3, &cb3);
-        if ((q1 != 0 && q1 != 2) || (q2 != 0 && q2 != 2) || (q3 != 0 && q3 != 2)) {
-            dlg_uses_simsun = 1u;
-        } else {
-            if (q1 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg", d1, 64u) &&
-                (yl_weq_ci(d1, u"SimSun") || yl_weq_ci(d1, u"SimSun Dlg")))
+        static const WCHAR * const k_fs_chk[4] = {
+            u"MS Shell Dlg", u"MS Shell Dlg 2", u"MS Sans Serif", u"MS Sans Serif,0"
+        };
+        for (DWORD fi = 0u; fi < 4u; ++fi) {
+            WCHAR dv[64];
+            DWORD tf = 0u, cbf = sizeof(dv);
+            LONG qf = RegQueryValueExW(hk_fs, k_fs_chk[fi], 0, &tf, (BYTE *)dv, &cbf);
+            if (qf != 0 && qf != 2) {
                 dlg_uses_simsun = 1u;
-            if (q2 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Shell Dlg 2", d2, 64u) &&
-                (yl_weq_ci(d2, u"SimSun") || yl_weq_ci(d2, u"SimSun Dlg")))
+            } else if (qf == 0 && (!yl_reg_read_sz_checked(hk_fs, k_fs_chk[fi], dv, 64u) ||
+                                   yl_is_simsun_subst(dv))) {
                 dlg_uses_simsun = 1u;
-            if (q3 == 0 && yl_reg_read_sz_checked(hk_fs, u"MS Sans Serif", d3, 64u) &&
-                (yl_weq_ci(d3, u"SimSun") || yl_weq_ci(d3, u"SimSun Dlg")))
-                dlg_uses_simsun = 1u;
+            }
         }
     }
     if (count > 26u && slots[26].touched) {
@@ -3291,8 +3318,15 @@ static BOOL step_install_chinese_display(void)
          * ZH-R1: If auto-rollback or hive flush fails, retain ZhLocaleBackup/ZhUserBackup so /restore-zh can recover! */
         BOOL clean_new_backups = 0u;
         if (prep_ok) {
+            /* ZH-FONT-01: Validate shared AppInit_DLLs type/length/capacity BEFORE mutating ANY live key */
+            WCHAR new_ai[270];
+            INT airc = 1;
             BOOL commit_ok = 1u;
-            if (!yl_tx_set_sz(&tx[0], u"YLCHS01.TTF")) commit_ok = 0u;
+            if (has_shell_pkg && hk_win) {
+                airc = yl_appinit_prepare_install(&tx[27], new_ai, 270u);
+                if (airc == 0) commit_ok = 0u;
+            }
+            if (commit_ok && !yl_tx_set_sz(&tx[0], u"YLCHS01.TTF")) commit_ok = 0u;
             if (commit_ok && !yl_tx_set_sz(&tx[1], u"YLCHS02.TTF")) commit_ok = 0u;
             if (commit_ok && !yl_tx_set_sz(&tx[2], u"YLCHS01.TTF")) commit_ok = 0u;
             if (commit_ok && !yl_tx_set_sz(&tx[3], u"YLCHS02.TTF")) commit_ok = 0u;
@@ -3333,29 +3367,23 @@ static BOOL step_install_chinese_display(void)
                 if (commit_ok && hk_run_lm) (void)yl_tx_del(&tx[25]);
             }
             if (commit_ok && has_shell_pkg && hk_win) {
-                WCHAR new_ai[270];
-                INT airc = yl_appinit_prepare_install(&tx[27], new_ai, 270u);
-                if (airc == 0) {
-                    commit_ok = 0u; /* refuse to truncate/clobber non-REG_SZ or oversized AppInit_DLLs */
-                } else {
-                    DWORD ex_added = 0u, ex_atyp = 0u, ex_acb = 4u;
-                    BOOL had_meta = (RegQueryValueExW(hk_bk_m, u"AppInitAdded", 0, &ex_atyp, (BYTE *)&ex_added, &ex_acb) == 0 &&
-                                     ex_atyp == 4u && ex_acb == 4u) ? 1u : 0u;
-                    if (airc == 2) {
-                        if (!yl_tx_set_sz(&tx[27], new_ai)) {
-                            commit_ok = 0u;
-                        } else {
-                            DWORD one = 1u;
-                            if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&one, 4u) != 0 ||
-                                !reg_set_sz(hk_bk_m, u"AppInitWritten", new_ai)) {
-                                commit_ok = 0u;
-                            }
-                        }
-                    } else if (!had_meta) {
-                        DWORD zero = 0u;
-                        if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&zero, 4u) != 0) {
+                DWORD ex_added = 0u, ex_atyp = 0u, ex_acb = 4u;
+                BOOL had_meta = (RegQueryValueExW(hk_bk_m, u"AppInitAdded", 0, &ex_atyp, (BYTE *)&ex_added, &ex_acb) == 0 &&
+                                 ex_atyp == 4u && ex_acb == 4u) ? 1u : 0u;
+                if (airc == 2) {
+                    if (!yl_tx_set_sz(&tx[27], new_ai)) {
+                        commit_ok = 0u;
+                    } else {
+                        DWORD one = 1u;
+                        if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&one, 4u) != 0 ||
+                            !reg_set_sz(hk_bk_m, u"AppInitWritten", new_ai)) {
                             commit_ok = 0u;
                         }
+                    }
+                } else if (!had_meta) {
+                    DWORD zero = 0u;
+                    if (RegSetValueExW(hk_bk_m, u"AppInitAdded", 0u, 4u, (const BYTE *)&zero, 4u) != 0) {
+                        commit_ok = 0u;
                     }
                 }
             }
@@ -3462,6 +3490,29 @@ static BOOL step_install_chinese_display(void)
     BOOL ui_ok = 1u;
     {
         extern BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
+        /* ZH-FONT-03: Detect user-customized IconFont BEFORE retiring legacy UiFonts keys so
+         * reinstalling never clobbers a custom IconFont chosen by the user. */
+        BOOL user_custom_ico = 0u;
+        BOOL have_prev_oico = 0u;
+        DWORD prev_oico[23], prev_wico[23], live_ico[23];
+        for (DWORD wi = 0u; wi < 23u; ++wi) live_ico[wi] = 0u;
+        BOOL got_live_ico = SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, live_ico, 0u);
+        HKEY hk_pre = 0;
+        if (got_live_ico &&
+            RegOpenKeyExW(HKEY_CURRENT_USER, u"Software\\Yeeloong8089B\\UiFonts",
+                          0u, KEY_ALL_ACCESS, &hk_pre) == 0 && hk_pre) {
+            DWORD ityp = 0u, icb = 92u, iwtyp = 0u, iwcb = 92u;
+            have_prev_oico = (RegQueryValueExW(hk_pre, u"OrigIconFont", 0, &ityp, (BYTE *)prev_oico, &icb) == 0 &&
+                              ityp == 3u && icb == 92u);
+            BOOL have_prev_wico = (RegQueryValueExW(hk_pre, u"WrittenIconFont", 0, &iwtyp, (BYTE *)prev_wico, &iwcb) == 0 &&
+                                   iwtyp == 3u && iwcb == 92u);
+            if (have_prev_oico && have_prev_wico &&
+                !logfont_eq((const BYTE *)live_ico, (const BYTE *)prev_oico) &&
+                !logfont_eq((const BYTE *)live_ico, (const BYTE *)prev_wico)) {
+                user_custom_ico = 1u;
+            }
+            RegCloseKey(hk_pre);
+        }
         if (yl_restore_zh_ui_fonts() < 0)
             ui_ok = 0u;
         HKEY hk_run = 0;
@@ -3472,12 +3523,12 @@ static BOOL step_install_chinese_display(void)
             (void)reg_del_val_ok(hk_run, u"Yeeloong8089B_UiFonts");
             RegCloseKey(hk_run);
         }
-        if (ui_ok && i_s3 >= 0) {
+        if (ui_ok && i_s3 >= 0 && !user_custom_ico) {
             static const WCHAR k_ico_face[] = u"MS Sans Serif";
             DWORD orig_ico[23], ico_lf[23];
             for (DWORD wi = 0u; wi < 23u; ++wi) ico_lf[wi] = 0u;
             if (SystemParametersInfoW(0x001Fu /* SPI_GETICONTITLELOGFONT */, 92u, ico_lf, 0u)) {
-                for (DWORD wi = 0u; wi < 23u; ++wi) orig_ico[wi] = ico_lf[wi];
+                for (DWORD wi = 0u; wi < 23u; ++wi) orig_ico[wi] = have_prev_oico ? prev_oico[wi] : ico_lf[wi];
                 BYTE *ilf = (BYTE *)ico_lf;
                 *(INT *)(void *)ilf = -11;
                 *(INT *)(void *)(ilf + 16u) = 400;

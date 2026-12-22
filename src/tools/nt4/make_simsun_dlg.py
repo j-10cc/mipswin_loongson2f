@@ -1417,7 +1417,36 @@ def build_simsun_dlg(simsun_path: Path, out_path: Path) -> None:
     new_eblc += strike_blobs
     tables[b"EBLC"] = bytes(new_eblc)
 
-    # 6. Rename family to "SimSun Dlg"
+    # 6. Add TrueType hdmx (Horizontal Device Metrics) for ppem=11 so full-width CJK glyphs
+    #    advance by 12px (matching the 12x12 Songti bitmaps without touching adjacent strokes)
+    #    while all 95 printable ASCII glyphs keep exact MS Sans Serif 8pt widths.
+    num_glyphs = struct.unpack_from(">H", tables[b"maxp"], 4)[0]
+    hmtx_final = tables[b"hmtx"]
+    last_adv = struct.unpack_from(">H", hmtx_final, (num_hmetrics - 1) * 4)[0]
+    ascii_gid_adv = {gid: ASCII_ADVANCE_8PT[ch] for gid, ch in gid_chars}
+    widths_11 = bytearray(num_glyphs)
+    for gid in range(num_glyphs):
+        if gid in ascii_gid_adv:
+            w11 = ascii_gid_adv[gid]
+        else:
+            adv = struct.unpack_from(">H", hmtx_final, gid * 4)[0] if gid < num_hmetrics else last_adv
+            if gid > last_gid and adv == 256:
+                w11 = 12
+            else:
+                w11 = (adv * 11 + 128) // 256
+        widths_11[gid] = min(255, max(0, w11))
+    max_w11 = max(widths_11)
+    rec_raw = bytes([11, max_w11]) + bytes(widths_11)
+    rec_pad = (-len(rec_raw)) & 3
+    rec_bytes = rec_raw + b"\x00" * rec_pad
+    tables[b"hdmx"] = struct.pack(">HHI", 0, 1, len(rec_bytes)) + rec_bytes
+
+    head_ba = bytearray(tables[b"head"])
+    head_flags = struct.unpack_from(">H", head_ba, 16)[0]
+    struct.pack_into(">H", head_ba, 16, head_flags | 0x0010)
+    tables[b"head"] = bytes(head_ba)
+
+    # 7. Rename family to "SimSun Dlg"
     tables[b"name"] = build_name_table(tables[b"name"])
 
     out_bytes = build_ttf(sfnt, tables)
