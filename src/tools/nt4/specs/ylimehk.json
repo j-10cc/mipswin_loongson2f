@@ -5,6 +5,8 @@
     [
       "CloseHandle",
       "GetCurrentThreadId",
+      "GetModuleHandleW",
+      "GetProcAddress",
       "MapViewOfFile",
       "OpenFileMappingW",
       "UnmapViewOfFile",

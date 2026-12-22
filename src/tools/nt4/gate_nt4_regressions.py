@@ -448,12 +448,32 @@ int main(void) {{
     run_c_gate("gate_sserife_synth", c_code, tmp_dir)
 
 
+def gate_shell32_dbcs_pidl_hook() -> None:
+    src = (SRC_DIR / "tools" / "nt4" / "ime" / "ylimehk.c").read_text(encoding="utf-8")
+    spec = (SRC_DIR / "tools" / "nt4" / "specs" / "ylimehk.json").read_text(encoding="utf-8")
+    for req in (
+        "yl_shell32_wctomb",
+        "yl_find_shell32_wctomb_slot",
+        "yl_ensure_shell32_iat_patched",
+        "yl_restore_shell32_iat",
+        "ret > cchWideChar",
+        "__builtin_return_address(0)",
+    ):
+        if req not in src:
+            raise AssertionError(f"ylimehk.c missing SHELL32 DBCS PIDL fix token: {req}")
+    for imp in ('"GetModuleHandleW"', '"GetProcAddress"'):
+        if imp not in spec:
+            raise AssertionError(f"ylimehk.json missing import: {imp}")
+    print("  [Gate] SHELL32 DBCS PIDL Runtime IAT Fix & Clean Restore: PASS")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nt4-gate-") as td:
         tmp = Path(td)
         gate_loongson2f_xbar(tmp)
         gate_fonts_order_tx(tmp)
         gate_sserife_synthesis(tmp)
+        gate_shell32_dbcs_pidl_hook()
     return 0
 
 
