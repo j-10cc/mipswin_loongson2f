@@ -63,6 +63,10 @@ class Mips3CacheTlbCpu:
         self.cp0 = {0: 0, 2: 0, 3: 0, 5: 0, 10: 0, 12: 0x24000001, 22: 0}
         self.jtlb = [{"pm": 0, "hi": (0x80000000 + i * 0x2000), "lo0": 0, "lo1": 0} for i in range(64)]
         self.cache_ops = []  # (op, va)
+        self.xkphys_rd64 = None
+        self.xkphys_wr64 = None
+        self.xkphys_rd32 = None
+        self.xkphys_wr32 = None
 
     @staticmethod
     def s32(v: int) -> int:
@@ -222,7 +226,11 @@ class Mips3CacheTlbCpu:
             h, = struct.unpack_from("<h", self.mem, pa)
             self.gpr[rt] = self.s32(h)
         elif op == 0x23:  # lw
-            self.gpr[rt] = self.s32(self.rd32((self.gpr[rs] + simm) & 0xFFFFFFFF))
+            ea = (self.gpr[rs] + simm) & 0xFFFFFFFFFFFFFFFF
+            if self.xkphys_rd32 is not None and (ea & 0xF000000000000000) == 0x9000000000000000:
+                self.gpr[rt] = self.s32(self.xkphys_rd32(ea & 0xFFFFFFFFF))
+            else:
+                self.gpr[rt] = self.s32(self.rd32(ea & 0xFFFFFFFF))
         elif op == 0x24:  # lbu
             pa = ((self.gpr[rs] + simm) & 0xFFFFFFFF) & 0x1FFFFFFF
             self.gpr[rt] = self.mem[pa]
@@ -236,11 +244,23 @@ class Mips3CacheTlbCpu:
             pa = ((self.gpr[rs] + simm) & 0xFFFFFFFF) & 0x1FFFFFFF
             struct.pack_into("<H", self.mem, pa, self.gpr[rt] & 0xFFFF)
         elif op == 0x2B:  # sw
-            self.wr32((self.gpr[rs] + simm) & 0xFFFFFFFF, self.gpr[rt])
+            ea = (self.gpr[rs] + simm) & 0xFFFFFFFFFFFFFFFF
+            if self.xkphys_wr32 is not None and (ea & 0xF000000000000000) == 0x9000000000000000:
+                self.xkphys_wr32(ea & 0xFFFFFFFFF, self.gpr[rt] & 0xFFFFFFFF)
+            else:
+                self.wr32(ea & 0xFFFFFFFF, self.gpr[rt])
         elif op == 0x37:  # ld
-            self.gpr[rt] = self.rd64((self.gpr[rs] + simm) & 0xFFFFFFFF)
+            ea = (self.gpr[rs] + simm) & 0xFFFFFFFFFFFFFFFF
+            if self.xkphys_rd64 is not None and (ea & 0xF000000000000000) == 0x9000000000000000:
+                self.gpr[rt] = self.xkphys_rd64(ea & 0xFFFFFFFFF) & 0xFFFFFFFFFFFFFFFF
+            else:
+                self.gpr[rt] = self.rd64(ea & 0xFFFFFFFF)
         elif op == 0x3F:  # sd
-            self.wr64((self.gpr[rs] + simm) & 0xFFFFFFFF, self.gpr[rt])
+            ea = (self.gpr[rs] + simm) & 0xFFFFFFFFFFFFFFFF
+            if self.xkphys_wr64 is not None and (ea & 0xF000000000000000) == 0x9000000000000000:
+                self.xkphys_wr64(ea & 0xFFFFFFFFF, self.gpr[rt] & 0xFFFFFFFFFFFFFFFF)
+            else:
+                self.wr64(ea & 0xFFFFFFFF, self.gpr[rt])
         elif op == 0x2F:  # cache
             va = (self.gpr[rs] + simm) & 0xFFFFFFFF
             self.cache_ops.append((rt, va))
@@ -748,9 +768,114 @@ def test_g1_xbar_doubleword_disasm(secs: dict, syms: dict) -> None:
     print("[PASS] G1 NT351-R1 XBAR Disasm: ls2f_read_xbar_u64 (1 ld, 0 lw) & ls2f_write_xbar_u64 (1 sd, 0 sw, sync) verified.")
 
 
+def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
+    """Execute compiled NT8089B.ELF XBAR routines against a real 40-bit Loongson-2F silicon model."""
+    cpu = Mips3CacheTlbCpu(secs)
+    xbar_regs: dict[int, int] = {}
+    high_ram: dict[int, int] = {}
+    write_log: list[tuple[int, int]] = []
+
+    def xk_rd64(pa: int) -> int:
+        return xbar_regs.get(pa, 0) & 0x000000FFFFFFFFFF
+
+    def xk_wr64(pa: int, val: int) -> None:
+        trunc = val & 0x000000FFFFFFFFFF
+        write_log.append((pa, trunc))
+        xbar_regs[pa] = trunc
+
+    def xk_rd32(pa: int) -> int:
+        return high_ram.get(pa, 0)
+
+    def xk_wr32(pa: int, val: int) -> None:
+        high_ram[pa] = val & 0xFFFFFFFF
+
+    cpu.xkphys_rd64 = xk_rd64
+    cpu.xkphys_wr64 = xk_wr64
+    cpu.xkphys_rd32 = xk_rd32
+    cpu.xkphys_wr32 = xk_wr32
+
+    rd_va = syms["ls2f_read_xbar_u64"][0]
+    wr_va = syms["ls2f_write_xbar_u64"][0]
+
+    # 1. Compiled ls2f_read_xbar_u64 / ls2f_write_xbar_u64 with poisoned $t2 on 40-bit silicon
+    xbar_regs[0x3FF00038] = 0x000000FFC0000000
+    cpu.gpr[10] = 0x12345678
+    cpu.call(rd_va, 0x3FF00038)
+    got_rd = ((cpu.gpr[3] & 0xFFFFFFFF) << 32) | (cpu.gpr[2] & 0xFFFFFFFF)
+    assert got_rd == 0x000000FFC0000000, f"Compiled ls2f_read_xbar_u64 40-bit read failed: 0x{got_rd:016x}"
+
+    for poison in (0x12345678, 0x76543210):
+        xbar_regs[0x3FF00038] = 0
+        cpu.gpr[10] = poison
+        cpu.call(wr_va, 0x3FF00038, 0, 0xC0000000, 0x000000FF)
+        assert xbar_regs[0x3FF00038] == 0x000000FFC0000000, (
+            f"Compiled ls2f_write_xbar_u64 corrupted with $t2=0x{poison:x}: 0x{xbar_regs[0x3FF00038]:016x}"
+        )
+
+    # 2. Execute compiled ls2f_ensure_highmem_window_ops* directly on 40-bit Loongson-2F model
+    ensure_sym = next(
+        (nm for nm in syms if nm == "ls2f_ensure_highmem_window_ops" or nm.startswith("ls2f_ensure_highmem_window_ops.")),
+        None,
+    )
+    assert ensure_sym is not None, "Missing ls2f_ensure_highmem_window_ops symbol in NT8089B.ELF"
+    ensure_va = syms[ensure_sym][0]
+
+    def load_40bit_pmon(win2=(0, 0, 0), win3=(0, 0, 0)):
+        xbar_regs.clear()
+        high_ram.clear()
+        write_log.clear()
+        wins = [
+            (0x00000000, 0x000000FFF0000000, 0x00000000),  # WIN0: 256M low DDR (40-bit)
+            (0x10000000, 0x000000FFF0000000, 0x10000001),  # WIN1: 256M PCI (40-bit)
+            win2,
+            win3,
+        ]
+        for i, (b, m, mm) in enumerate(wins):
+            xbar_regs[0x3FF00000 + i * 8] = b
+            xbar_regs[0x3FF00020 + i * 8] = m
+            xbar_regs[0x3FF00040 + i * 8] = mm
+
+    def run_ensure(mem_mb: int, hi_mb: int) -> int:
+        if ensure_sym.endswith(".constprop.0"):
+            # GCC constprop.0 propagates both &hw_ops and memsize_mb=256 -> single arg (highmem_mb) in $a0
+            cpu.call(ensure_va, hi_mb, max_steps=4000000)
+        else:
+            ops_va = 0x802FC000
+            cpu.wr32(ops_va + 0, rd_va)
+            cpu.wr32(ops_va + 4, wr_va)
+            cpu.wr32(ops_va + 8, syms["ls2f_probe_highmem_multipoint"][0])
+            cpu.call(ensure_va, ops_va, mem_mb, hi_mb, max_steps=4000000)
+        return cpu.gpr[2] & 0xFFFFFFFF
+
+    # Case A: Empty WIN3 on 512 MiB (256+256), 1 GiB (256+768), and 2 GiB (256+1792) 40-bit silicon -> XBAR=SET
+    for hi_mb, exp_mask in (
+        (256, 0x000000FFE0000000),
+        (768, 0x000000FFC0000000),
+        (1792, 0x000000FF80000000),
+    ):
+        load_40bit_pmon()
+        rc_set = run_ensure(256, hi_mb)
+        assert rc_set == 2, f"Compiled NT8089B.ELF failed 40-bit WIN3 ({hi_mb}M)! rc={rc_set}, mask=0x{xbar_regs.get(0x3FF00038, 0):016x}"
+        assert xbar_regs[0x3FF00038] == exp_mask, f"Unexpected 40-bit WIN3 mask for {hi_mb}M: 0x{xbar_regs[0x3FF00038]:016x}"
+        assert all(not (pa == 0x3FF00038 and v == 0) for pa, v in write_log), "Forbidden MASK=0 write detected!"
+
+    # Case B: PMON pre-configured 40-bit WIN3 -> must return 1 (XBAR=OK) with 0 MMIO writes
+    load_40bit_pmon(win3=(0x80000000, 0x000000FFC0000000, 0x80000000))
+    rc_ok = run_ensure(256, 768)
+    assert rc_ok == 1 and len(write_log) == 0, f"Compiled NT8089B.ELF rejected valid 40-bit PMON WIN3! rc={rc_ok}, writes={len(write_log)}"
+
+    # Case C: 40-bit WIN2 conflict in [0x80000000, 0x90000000) prefix -> must return 0 with 0 MMIO writes
+    load_40bit_pmon(win2=(0x80000000, 0x000000FFF0000000, 0x80000001))
+    rc_conf = run_ensure(256, 768)
+    assert rc_conf == 0 and len(write_log) == 0, f"Compiled NT8089B.ELF missed 40-bit prefix conflict! rc={rc_conf}, writes={len(write_log)}"
+
+    print("[PASS] G2 XBAR-40b (Executed on NT8089B.ELF machine code): 40-bit silicon readback (XBAR=SET/OK), poisoned $t2, 0 MASK=0 writes & 0-write prefix conflict verified.")
+
+
 if __name__ == "__main__":
     secs, syms = load_elf_sections_and_symbols(ELF_PATH, DBG_ELF_PATH)
     test_g1_binary_and_disassembly(secs, syms)
     test_g1_xbar_doubleword_disasm(secs, syms)
+    test_g2_xbar_40bit_machine_code(secs, syms)
     test_g2_rr01_rr02_machine_code(secs, syms)
     test_g2_b01_preflight(secs, syms)

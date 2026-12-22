@@ -701,6 +701,45 @@ int main(void)
     g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_write_count = 0;
     CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u && ls2f_win_is_unused(&g_mock_xbar[3]),
           "R1-40b: 40-bit probe failure rolls back WIN3 cleanly -> rc=0");
+
+    /* 40-bit park constants must fit in 40 bits and stay strictly above 36-bit PA [0, 64 GiB) */
+    CHECK((LS2F_XBAR_PARK_BASE & ~0x000000ffffffffffULL) == 0ULL &&
+          (LS2F_XBAR_PARK_MASK & ~0x000000ffffffffffULL) == 0ULL &&
+          LS2F_XBAR_PARK_BASE >= (1ULL << 36),
+          "R1-40b: LS2F_XBAR_PARK_BASE/MASK are valid 40-bit values outside 36-bit PA");
+
+    /* 40-bit / 64-bit / 32-bit mask encoding validation & invalid upper-bit rejection */
+    {
+        uint64_t inv = 0ULL;
+        CHECK(ls2f_valid_xbar_mask(0x000000FFE0000000ULL, &inv) && inv == 0x1FFFFFFFULL &&
+              ls2f_valid_xbar_mask(0x000000FFC0000000ULL, &inv) && inv == 0x3FFFFFFFULL &&
+              ls2f_valid_xbar_mask(0x000000FF80000000ULL, &inv) && inv == 0x7FFFFFFFULL &&
+              ls2f_valid_xbar_mask(0xFFFFFFFFC0000000ULL, &inv) && inv == 0x3FFFFFFFULL &&
+              ls2f_valid_xbar_mask(0x00000000C0000000ULL, &inv) && inv == 0x3FFFFFFFULL &&
+              !ls2f_valid_xbar_mask(0x000000FEC0000000ULL, &inv) &&
+              !ls2f_valid_xbar_mask(0x000000FFD0000000ULL, &inv) &&
+              !ls2f_valid_xbar_mask(0x0000000000000000ULL, &inv),
+              "R1-40b: accepts 40b/64b/32b masks (512M/1G/2G) & rejects invalid hi/non-contiguous/zero");
+    }
+
+    /* 40-bit pre-existing smaller 512 MiB WIN3 safely upgraded to 1 GiB (0 MASK=0 writes) */
+    memcpy(g_mock_xbar, pmon_40bit, sizeof(g_mock_xbar));
+    g_mock_xbar[3].base = 0x80000000ULL;
+    g_mock_xbar[3].mask = 0x000000FFE0000000ULL; /* 512 MiB only -> too small for 768 MiB highmem */
+    g_mock_xbar[3].mmap = 0x80000000ULL;
+    g_xbar_probe_ok = 1; g_xbar_corrupt_restore = 0; g_xbar_wrote_mask_zero = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u &&
+          g_mock_xbar[3].mask == 0x000000FFC0000000ULL && !g_xbar_wrote_mask_zero,
+          "R1-40b: upgrades pre-existing 40-bit 512 MiB WIN3 to 1 GiB without MASK=0");
+
+    /* 40-bit WIN2 prefix conflict -> rc=0 with 0 MMIO writes */
+    memcpy(g_mock_xbar, pmon_40bit, sizeof(g_mock_xbar));
+    g_mock_xbar[2].base = 0x80000000ULL;
+    g_mock_xbar[2].mask = 0x000000FFF0000000ULL;
+    g_mock_xbar[2].mmap = 0x80000001ULL;
+    g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u && g_xbar_write_count == 0,
+          "R1-40b: 40-bit WIN2 prefix conflict exits with 0 MMIO writes");
     g_xbar_truncate_40bit = 0;
 
     /* === 2. NT351-R2: Pre-Mapped Power-of-2 Anchor + Fine Grid Probe & A25 End-to-End === */
