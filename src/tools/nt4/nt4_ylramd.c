@@ -222,6 +222,9 @@ static const WCHAR g_val_diag_addr[] = {
 static const WCHAR g_val_diag_got[] = {
     'L','a','s','t','D','i','a','g','G','o','t',0
 };
+static const WCHAR g_val_diag_ver[] = {
+    'L','a','s','t','D','i','a','g','V','e','r',0
+};
 
 static void record_diag(ULONG stage, ULONG addr, ULONG got)
 {
@@ -824,6 +827,7 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
 
     if (h_magic != M0_HMEM_MAGIC || h_ver != M0_HMEM_VERSION ||
         (h_flags & M0_HMEM_FLAG_VALID) == 0u || low_mb != 256u) {
+        RtlWriteRegistryValue(0u, g_reg_params_path, g_val_diag_ver, REG_DWORD, &h_ver, 4u);
         record_diag(2u, h_magic, (low_mb << 16) | (h_flags & 0xffffu));
         return STATUS_NO_SUCH_DEVICE;
     }
@@ -845,14 +849,18 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     read_registry_overrides(&drive_letter, &max_mb);
     ULONG disk_mb = highmem_mb;
     if (max_mb > 0u) {
-        if (max_mb < RAMD_MIN_FAT16_MB)
+        if (max_mb < RAMD_MIN_FAT16_MB) {
+            record_diag(8u, max_mb, highmem_mb);
             return STATUS_NO_SUCH_DEVICE;
+        }
         if (max_mb < disk_mb)
             disk_mb = max_mb;
     }
 
-    if (!validate_highmem_bounds(base_lo, base_hi, disk_mb))
+    if (!validate_highmem_bounds(base_lo, base_hi, disk_mb)) {
+        record_diag(9u, base_lo, disk_mb);
         return STATUS_NO_SUCH_DEVICE;
+    }
 
     /* 3. RAM-01: Non-destructive multi-point hardware probe before any destructive write */
     if (!probe_highmem_range(base_lo, base_hi, disk_mb))

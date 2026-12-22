@@ -37,6 +37,42 @@ def run_c_gate(name: str, c_source: str, tmp_dir: Path) -> None:
 
 def gate_loongson2f_xbar(tmp_dir: Path) -> None:
     src = (SRC_DIR / "arc" / "nt4-boot.c").read_text(encoding="utf-8")
+    # Guard against 32-bit lw/sw on 64-bit Loongson-2F crossbar registers (0x3ff00000)
+    rd_fn = src[src.index("static uint64_t ls2f_read_xbar_u64"):src.index("static void ls2f_write_xbar_u64")]
+    wr_fn = src[src.index("static void ls2f_write_xbar_u64"):src.index("static uint32_t ls2f_xkphys_read_u32")]
+    if '"ld     %[lo], 0(%[xk])\\n\\t"' not in rd_fn or "4(%[xk])" in rd_fn:
+        raise AssertionError("ls2f_read_xbar_u64 must use atomic 64-bit ld, not 32-bit lw +4")
+    if '"sd     %[v64], 0(%[xk])\\n\\t"' not in wr_fn or "4(%[xk])" in wr_fn:
+        raise AssertionError("ls2f_write_xbar_u64 must use atomic 64-bit sd, not 32-bit sw +4")
+
+    # Guard M0_DIAG_BLOCK HMEM handoff ABI between pmon-m0-diag.h and nt4_ylramd.c
+    hdr_path = SRC_DIR / "arc" / "pmon-m0-diag.h"
+    ramd_src = (SRC_DIR / "tools" / "nt4" / "nt4_ylramd.c").read_text(encoding="utf-8")
+    import re
+    ramd_defs = dict(re.findall(r"#define\s+(M0_(?:DIAG_OFF_HIGHMEM_\w+|DIAG_OFF_MEMSIZE_MB|HMEM_\w+))\s+(0x[0-9A-Fa-f]+u?)", ramd_src))
+    abi_c = f"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include "{hdr_path}"
+int main(void) {{
+    assert(offsetof(M0_DIAG_BLOCK, memsize_mb)       == {ramd_defs["M0_DIAG_OFF_MEMSIZE_MB"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_mb)       == {ramd_defs["M0_DIAG_OFF_HIGHMEM_MB"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_base_lo)  == {ramd_defs["M0_DIAG_OFF_HIGHMEM_BASE_LO"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_base_hi)  == {ramd_defs["M0_DIAG_OFF_HIGHMEM_BASE_HI"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_magic)    == {ramd_defs["M0_DIAG_OFF_HIGHMEM_MAGIC"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_version)  == {ramd_defs["M0_DIAG_OFF_HIGHMEM_VERSION"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_flags)    == {ramd_defs["M0_DIAG_OFF_HIGHMEM_FLAGS"]});
+    assert(offsetof(M0_DIAG_BLOCK, highmem_checksum) == {ramd_defs["M0_DIAG_OFF_HIGHMEM_CHECKSUM"]});
+    assert(M0_HMEM_MAGIC   == {ramd_defs["M0_HMEM_MAGIC"]});
+    assert(M0_HMEM_VERSION == {ramd_defs["M0_HMEM_VERSION"]});
+    assert(M0_HMEM_FLAG_VALID == {ramd_defs["M0_HMEM_FLAG_VALID"]});
+    puts("M0_DIAG/YLRAMD HMEM ABI gate PASSED");
+    return 0;
+}}
+"""
+    run_c_gate("gate_m0_diag_abi", abi_c, tmp_dir)
+
     a = src.index("static bool ls2f_valid_xbar_mask")
     b = src.index("static void ls2f_read_all_xbar_wins")
     snippet = src[a:b]
