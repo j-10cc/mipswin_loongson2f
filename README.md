@@ -30,7 +30,7 @@
 
 ```text
 .
-├── LICENSE                          # MIT 开源许可证（本项目原创源码）
+├── LICENSE                          # MITNC-1.0 许可证（本项目原创源码）
 ├── THIRD_PARTY_NOTICES.md           # 第三方组件版权与原许可证声明
 ├── README.md                        # 本说明文档
 ├── docs/
@@ -96,5 +96,5 @@
 
 ## 四、许可证
 
-- 本仓库中由项目作者原创编写的全部源代码（包括 `src/arc/`、`src/drivers/`、`src/tools/`、`src/nt-toolchain/*.py`、`src/tests/` 与 `docs/`）均采用 **[MIT License](LICENSE)** 开源发布。
+- 本仓库中由项目作者原创编写的全部源代码（包括 `src/arc/`、`src/drivers/`、`src/tools/`、`src/nt-toolchain/*.py`、`src/tests/` 与 `docs/`）均采用 **[MITNC-1.0 License](LICENSE)**（MIT + NO CLAUDE）发布。
 - 本仓库中引用或包含的第三方组件与参考文件（如 `tools/qemu-8089b/`、`tools/qemu-sm712/` 中的 QEMU GPL-2.0 补丁，以及 `src/nt-toolchain/ref/` 中仅用于交叉链接符号解析的参考导入库等）均严格保留其原有版权与原许可证条款，详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
