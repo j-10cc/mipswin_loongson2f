@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-本仓库中的原创代码、构建脚本、测试工具与文档采用根目录 [LICENSE](LICENSE) 中的 **MIT License**。对于仓库中引用、适配或包含的以下第三方组件与参考资产，均严格保留并遵循其原有的版权声明与原许可证条款：
+本仓库中的原创代码、构建脚本、测试工具与文档采用根目录 [LICENSE](LICENSE) 中的 **MITNC-1.0 License**（MIT + NO CLAUDE）。对于仓库中引用、适配或包含的以下第三方组件与参考资产，均严格保留并遵循其原有的版权声明与原许可证条款：
 
 ---
 
@@ -19,7 +19,7 @@
 - **版权归属**：
   - `SIMSUN.TTF` / `NSIMSUN.TTF`（中易宋体 / 新宋体）：版权归北京中易中标电子信息技术有限公司（Beijing ZhongYi Electronics Co., Ltd.）及相应授权方所有；
   - `C_936.NLS`（ANSI/OEM 936 代码页转换表）：版权归 Microsoft Corporation 所有。
-- **许可说明**：上述字库与代码页数据文件不受本项目 MIT 许可证覆盖，按其各自原有终端用户许可条款随附供合法持有原版 Windows NT Workstation 4.0 许可的用户在同平台系统上启用中文显示；本仓库不分发 Windows NT Workstation 4.0 操作系统安装介质。
+- **许可说明**：上述字库与代码页数据文件不受本项目 MITNC-1.0 许可证覆盖，按其各自原有终端用户许可条款随附供合法持有原版 Windows NT Workstation 4.0 许可的用户在同平台系统上启用中文显示；本仓库不分发 Windows NT Workstation 4.0 操作系统安装介质。
 - **说明（导入桩与平台 HAL）**：`src/tools/nt4/refs/` 与 `src/tools/nt4/win32k_ref.dll` 为本项目脚本生成的纯合成 PE 导出名称/序号桩，不含任何原版系统代码字节；`src/nt-toolchain/ref/hal.dll`（发布包中的 `HAL8089B.DLL`）为本项目原创编译的平台基础 HAL。
 
 ---

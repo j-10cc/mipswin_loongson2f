@@ -30,7 +30,7 @@
 
 ```text
 .
-├── LICENSE                          # MIT 开源许可证（本项目原创源码、脚本与文档）
+├── LICENSE                          # MITNC-1.0 许可证（本项目原创源码、脚本与文档）
 ├── THIRD_PARTY_NOTICES.md           # 第三方组件与参考资产版权及原许可证声明
 ├── README.md                        # 项目总览与编译说明（本文档）
 ├── docs/
@@ -98,5 +98,5 @@ python3 src/tools/nt4/verify_f01_f12_nt4.py --build-test --run-qemu
 
 ## 四、开源许可证声明
 
-- 本项目原创源码、构建与打包工具、自动化测试套件及项目文档（位于 `src/` 与 `docs/`）采用 **[MIT License](LICENSE)** 开源发布。
+- 本项目原创源码、构建与打包工具、自动化测试套件及项目文档（位于 `src/` 与 `docs/`）采用 **[MITNC-1.0 License](LICENSE)**（MIT + NO CLAUDE）发布。
 - 本仓库中引用或包含的第三方组件与参考资产（如 `tools/qemu-8089b/`、`tools/qemu-sm712/` 中的 QEMU `GPL-2.0-or-later` 补丁与设备模型，以及 `src/assets/zh-display/` 中的可选字库与代码页组件等）均严格保留其原有版权与原许可证条款，详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
