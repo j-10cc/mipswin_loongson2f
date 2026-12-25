@@ -202,21 +202,33 @@ static int setup_cb_has_sectors(void *ctx, unsigned n)
     return (n >= 1u && n <= ARC_FAT_MAX_PARTITIONS && files.partitions[n - 1u].sectors != 0u) ? 1 : 0;
 }
 
-static int setup_cb_has_valid_tag(void *ctx, unsigned n)
+static int setup_cb_probe_tag(void *ctx, unsigned n)
 {
     (void)ctx;
+    if (n < 1u || n > ARC_FAT_MAX_PARTITIONS || !files.partitions[n - 1u].sectors)
+        return 0;
+    const uint8_t t = files.partitions[n - 1u].mbr_type;
+    /* Match src/arc/fat.c:170: explicitly non-FAT16 partitions cannot hold NTDEST.TAG */
+    if (t != 0x04u && t != 0x06u && t != 0x0eu)
+        return 0;
     static const char marker[] = "8089B SETUP TARGET 899\n";
     static char path[] = ARC_FAT_DISK_PATH "partition(00)\\NTDEST.TAG";
     const unsigned digit = sizeof(ARC_FAT_DISK_PATH "partition(") - 1u;
     path[digit]     = (char)('0' + n / 10u);
     path[digit + 1] = (char)('0' + n % 10u);
     uint32_t fd = 0u, got = 0u;
-    if (arc_fat_open(&files, path, ARC_OPEN_READ_ONLY, &fd) != ARC_SUCCESS)
+    int32_t open_rc = arc_fat_open(&files, path, ARC_OPEN_READ_ONLY, &fd);
+    if (open_rc == ARC_ENOENT || open_rc == ARC_ENODEV ||
+        open_rc == ARC_EISDIR || open_rc == ARC_ENOTDIR)
         return 0;
+    if (open_rc != ARC_SUCCESS)
+        return -1; /* FAT16 open/mount I/O error -> uniqueness cannot be proven */
     char data[sizeof(marker)];
-    int status = arc_fat_read(&files, fd, data, sizeof(data), &got);
+    int32_t rd_rc = arc_fat_read(&files, fd, data, sizeof(data), &got);
     arc_fat_close(&files, fd);
-    if (status || got != sizeof(marker) - 1u)
+    if (rd_rc != ARC_SUCCESS)
+        return -1; /* FAT16 read I/O error -> uniqueness cannot be proven */
+    if (got != sizeof(marker) - 1u)
         return 0;
     for (unsigned i = 0u; i < got; ++i) {
         if (data[i] != marker[i])
@@ -232,8 +244,10 @@ static int setup_cb_has_setupldr(void *ctx, unsigned n)
 }
 #endif
 
-__attribute__((section(".pde.text"), noinline)) int arc_select_strict_setup_partition(void)
+__attribute__((section(".pde.text"), noinline)) int arc_select_strict_setup_partition_ex(unsigned *out_err_part)
 {
+    if (out_err_part)
+        *out_err_part = 0u;
 #ifdef ARC_PMON_UI_PREVIEW
     if (files.partitions[0].mbr_type != 6 && files.partitions[0].mbr_type != 14 &&
         files.partitions[0].mbr_type != 4) return 0;
@@ -241,11 +255,16 @@ __attribute__((section(".pde.text"), noinline)) int arc_select_strict_setup_part
         if (files.partitions[i].sectors) return 0;
     return nt_set_environment_variable("SystemPartition", ARC_FAT_PARTITION_PATH) == ARC_SUCCESS;
 #else
-    const unsigned target = arc_eval_strict_setup_target(
+    const unsigned target = arc_eval_strict_setup_target_ex(
         NULL, ARC_FAT_MAX_PARTITIONS,
-        setup_cb_has_sectors, setup_cb_has_valid_tag, setup_cb_has_setupldr);
+        setup_cb_has_sectors, setup_cb_probe_tag, setup_cb_has_setupldr, out_err_part);
     return target ? set_system_partition_num(target) : 0;
 #endif
+}
+
+__attribute__((section(".pde.text"), noinline)) int arc_select_strict_setup_partition(void)
+{
+    return arc_select_strict_setup_partition_ex(NULL);
 }
 #endif
 

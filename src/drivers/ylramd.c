@@ -161,7 +161,9 @@ typedef struct {
 #define RAMD_LOW_EXCLUDED_LIMIT          0x20000000u /* Reject low RAM + PCI/MMIO [0, 512 MiB) */
 #define RAMD_PA36_LIMIT_HI               0x00000010u /* 36-bit MIPS PA ceiling = 0x10_00000000 */
 #define RAMD_PROBE_BATCH_MAX             64u         /* Max simultaneously pre-mapped probe pages */
-#define RAMD_PROBE_MAX_ANCHORS           24u         /* Page 0 + A12..A32 power-of-2 + last page */
+#define RAMD_PROBE_GROUP_MAX             32u         /* Max non-anchor grid pages per cross-pair group */
+#define RAMD_PROBE_MAX_GRID              256u        /* Max non-anchor interior grid sample points */
+#define RAMD_PROBE_MAX_ANCHORS           24u         /* Page 0 + A12..A31 power-of-2 + last page */
 
 #ifdef YLRAMD_HOST_TEST
 extern const volatile ULONG *g_host_m0_diag_ptr;
@@ -418,12 +420,16 @@ static BOOLEAN probe_run_batch(ULONG base_lo, ULONG base_hi,
     return ok;
 }
 
-/* NT351-R2: Non-destructive pre-mapped probe combining:
- *   1. Mandatory Anchor Set (page 0, ALL power-of-two byte offsets 4 KiB .. 2 GiB covering
- *      address lines A12..A31 including A25=32 MiB & A26=64 MiB, and exact last 4 KiB page),
- *      kept present in EVERY batch;
- *   2. Fine interior MiB grid (1 MiB stride up to 256 MiB; <= 17 MiB stride up to 4095 MiB)
- *      partitioned into batches of <= 64 total pre-mapped pages. */
+/* NT351-R2 + M01: Non-destructive pre-mapped ALL-PAIRS anti-alias probe across the entire
+ * sampled set (anchors + fine interior MiB grid):
+ *   1. Anchor Set (page 0, ALL power-of-two byte offsets 4 KiB .. 2 GiB covering A12..A31
+ *      including A25=32 MiB & A26=64 MiB, and exact last 4 KiB page; <= 22 pages).
+ *   2. Fine interior MiB grid (1 MiB stride up to 256 MiB; <= 18 MiB stride up to 4095 MiB)
+ *      partitioned into groups of <= 32 pages.
+ *   3. Phase A: run pre-mapped batch (anchors U group[g]) for every group g (<= 54 pages).
+ *   4. Phase B: run pre-mapped batch (group[g1] U group[g2]) for every pair 0 <= g1 < g2
+ *      (<= 64 pages), guaranteeing EVERY pair of sampled pages co-exists in at least one
+ *      pre-mapped batch with unconditional reverse-order restoration before unmapping. */
 static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
 {
     if (!validate_highmem_range(base_lo, base_hi, size_mb))
@@ -443,7 +449,7 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
 
     /* Anchors for address lines A12..A31 (4 KiB .. 2 GiB) */
     for (ULONG bit = 12u; bit <= 31u && n_anc + 1u < RAMD_PROBE_MAX_ANCHORS; ++bit) {
-        ULONG o_lo = 1u << bit;
+        ULONG o_lo = (ULONG)1u << bit;
         ULONG o_hi = 0u;
         if (!pa64_lt(o_lo, o_hi, last_lo, last_hi))
             break;
@@ -457,15 +463,12 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
     anc_hi[n_anc] = last_hi;
     ++n_anc;
 
-    ULONG batch_lo[RAMD_PROBE_BATCH_MAX];
-    ULONG batch_hi[RAMD_PROBE_BATCH_MAX];
-    const ULONG max_grid_per_batch = RAMD_PROBE_BATCH_MAX - n_anc;
+    /* Collect all non-anchor interior grid MiB offsets (<= 256 points) */
+    ULONG grid_mb[RAMD_PROBE_MAX_GRID];
+    ULONG n_grid = 0u;
     const ULONG stride_mb = (size_mb <= 256u) ? 1u : ((size_mb + 239u) / 240u);
 
-    ULONG n_batch = 0u;
-    BOOLEAN ran_any = FALSE;
-
-    for (ULONG mb = stride_mb; mb < size_mb; mb += stride_mb) {
+    for (ULONG mb = stride_mb; mb < size_mb && n_grid < RAMD_PROBE_MAX_GRID; mb += stride_mb) {
         ULONG o_lo = mb << 20;
         ULONG o_hi = mb >> 12;
         BOOLEAN is_anc = FALSE;
@@ -475,37 +478,63 @@ static BOOLEAN probe_highmem_range(ULONG base_lo, ULONG base_hi, ULONG size_mb)
                 break;
             }
         }
-        if (is_anc)
-            continue;
-
-        if (n_batch == 0u) {
-            for (ULONG a = 0u; a < n_anc; ++a) {
-                batch_lo[a] = anc_lo[a];
-                batch_hi[a] = anc_hi[a];
-            }
-            n_batch = n_anc;
-        }
-        batch_lo[n_batch] = o_lo;
-        batch_hi[n_batch] = o_hi;
-        ++n_batch;
-
-        if (n_batch - n_anc >= max_grid_per_batch) {
-            if (!probe_run_batch(base_lo, base_hi, batch_lo, batch_hi, n_batch))
-                return FALSE;
-            ran_any = TRUE;
-            n_batch = 0u;
-        }
+        if (!is_anc)
+            grid_mb[n_grid++] = mb;
     }
 
-    if (n_batch > 0u) {
+    if (n_grid == 0u)
+        return probe_run_batch(base_lo, base_hi, anc_lo, anc_hi, n_anc);
+
+    ULONG batch_lo[RAMD_PROBE_BATCH_MAX];
+    ULONG batch_hi[RAMD_PROBE_BATCH_MAX];
+    const ULONG n_groups = (n_grid + RAMD_PROBE_GROUP_MAX - 1u) / RAMD_PROBE_GROUP_MAX;
+
+    /* Phase A: anchors U group[g] for every group g (<= 22 + 32 = 54 pages) */
+    for (ULONG g = 0u; g < n_groups; ++g) {
+        ULONG n_batch = 0u;
+        for (ULONG a = 0u; a < n_anc; ++a) {
+            batch_lo[n_batch] = anc_lo[a];
+            batch_hi[n_batch] = anc_hi[a];
+            ++n_batch;
+        }
+        ULONG start = g * RAMD_PROBE_GROUP_MAX;
+        ULONG end   = start + RAMD_PROBE_GROUP_MAX;
+        if (end > n_grid)
+            end = n_grid;
+        for (ULONG k = start; k < end; ++k) {
+            batch_lo[n_batch] = grid_mb[k] << 20;
+            batch_hi[n_batch] = grid_mb[k] >> 12;
+            ++n_batch;
+        }
         if (!probe_run_batch(base_lo, base_hi, batch_lo, batch_hi, n_batch))
             return FALSE;
-        ran_any = TRUE;
     }
 
-    if (!ran_any) {
-        if (!probe_run_batch(base_lo, base_hi, anc_lo, anc_hi, n_anc))
-            return FALSE;
+    /* Phase B: group[g1] U group[g2] for all pairs 0 <= g1 < g2 (<= 32 + 32 = 64 pages) */
+    for (ULONG g1 = 0u; g1 < n_groups; ++g1) {
+        ULONG s1 = g1 * RAMD_PROBE_GROUP_MAX;
+        ULONG e1 = s1 + RAMD_PROBE_GROUP_MAX;
+        if (e1 > n_grid)
+            e1 = n_grid;
+        for (ULONG g2 = g1 + 1u; g2 < n_groups; ++g2) {
+            ULONG s2 = g2 * RAMD_PROBE_GROUP_MAX;
+            ULONG e2 = s2 + RAMD_PROBE_GROUP_MAX;
+            if (e2 > n_grid)
+                e2 = n_grid;
+            ULONG n_batch = 0u;
+            for (ULONG k = s1; k < e1; ++k) {
+                batch_lo[n_batch] = grid_mb[k] << 20;
+                batch_hi[n_batch] = grid_mb[k] >> 12;
+                ++n_batch;
+            }
+            for (ULONG k = s2; k < e2; ++k) {
+                batch_lo[n_batch] = grid_mb[k] << 20;
+                batch_hi[n_batch] = grid_mb[k] >> 12;
+                ++n_batch;
+            }
+            if (!probe_run_batch(base_lo, base_hi, batch_lo, batch_hi, n_batch))
+                return FALSE;
+        }
     }
 
     return TRUE;

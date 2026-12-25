@@ -91,7 +91,7 @@ build/pmon-pci-call.o: pci-call.S | build
 build/pmon-native-console-file.o: file.c file.h | build
 	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
-build/pmon-m0-boot.o: pmon-m0-boot.c pmon-boot-r14-framebuf.h | build
+build/pmon-m0-boot.o: pmon-m0-boot.c pmon-boot-r14-framebuf.h ls2f-xbar.h pmon-m0-diag.h | build
 	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) $(CFLAGS) -Os -ffunction-sections -fdata-sections $(CLEAN_FLAGS) -c $< -o $@
 
 build/pmon-m0-diag.o: pmon-m0-diag.c pmon-m0-diag.h | build
@@ -103,7 +103,7 @@ build/pmon-m2-hal.o: pmon-m2-hal.c pmon-m0-diag.h | build
 build/pmon-m0-entry.o: pmon-m0-entry.S pmon-uncached-r9-entry.S | build
 	$(CROSS_COMPILE)gcc $(M0_PMON_FLAGS) -g -c $< -o $@
 
-build/pmon-clean-provider.o: pmon-clean-provider.c qemu.c fat-source-generated.h | build
+build/pmon-clean-provider.o: pmon-clean-provider.c qemu.c setup-target.h fat-source-generated.h | build
 	$(CROSS_COMPILE)gcc $(PMON_FLAGS) $(CFLAGS) -Os -DARC_PMON_SETUP -DARC_PMON_NATIVE -DARC_QEMU_FAT -DARC_QEMU_ECOFF -DARC_QEMU_NT -c $< -o $@
 
 build/pmon-m0-console.o: pmon-sm712-console.c pmon-text-console.c | build

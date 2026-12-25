@@ -156,9 +156,9 @@ static inline bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4
 
 /* Permit reprogramming WIN3 ONLY if it is:
  *  (a) strictly all-zero (unused), OR
- *  (b) already a valid 8089B 0x80000000 DDR port-0 window, OR
+ *  (b) already a valid 8089B 0x80000000 DDR port-0 window (may carry valid DDR attr bits [19:2]), OR
  *  (c) the real Yeeloong 8089B PMON unused 1 MiB DDR reset placeholder at
- *      BASE=0xFFFFFFFF_F0000000 (or 0x...FFF00000), MASK=0x...FFF00000 (1 MiB), MMAP=0.
+ *      BASE=0xFFFFFFFF_F0000000 (or 0x...FFF00000), MASK=0x...FFF00000 (1 MiB), MMAP==0ULL (exact).
  * Never touch low-RAM, PCI, Local, non-zero-MMAP MASK=0, or unrelated active high windows. */
 static inline bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
@@ -167,15 +167,15 @@ static inline bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
     uint64_t inv = 0ULL;
     if (!ls2f_valid_xbar_mask(w3->mask, &inv))
         return false;
-    if ((w3->base & inv) != 0ULL || (w3->mmap & 3ULL) != 0ULL)
+    if ((w3->base & inv) != 0ULL)
         return false;
     if (w3->base == 0x80000000ULL)
-        return true;
+        return (w3->mmap & 3ULL) == 0ULL;
     const uint32_t b_hi = (uint32_t)(w3->base >> 32);
     const uint32_t b_lo = (uint32_t)(w3->base & 0xffffffffULL);
     return ((b_lo == 0xf0000000u || b_lo == 0xfff00000u) &&
             (b_hi == 0xffffffffu || b_hi == 0x000000ffu || b_hi == 0u) &&
-            inv == 0x000fffffULL && (w3->mmap & ~0xfffffULL) == 0ULL);
+            inv == 0x000fffffULL && w3->mmap == 0ULL);
 }
 
 static inline void ls2f_read_all_xbar_wins_ops(const struct ls2f_xbar_ops *ops,
@@ -273,12 +273,23 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
     if (!touched_hw)
         return 0u;
 
-    /* Restore original WIN3 (park first, never MASK=0 transition) and verify readback. */
+    /* Restore original WIN3 cleanly with ZERO transient overlap on low 256 MiB [0, 0x10000000):
+     *  - First park WIN3 outside 36-bit PA (BASE=0xF0_0000_0000, MASK=0xFF_F000_0000).
+     *  - For an all-zero original slot: write MMAP=0, then MASK=0 while BASE is still PARK_BASE != 0
+     *    (per §2.1.6 (PA & 0) == PARK_BASE is ALWAYS FALSE -> zero hits!), then clear BASE=0.
+     *  - For a non-zero original slot (0x80000000 or PMON placeholder): write MMAP, BASE, MASK;
+     *    BASE is never 0 so WIN3 never overlaps WIN0 at any intermediate MMIO write. */
     ops->write_u64(0x3ff00018u, LS2F_XBAR_PARK_BASE);
     ops->write_u64(0x3ff00038u, LS2F_XBAR_PARK_MASK);
-    ops->write_u64(0x3ff00058u, wins[3].mmap);
-    ops->write_u64(0x3ff00018u, wins[3].base);
-    ops->write_u64(0x3ff00038u, wins[3].mask);
+    if (ls2f_win_is_unused(&wins[3])) {
+        ops->write_u64(0x3ff00058u, 0ULL);
+        ops->write_u64(0x3ff00038u, 0ULL);
+        ops->write_u64(0x3ff00018u, 0ULL);
+    } else {
+        ops->write_u64(0x3ff00058u, wins[3].mmap);
+        ops->write_u64(0x3ff00018u, wins[3].base);
+        ops->write_u64(0x3ff00038u, wins[3].mask);
+    }
     const uint64_t rb_base = ops->read_u64(0x3ff00018u);
     const uint64_t rb_mask = ops->read_u64(0x3ff00038u);
     const uint64_t rb_mmap = ops->read_u64(0x3ff00058u);

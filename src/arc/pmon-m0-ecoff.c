@@ -209,7 +209,7 @@ static uint32_t choose_boot_mode(bool has_os, bool has_setup)
     return 1u;
 }
 
-extern int arc_select_strict_setup_partition(void);
+extern int arc_select_strict_setup_partition_ex(unsigned *out_err_part);
 
 int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_memory_map *memory_map,
                          const struct arc_memory_region *regions, uint32_t region_count)
@@ -236,9 +236,20 @@ int arc_qemu_ecoff_start(const struct arc_firmware_vector *vector, struct arc_me
     const bool has_setup = probe_file(vector, setup_loader_path, SETUP_LOADER_SIZE);
     m0_boot_mode = choose_boot_mode(has_os, has_setup);
     if (m0_boot_mode == 2u) {
-        if (!arc_select_strict_setup_partition()) {
-            menu_print("\r\n  [SETUP ABORT] Multi-partition disk requires a unique valid NTDEST.TAG\r\n"
-                       "                on the target FAT16 volume.\r\n");
+        unsigned err_part = 0u;
+        if (!arc_select_strict_setup_partition_ex(&err_part)) {
+            if (err_part != 0u) {
+                static char io_msg[] =
+                    "\r\n  [SETUP ABORT] I/O error reading NTDEST.TAG on partition(00).\r\n"
+                    "                Cannot verify unique target FAT16 volume.\r\n";
+                const unsigned digit = sizeof("\r\n  [SETUP ABORT] I/O error reading NTDEST.TAG on partition(") - 1u;
+                io_msg[digit]      = (char)('0' + err_part / 10u);
+                io_msg[digit + 1u] = (char)('0' + err_part % 10u);
+                menu_print(io_msg);
+            } else {
+                menu_print("\r\n  [SETUP ABORT] Multi-partition disk requires a unique valid NTDEST.TAG\r\n"
+                           "                on the target FAT16 volume.\r\n");
+            }
             return 0x21;
         }
     }

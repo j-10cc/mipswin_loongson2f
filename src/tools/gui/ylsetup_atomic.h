@@ -87,122 +87,161 @@ static BOOL yl_atomic_replace_rollback(YL_REPLACE_TX *tx)
     return 1u;
 }
 
+#ifndef REG_EXPAND_SZ
+#define REG_EXPAND_SZ 2u
+#endif
+
+/* Raw typed registry value snapshot (preserves REG_SZ, REG_EXPAND_SZ, REG_DWORD, exact cb & bytes) */
+typedef struct {
+    BOOL  exists;
+    DWORD type;
+    DWORD cb;
+    BYTE  data[520];
+} YL_REG_VAL_SNAP;
+
 /* Snapshot of SYSTEM\CurrentControlSet\Services\ylramd (+ Parameters) & SCM state */
 typedef struct {
-    BOOL  scm_existed;
-    BOOL  svc_key_existed;
-    BOOL  params_key_existed;
-    BOOL  has_type;
-    DWORD val_type;
-    BOOL  has_start;
-    DWORD val_start;
-    BOOL  has_err;
-    DWORD val_err;
-    BOOL  has_img;
-    WCHAR val_img[260];
-    BOOL  has_disp;
-    WCHAR val_disp[160];
-    BOOL  has_grp;
-    WCHAR val_grp[96];
-    BOOL  has_letter;
-    WCHAR val_letter[16];
+    BOOL            scm_existed;
+    BOOL            svc_key_existed;
+    BOOL            params_key_existed;
+    YL_REG_VAL_SNAP v_type;
+    YL_REG_VAL_SNAP v_start;
+    YL_REG_VAL_SNAP v_err;
+    YL_REG_VAL_SNAP v_img;
+    YL_REG_VAL_SNAP v_disp;
+    YL_REG_VAL_SNAP v_grp;
+    YL_REG_VAL_SNAP v_letter;
 } YL_RAMDISK_SNAP;
 
-static BOOL yl_snap_read_dword(HKEY hk, const WCHAR *name, DWORD *out_val)
+static BOOL yl_snap_read_val(HKEY hk, const WCHAR *name, YL_REG_VAL_SNAP *out)
 {
-    DWORD type = 0u, val = 0u, cb = sizeof(val);
-    if (RegQueryValueExW(hk, name, 0, &type, (BYTE *)&val, &cb) == 0 &&
-        type == REG_DWORD && cb == 4u) {
-        *out_val = val;
+    out->exists = 0u;
+    out->type   = 0u;
+    out->cb     = 0u;
+    DWORD type = 0u, cb = sizeof(out->data);
+    LONG rc = RegQueryValueExW(hk, name, 0, &type, out->data, &cb);
+    if (rc == 2 /* ERROR_FILE_NOT_FOUND */)
+        return 1u; /* Confirmed absent */
+    if (rc == 0 && cb <= sizeof(out->data)) {
+        out->exists = 1u;
+        out->type   = type;
+        out->cb     = cb;
+        /* Keep a trailing NUL WCHAR past cb when space permits for safe WCHAR* SCM restore */
+        if (cb + 2u <= sizeof(out->data)) {
+            out->data[cb]     = 0u;
+            out->data[cb + 1] = 0u;
+        }
         return 1u;
     }
-    return 0u;
+    return 0u; /* Read error (e.g. ERROR_ACCESS_DENIED=5, ERROR_MORE_DATA=234) -> abort before mutating */
 }
 
-static BOOL yl_snap_read_sz(HKEY hk, const WCHAR *name, WCHAR *buf, DWORD buf_bytes)
-{
-    DWORD type = 0u, cb = buf_bytes;
-    if (RegQueryValueExW(hk, name, 0, &type, (BYTE *)buf, &cb) == 0 &&
-        type == REG_SZ && cb >= 2u && cb <= buf_bytes) {
-        buf[(buf_bytes / 2u) - 1u] = 0u;
-        return 1u;
-    }
-    return 0u;
-}
-
-static void yl_ramdisk_capture_snapshot(YL_RAMDISK_SNAP *s)
+/* M04: Capture pre-install SCM & Registry snapshot strictly.
+ * Returns 1 ONLY when every inspected object is either read cleanly or confirmed absent
+ * (ERROR_FILE_NOT_FOUND / ERROR_SERVICE_DOES_NOT_EXIST). Returns 0 on any access/read failure
+ * so the caller aborts BEFORE touching files, SCM, or Registry. */
+static BOOL yl_ramdisk_capture_snapshot(YL_RAMDISK_SNAP *s)
 {
     for (DWORD i = 0u; i < (DWORD)sizeof(*s); ++i)
         ((BYTE *)s)[i] = 0u;
 
     SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
-    if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
-        if (svc) {
-            s->scm_existed = 1u;
-            CloseServiceHandle(svc);
+    if (!scm)
+        return 0u;
+    SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
+    if (svc) {
+        s->scm_existed = 1u;
+        CloseServiceHandle(svc);
+    } else {
+        DWORD err = GetLastError();
+        if (err != 1060u /* ERROR_SERVICE_DOES_NOT_EXIST */) {
+            CloseServiceHandle(scm);
+            return 0u;
         }
-        CloseServiceHandle(scm);
     }
+    CloseServiceHandle(scm);
 
     HKEY hk = 0;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      u"SYSTEM\\CurrentControlSet\\Services\\ylramd",
-                      0u, KEY_ALL_ACCESS, &hk) == 0) {
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                            u"SYSTEM\\CurrentControlSet\\Services\\ylramd",
+                            0u, KEY_ALL_ACCESS, &hk);
+    if (rc == 0) {
         s->svc_key_existed = 1u;
-        s->has_type  = yl_snap_read_dword(hk, u"Type", &s->val_type);
-        s->has_start = yl_snap_read_dword(hk, u"Start", &s->val_start);
-        s->has_err   = yl_snap_read_dword(hk, u"ErrorControl", &s->val_err);
-        s->has_img   = yl_snap_read_sz(hk, u"ImagePath", s->val_img, sizeof(s->val_img));
-        s->has_disp  = yl_snap_read_sz(hk, u"DisplayName", s->val_disp, sizeof(s->val_disp));
-        s->has_grp   = yl_snap_read_sz(hk, u"Group", s->val_grp, sizeof(s->val_grp));
+        BOOL ok = 1u;
+        if (!yl_snap_read_val(hk, u"Type", &s->v_type))        ok = 0u;
+        if (!yl_snap_read_val(hk, u"Start", &s->v_start))      ok = 0u;
+        if (!yl_snap_read_val(hk, u"ErrorControl", &s->v_err)) ok = 0u;
+        if (!yl_snap_read_val(hk, u"ImagePath", &s->v_img))    ok = 0u;
+        if (!yl_snap_read_val(hk, u"DisplayName", &s->v_disp)) ok = 0u;
+        if (!yl_snap_read_val(hk, u"Group", &s->v_grp))        ok = 0u;
         RegCloseKey(hk);
+        if (!ok)
+            return 0u;
+    } else if (rc != 2 /* ERROR_FILE_NOT_FOUND */) {
+        return 0u;
     }
 
     HKEY hkp = 0;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
-                      0u, KEY_ALL_ACCESS, &hkp) == 0) {
+    rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                       u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
+                       0u, KEY_ALL_ACCESS, &hkp);
+    if (rc == 0) {
         s->params_key_existed = 1u;
-        s->has_letter = yl_snap_read_sz(hkp, u"DriveLetter", s->val_letter, sizeof(s->val_letter));
+        BOOL ok = yl_snap_read_val(hkp, u"DriveLetter", &s->v_letter);
         RegCloseKey(hkp);
+        if (!ok)
+            return 0u;
+    } else if (rc != 2 /* ERROR_FILE_NOT_FOUND */) {
+        return 0u;
     }
+
+    return 1u;
 }
 
-static BOOL yl_restore_or_del_dword(HKEY hk, const WCHAR *name, BOOL had, DWORD val)
+static BOOL yl_restore_or_del_val(HKEY hk, const WCHAR *name, const YL_REG_VAL_SNAP *v)
 {
-    if (had)
-        return RegSetValueExW(hk, name, 0u, REG_DWORD, (const BYTE *)&val, 4u) == 0;
+    if (v->exists)
+        return RegSetValueExW(hk, name, 0u, v->type, v->data, v->cb) == 0;
     LONG rc = RegDeleteValueW(hk, name);
     return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? 1u : 0u;
 }
 
-static BOOL yl_restore_or_del_sz(HKEY hk, const WCHAR *name, BOOL had, const WCHAR *val)
+static BOOL yl_snap_as_dword(const YL_REG_VAL_SNAP *v, DWORD *out_dw)
 {
-    if (had) {
-        DWORD n = 0u;
-        while (val[n]) ++n;
-        return RegSetValueExW(hk, name, 0u, REG_SZ, (const BYTE *)val, (n + 1u) * 2u) == 0;
-    }
-    LONG rc = RegDeleteValueW(hk, name);
-    return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? 1u : 0u;
+    if (!v->exists || v->type != REG_DWORD || v->cb != 4u)
+        return 0u;
+    *out_dw = (DWORD)v->data[0] | ((DWORD)v->data[1] << 8) |
+              ((DWORD)v->data[2] << 16) | ((DWORD)v->data[3] << 24);
+    return 1u;
+}
+
+static const WCHAR *yl_snap_as_wstr(const YL_REG_VAL_SNAP *v)
+{
+    if (!v->exists || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->cb < 2u)
+        return 0;
+    return (const WCHAR *)v->data;
 }
 
 /* Undo any service / registry mutations performed during a failed step_install_ramdisk().
- * Returns 1 if service & registry state was cleanly restored, 0 if manual cleanup is needed. */
-static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s)
+ * Returns 1 ONLY if every required SCM & Registry restoration succeeded; 0 if manual cleanup is needed. */
+static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s, BOOL created_params)
 {
     BOOL ok = 1u;
     if (!s->svc_key_existed && !s->scm_existed) {
         /* Fresh install failed mid-way: delete Parameters/Security/Enum keys, SCM service, and Services\ylramd */
-        RegDeleteKeyW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters");
+        if (created_params)
+            RegDeleteKeyW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters");
         SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
-        if (scm) {
+        if (!scm) {
+            ok = 0u;
+        } else {
             SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
             if (svc) {
                 if (!DeleteService(svc))
                     ok = 0u;
                 CloseServiceHandle(svc);
+            } else if (GetLastError() != 1060u /* ERROR_SERVICE_DOES_NOT_EXIST */) {
+                ok = 0u;
             }
             CloseServiceHandle(scm);
         }
@@ -211,10 +250,13 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s)
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Enum");
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, u"SYSTEM\\CurrentControlSet\\Services\\ylramd");
         HKEY hchk = 0;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                          u"SYSTEM\\CurrentControlSet\\Services\\ylramd",
-                          0u, KEY_ALL_ACCESS, &hchk) == 0) {
+        LONG chk_rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                                    u"SYSTEM\\CurrentControlSet\\Services\\ylramd",
+                                    0u, KEY_ALL_ACCESS, &hchk);
+        if (chk_rc == 0) {
             RegCloseKey(hchk);
+            ok = 0u;
+        } else if (chk_rc != 2 /* ERROR_FILE_NOT_FOUND */) {
             ok = 0u;
         }
         return ok;
@@ -222,34 +264,66 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s)
 
     if (!s->scm_existed) {
         SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
-        if (scm) {
+        if (!scm) {
+            ok = 0u;
+        } else {
             SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
             if (svc) {
                 if (!DeleteService(svc))
                     ok = 0u;
                 CloseServiceHandle(svc);
+            } else if (GetLastError() != 1060u) {
+                ok = 0u;
             }
             CloseServiceHandle(scm);
         }
     }
 
-    /* Overwrite install failed mid-way: restore previous registry values & SCM config */
+    /* Overwrite install failed mid-way: restore previous registry values (with exact types) & SCM config */
     if (!s->params_key_existed) {
-        LONG rc = RegDeleteKeyW(HKEY_LOCAL_MACHINE,
-                                u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters");
-        if (rc != 0 && rc != 2)
-            ok = 0u;
+        if (created_params) {
+            LONG rc = RegDeleteKeyW(HKEY_LOCAL_MACHINE,
+                                    u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters");
+            if (rc != 0 && rc != 2)
+                ok = 0u;
+        }
     } else {
         HKEY hkp = 0;
         DWORD disp = 0u;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                             u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
                             0u, 0, 0u, KEY_ALL_ACCESS, 0, &hkp, &disp) == 0) {
-            if (!yl_restore_or_del_sz(hkp, u"DriveLetter", s->has_letter, s->val_letter))
+            if (!yl_restore_or_del_val(hkp, u"DriveLetter", &s->v_letter))
                 ok = 0u;
             RegCloseKey(hkp);
         } else {
             ok = 0u;
+        }
+    }
+
+    if (s->scm_existed) {
+        DWORD dw_type = 0u, dw_start = 0u, dw_err = 0u;
+        const WCHAR *ws_img  = yl_snap_as_wstr(&s->v_img);
+        const WCHAR *ws_grp  = yl_snap_as_wstr(&s->v_grp);
+        const WCHAR *ws_disp = yl_snap_as_wstr(&s->v_disp);
+        if (yl_snap_as_dword(&s->v_type, &dw_type) &&
+            yl_snap_as_dword(&s->v_start, &dw_start) &&
+            yl_snap_as_dword(&s->v_err, &dw_err) && ws_img) {
+            SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
+            if (!scm) {
+                ok = 0u;
+            } else {
+                SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
+                if (!svc) {
+                    ok = 0u;
+                } else {
+                    if (!ChangeServiceConfigW(svc, dw_type, dw_start, dw_err,
+                                              ws_img, ws_grp, 0, 0, 0, 0, ws_disp))
+                        ok = 0u;
+                    CloseServiceHandle(svc);
+                }
+                CloseServiceHandle(scm);
+            }
         }
     }
 
@@ -259,29 +333,15 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s)
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                             u"SYSTEM\\CurrentControlSet\\Services\\ylramd",
                             0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) == 0) {
-            if (!yl_restore_or_del_dword(hk, u"Type", s->has_type, s->val_type))          ok = 0u;
-            if (!yl_restore_or_del_dword(hk, u"Start", s->has_start, s->val_start))       ok = 0u;
-            if (!yl_restore_or_del_dword(hk, u"ErrorControl", s->has_err, s->val_err))    ok = 0u;
-            if (!yl_restore_or_del_sz(hk, u"ImagePath", s->has_img, s->val_img))          ok = 0u;
-            if (!yl_restore_or_del_sz(hk, u"DisplayName", s->has_disp, s->val_disp))      ok = 0u;
-            if (!yl_restore_or_del_sz(hk, u"Group", s->has_grp, s->val_grp))              ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"Type", &s->v_type))        ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"Start", &s->v_start))      ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"ErrorControl", &s->v_err)) ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"ImagePath", &s->v_img))    ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"DisplayName", &s->v_disp)) ok = 0u;
+            if (!yl_restore_or_del_val(hk, u"Group", &s->v_grp))        ok = 0u;
             RegCloseKey(hk);
         } else {
             ok = 0u;
-        }
-    }
-
-    if (s->scm_existed && s->has_type && s->has_start && s->has_err && s->has_img) {
-        SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
-        if (scm) {
-            SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
-            if (svc) {
-                ChangeServiceConfigW(svc, s->val_type, s->val_start, s->val_err,
-                                     s->val_img, s->has_grp ? s->val_grp : 0,
-                                     0, 0, 0, 0, s->has_disp ? s->val_disp : 0);
-                CloseServiceHandle(svc);
-            }
-            CloseServiceHandle(scm);
         }
     }
     return ok;
@@ -296,14 +356,17 @@ static BOOL yl_install_ramdisk_tx(
     BOOL *out_svc_rollback_failed)
 {
     *out_svc_rollback_failed = 0u;
+    yl_replace_tx_init(out_tx, d_sys);
+
     YL_RAMDISK_SNAP snap;
-    yl_ramdisk_capture_snapshot(&snap);
+    if (!yl_ramdisk_capture_snapshot(&snap))
+        return 0u; /* Pre-mutation snapshot failed (e.g. access denied) -> abort with zero changes */
 
     if (!extract_fn(d_sys, out_tx))
         return 0u;
 
     if (!install_svc_fn()) {
-        if (!yl_ramdisk_rollback_service(&snap))
+        if (!yl_ramdisk_rollback_service(&snap, 0u))
             *out_svc_rollback_failed = 1u;
         yl_atomic_replace_rollback(out_tx);
         return 0u;
@@ -314,31 +377,42 @@ static BOOL yl_install_ramdisk_tx(
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                         u"SYSTEM\\CurrentControlSet\\Services\\ylramd\\Parameters",
                         0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0) {
-        if (!yl_ramdisk_rollback_service(&snap))
+        if (!yl_ramdisk_rollback_service(&snap, 0u))
             *out_svc_rollback_failed = 1u;
         yl_atomic_replace_rollback(out_tx);
         return 0u;
     }
+    const BOOL created_params = (!snap.params_key_existed) ? 1u : 0u;
 
     WCHAR existing[16];
     DWORD type = 0u;
     DWORD cb = sizeof(existing);
-    BOOL has_valid_letter = 0u;
-    if (RegQueryValueExW(hk, u"DriveLetter", 0, &type, (BYTE *)existing, &cb) == 0 &&
-        type == REG_SZ && cb >= 2u) {
-        WCHAR ch = existing[0];
-        if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z'))
-            has_valid_letter = 1u;
+    LONG qrc = RegQueryValueExW(hk, u"DriveLetter", 0, &type, (BYTE *)existing, &cb);
+    BOOL need_default = 0u;
+    BOOL query_err = 0u;
+    if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) {
+        need_default = 1u;
+    } else if (qrc == 0) {
+        BOOL valid = 0u;
+        if ((type == REG_SZ || type == REG_EXPAND_SZ) && cb >= 2u && cb <= sizeof(existing)) {
+            WCHAR ch = existing[0];
+            if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z'))
+                valid = 1u;
+        }
+        if (!valid)
+            need_default = 1u;
+    } else {
+        query_err = 1u; /* Read error (e.g. ERROR_ACCESS_DENIED=5) -> NEVER overwrite existing letter! */
     }
 
-    BOOL ok = 1u;
-    if (!has_valid_letter) {
+    BOOL ok = !query_err;
+    if (ok && need_default) {
         static const WCHAR def_r[] = { 'R', ':', 0 };
         ok = (RegSetValueExW(hk, u"DriveLetter", 0u, REG_SZ, (const BYTE *)def_r, 6u) == 0);
     }
     RegCloseKey(hk);
     if (!ok) {
-        if (!yl_ramdisk_rollback_service(&snap))
+        if (!yl_ramdisk_rollback_service(&snap, created_params))
             *out_svc_rollback_failed = 1u;
         yl_atomic_replace_rollback(out_tx);
         return 0u;

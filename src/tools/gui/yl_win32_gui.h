@@ -28,6 +28,7 @@ typedef LONG (*WNDPROC)(HWND, UINT, UINT, LONG);
 #define KEY_READ                0x00020019u
 #define KEY_ALL_ACCESS          0x000f003fu
 #define REG_SZ                  1u
+#define REG_EXPAND_SZ           2u
 #define REG_DWORD               4u
 #define REG_MULTI_SZ            7u
 

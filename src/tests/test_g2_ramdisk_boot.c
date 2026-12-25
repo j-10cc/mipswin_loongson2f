@@ -30,7 +30,9 @@ const volatile uint32_t *g_host_m0_diag_ptr = g_fake_diag;
 #define SIM_LOW_BUF_MB   4u
 #define SIM_LOW_BUF_SZ   (SIM_LOW_BUF_MB * 1024u * 1024u)
 static uint8_t  g_sim_ram[SIM_LOW_BUF_SZ];
+static uint8_t  g_sim_12m_win[65536];
 static uint8_t  g_sim_32m_win[65536];
+static uint8_t  g_sim_268m_win[65536];
 static uint8_t  g_sim_mdl_pages[300][4096];
 
 typedef struct {
@@ -50,6 +52,8 @@ static int      g_hole_mb              = -1;
 static int      g_alias_64m_to_last    = 0; /* ONLY 64 MiB aliases last page */
 static int      g_alias_63m_to_last    = 0; /* ONLY 63 MiB aliases last page */
 static int      g_clear_a25            = 0; /* Simulate stuck-0 A25: offset &= ~(1ULL << 25) */
+static int      g_local_alias_src_mb   = -1; /* M01: remap [src_mb, src_mb+1) MiB -> [dst_mb, dst_mb+1) MiB */
+static int      g_local_alias_dst_mb   = -1;
 static uint64_t g_sim_vol_bytes        = 128ULL * 1024ULL * 1024ULL;
 static uint32_t g_mock_max_mb          = 0;
 static WCHAR    g_mock_drive_ch        = 0;
@@ -64,27 +68,31 @@ static void reset_mocks(void)
 {
     memset(g_fake_diag, 0, sizeof(g_fake_diag));
     memset(g_sim_ram, 0, sizeof(g_sim_ram));
+    memset(g_sim_12m_win, 0, sizeof(g_sim_12m_win));
     memset(g_sim_32m_win, 0, sizeof(g_sim_32m_win));
+    memset(g_sim_268m_win, 0, sizeof(g_sim_268m_win));
     memset(g_sim_mdl_pages, 0, sizeof(g_sim_mdl_pages));
     memset(g_sparse, 0, sizeof(g_sparse));
     memset(g_fake_devobj, 0, sizeof(g_fake_devobj));
     memset(g_fake_drvobj, 0, sizeof(g_fake_drvobj));
-    g_map_fail_on_call  = 0;
-    g_map_call_count    = 0;
-    g_active_maps       = 0;
-    g_pool_fail_next    = 0;
-    g_active_pool       = 0;
-    g_hole_mb           = -1;
-    g_alias_64m_to_last = 0;
-    g_alias_63m_to_last = 0;
-    g_clear_a25         = 0;
-    g_sim_vol_bytes     = 128ULL * 1024ULL * 1024ULL;
-    g_mock_max_mb       = 0;
-    g_mock_drive_ch     = 0;
-    g_reg_open_ok       = 0;
-    g_dev_created       = 0;
-    g_last_irp_status   = 0;
-    g_last_irp_info     = 0;
+    g_map_fail_on_call   = 0;
+    g_map_call_count     = 0;
+    g_active_maps        = 0;
+    g_pool_fail_next     = 0;
+    g_active_pool        = 0;
+    g_hole_mb            = -1;
+    g_alias_64m_to_last  = 0;
+    g_alias_63m_to_last  = 0;
+    g_clear_a25          = 0;
+    g_local_alias_src_mb = -1;
+    g_local_alias_dst_mb = -1;
+    g_sim_vol_bytes      = 128ULL * 1024ULL * 1024ULL;
+    g_mock_max_mb        = 0;
+    g_mock_drive_ch      = 0;
+    g_reg_open_ok        = 0;
+    g_dev_created        = 0;
+    g_last_irp_status    = 0;
+    g_last_irp_info      = 0;
 }
 
 static uint8_t *get_sparse_page(uint64_t off)
@@ -185,6 +193,12 @@ PVOID MmMapIoSpace(PHYSICAL_ADDRESS PhysAddr, ULONG Bytes, ULONG CacheEnable)
         if (g_clear_a25)
             off &= ~(1ULL << 25);
 
+        if (g_local_alias_src_mb >= 0 && g_local_alias_dst_mb >= 0) {
+            uint64_t src_base = (uint64_t)g_local_alias_src_mb << 20;
+            if (off >= src_base && off + Bytes <= src_base + (1ULL << 20))
+                off = (off - src_base) + ((uint64_t)g_local_alias_dst_mb << 20);
+        }
+
         if (g_hole_mb >= 0 && off == ((uint64_t)g_hole_mb << 20))
             return NULL;
 
@@ -200,9 +214,17 @@ PVOID MmMapIoSpace(PHYSICAL_ADDRESS PhysAddr, ULONG Bytes, ULONG CacheEnable)
             ++g_active_maps;
             return g_sim_ram + (size_t)off;
         }
+        if (off >= (12ULL << 20) && off + Bytes <= (12ULL << 20) + sizeof(g_sim_12m_win)) {
+            ++g_active_maps;
+            return g_sim_12m_win + (size_t)(off - (12ULL << 20));
+        }
         if (off >= (32ULL << 20) && off + Bytes <= (32ULL << 20) + sizeof(g_sim_32m_win)) {
             ++g_active_maps;
             return g_sim_32m_win + (size_t)(off - (32ULL << 20));
+        }
+        if (off >= (268ULL << 20) && off + Bytes <= (268ULL << 20) + sizeof(g_sim_268m_win)) {
+            ++g_active_maps;
+            return g_sim_268m_win + (size_t)(off - (268ULL << 20));
         }
         if (Bytes == 4096u) {
             ++g_active_maps;
@@ -274,6 +296,7 @@ static struct ls2f_xbar_win g_mock_xbar[4];
 static int g_xbar_probe_ok        = 1;
 static int g_xbar_corrupt_restore = 0;
 static int g_xbar_wrote_mask_zero = 0;
+static int g_xbar_low_overlap     = 0; /* M02: tracks any intermediate overlap on low 256 MiB */
 static int g_xbar_write_count     = 0;
 static int g_xbar_truncate_40bit  = 0;
 
@@ -293,8 +316,8 @@ static void mock_xbar_write(uint32_t pa, uint64_t val)
     unsigned idx = (pa & 0x18u) >> 3;
     if (g_xbar_truncate_40bit)
         val &= 0x000000ffffffffffULL;
-    if ((pa & 0x60u) == 0x20u && val == 0ULL && g_mock_xbar[idx].mask != 0ULL)
-        g_xbar_wrote_mask_zero = 1;
+    if ((pa & 0x60u) == 0x20u && val == 0ULL && g_mock_xbar[idx].base == 0ULL && g_mock_xbar[idx].mask != 0ULL)
+        g_xbar_wrote_mask_zero = 1; /* Catch-all MASK=0 while BASE=0 */
     if (g_xbar_corrupt_restore && g_xbar_write_count > 10 && (pa & 0x60u) == 0x20u) {
         g_mock_xbar[idx].mask = 0x000000de00000000ULL;
         return;
@@ -302,6 +325,15 @@ static void mock_xbar_write(uint32_t pa, uint64_t val)
     if ((pa & 0x60u) == 0x00u)      g_mock_xbar[idx].base = val;
     else if ((pa & 0x60u) == 0x20u) g_mock_xbar[idx].mask = val;
     else                            g_mock_xbar[idx].mmap = val;
+
+    /* M02: After EVERY single MMIO write, verify all 256 MiB of low RAM uniquely resolve to WIN0 DDR! */
+    for (uint32_t m = 0u; m < 256u; ++m) {
+        uint64_t ddr = 0ULL;
+        if (!ls2f_resolve_ddr_1mb(g_mock_xbar, (uint64_t)m << 20, &ddr) || ddr != ((uint64_t)m << 20)) {
+            g_xbar_low_overlap = 1;
+            break;
+        }
+    }
 }
 
 static bool mock_xbar_probe(uint32_t base_lo, uint32_t size_mb)
@@ -330,15 +362,23 @@ static int g_fail_move_restore = 0;
 static int g_lock_old_delete   = 0;
 static int g_lock_dst_delete   = 0;
 
+static DWORD g_mock_last_error = 0u;
+static DWORD GetLastError(void) { return g_mock_last_error; }
+
 static struct {
     int   scm_exists;
     int   svc_key_exists;
     int   params_key_exists;
     int   has_type, has_start, has_err, has_img, has_disp, has_grp, has_letter;
     DWORD type, start, err;
+    DWORD img_type, disp_type, grp_type, letter_type;
     WCHAR img[260], disp[160], grp[96], letter[16];
+    int   fail_params_open;
     int   fail_params_create;
     int   fail_letter_set;
+    int   fail_letter_query_on_call;
+    int   letter_query_calls;
+    int   fail_change_svc_cfg;
 } g_reg_mock;
 
 static void yl_wcpy(WCHAR *dst, const WCHAR *src, DWORD max_chars)
@@ -407,9 +447,14 @@ static BOOL MoveFileExW(const WCHAR *src, const WCHAR *dst, DWORD flags)
 }
 
 static SC_HANDLE OpenSCManagerW(const WCHAR *m, const WCHAR *d, DWORD a)
-{ (void)m; (void)d; (void)a; return (SC_HANDLE)(uintptr_t)1u; }
+{ (void)m; (void)d; (void)a; g_mock_last_error = 0u; return (SC_HANDLE)(uintptr_t)1u; }
 static SC_HANDLE OpenServiceW(SC_HANDLE s, const WCHAR *n, DWORD a)
-{ (void)s; (void)n; (void)a; return g_reg_mock.scm_exists ? (SC_HANDLE)(uintptr_t)2u : 0; }
+{
+    (void)s; (void)n; (void)a;
+    if (g_reg_mock.scm_exists) { g_mock_last_error = 0u; return (SC_HANDLE)(uintptr_t)2u; }
+    g_mock_last_error = 1060u; /* ERROR_SERVICE_DOES_NOT_EXIST */
+    return 0;
+}
 static BOOL DeleteService(SC_HANDLE s)
 { (void)s; if (!g_reg_mock.scm_exists) return 0u; g_reg_mock.scm_exists = 0; return 1u; }
 static BOOL ChangeServiceConfigW(SC_HANDLE s, DWORD t, DWORD st, DWORD e, const WCHAR *b,
@@ -417,10 +462,14 @@ static BOOL ChangeServiceConfigW(SC_HANDLE s, DWORD t, DWORD st, DWORD e, const 
                                  const WCHAR *pw, const WCHAR *dn)
 {
     (void)s; (void)tg; (void)dp; (void)o; (void)pw;
+    if (g_reg_mock.fail_change_svc_cfg) {
+        g_mock_last_error = 5u;
+        return 0u;
+    }
     g_reg_mock.type = t; g_reg_mock.start = st; g_reg_mock.err = e;
-    if (b) yl_wcpy(g_reg_mock.img, b, 260u);
-    if (g) yl_wcpy(g_reg_mock.grp, g, 96u);
-    if (dn) yl_wcpy(g_reg_mock.disp, dn, 160u);
+    if (b) { yl_wcpy(g_reg_mock.img, b, 260u); if (!g_reg_mock.img_type) g_reg_mock.img_type = REG_SZ; }
+    if (g) { yl_wcpy(g_reg_mock.grp, g, 96u);  if (!g_reg_mock.grp_type) g_reg_mock.grp_type = REG_SZ; }
+    if (dn) { yl_wcpy(g_reg_mock.disp, dn, 160u); if (!g_reg_mock.disp_type) g_reg_mock.disp_type = REG_SZ; }
     return 1u;
 }
 static BOOL CloseServiceHandle(SC_HANDLE h) { (void)h; return 1u; }
@@ -432,6 +481,7 @@ static LONG RegOpenKeyExW(HKEY hk, const WCHAR *sub, DWORD opt, DWORD sam, HKEY 
 {
     (void)hk; (void)opt; (void)sam;
     if (w_ends_with_ascii(sub, "Parameters")) {
+        if (g_reg_mock.fail_params_open) return 5; /* ERROR_ACCESS_DENIED */
         if (!g_reg_mock.params_key_exists) return 2;
         *out = MOCK_HK_PARAMS;
         return 0;
@@ -469,6 +519,8 @@ static LONG RegDeleteKeyW(HKEY hk, const WCHAR *sub)
         g_reg_mock.has_letter = 0;
         return 0;
     }
+    if (w_ends_with_ascii(sub, "Security") || w_ends_with_ascii(sub, "Enum"))
+        return 2;
     if (g_reg_mock.params_key_exists) return 5; /* Cannot delete parent with subkey */
     if (!g_reg_mock.svc_key_exists) return 2;
     g_reg_mock.svc_key_exists = 0;
@@ -478,14 +530,27 @@ static LONG RegDeleteKeyW(HKEY hk, const WCHAR *sub)
 static LONG RegDeleteValueW(HKEY hk, const WCHAR *name)
 {
     if (hk == MOCK_HK_PARAMS && name[0] == 'D') { g_reg_mock.has_letter = 0; return 0; }
+    if (hk == MOCK_HK_SVC) {
+        if (name[0] == 'T') g_reg_mock.has_type  = 0;
+        if (name[0] == 'S') g_reg_mock.has_start = 0;
+        if (name[0] == 'E') g_reg_mock.has_err   = 0;
+        if (name[0] == 'I') g_reg_mock.has_img   = 0;
+        if (name[0] == 'D') g_reg_mock.has_disp  = 0;
+        if (name[0] == 'G') g_reg_mock.has_grp   = 0;
+    }
     return 0;
 }
 
 static LONG RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *res, DWORD *type, BYTE *data, DWORD *cb)
 {
     (void)res;
-    if (hk == MOCK_HK_PARAMS && name[0] == 'D' && g_reg_mock.has_letter) {
-        *type = REG_SZ;
+    if (hk == MOCK_HK_PARAMS && name[0] == 'D') {
+        ++g_reg_mock.letter_query_calls;
+        if (g_reg_mock.fail_letter_query_on_call > 0 &&
+            g_reg_mock.letter_query_calls == g_reg_mock.fail_letter_query_on_call)
+            return 5; /* ERROR_ACCESS_DENIED */
+        if (!g_reg_mock.has_letter) return 2;
+        *type = g_reg_mock.letter_type ? g_reg_mock.letter_type : REG_SZ;
         DWORD n = 0u; while (g_reg_mock.letter[n]) ++n;
         DWORD need = (n + 1u) * 2u;
         memcpy(data, g_reg_mock.letter, need);
@@ -496,9 +561,24 @@ static LONG RegQueryValueExW(HKEY hk, const WCHAR *name, DWORD *res, DWORD *type
         if (name[0] == 'T' && g_reg_mock.has_type)  { *type = REG_DWORD; memcpy(data, &g_reg_mock.type, 4);  *cb = 4; return 0; }
         if (name[0] == 'S' && g_reg_mock.has_start) { *type = REG_DWORD; memcpy(data, &g_reg_mock.start, 4); *cb = 4; return 0; }
         if (name[0] == 'E' && g_reg_mock.has_err)   { *type = REG_DWORD; memcpy(data, &g_reg_mock.err, 4);   *cb = 4; return 0; }
-        if (name[0] == 'I' && g_reg_mock.has_img)   { *type = REG_SZ; memcpy(data, g_reg_mock.img, 40);  *cb = 40; return 0; }
-        if (name[0] == 'D' && g_reg_mock.has_disp)  { *type = REG_SZ; memcpy(data, g_reg_mock.disp, 40); *cb = 40; return 0; }
-        if (name[0] == 'G' && g_reg_mock.has_grp)   { *type = REG_SZ; memcpy(data, g_reg_mock.grp, 40);  *cb = 40; return 0; }
+        if (name[0] == 'I' && g_reg_mock.has_img) {
+            *type = g_reg_mock.img_type ? g_reg_mock.img_type : REG_SZ;
+            DWORD n = 0u; while (g_reg_mock.img[n]) ++n;
+            DWORD need = (n + 1u) * 2u;
+            memcpy(data, g_reg_mock.img, need); *cb = need; return 0;
+        }
+        if (name[0] == 'D' && g_reg_mock.has_disp) {
+            *type = g_reg_mock.disp_type ? g_reg_mock.disp_type : REG_SZ;
+            DWORD n = 0u; while (g_reg_mock.disp[n]) ++n;
+            DWORD need = (n + 1u) * 2u;
+            memcpy(data, g_reg_mock.disp, need); *cb = need; return 0;
+        }
+        if (name[0] == 'G' && g_reg_mock.has_grp) {
+            *type = g_reg_mock.grp_type ? g_reg_mock.grp_type : REG_SZ;
+            DWORD n = 0u; while (g_reg_mock.grp[n]) ++n;
+            DWORD need = (n + 1u) * 2u;
+            memcpy(data, g_reg_mock.grp, need); *cb = need; return 0;
+        }
     }
     return 2;
 }
@@ -508,7 +588,8 @@ static LONG RegSetValueExW(HKEY hk, const WCHAR *name, DWORD res, DWORD type, co
     (void)res;
     if (hk == MOCK_HK_PARAMS && name[0] == 'D') {
         if (g_reg_mock.fail_letter_set) return 5;
-        g_reg_mock.has_letter = 1;
+        g_reg_mock.has_letter  = 1;
+        g_reg_mock.letter_type = type;
         memset(g_reg_mock.letter, 0, sizeof(g_reg_mock.letter));
         memcpy(g_reg_mock.letter, data, cb < sizeof(g_reg_mock.letter) ? cb : sizeof(g_reg_mock.letter));
         return 0;
@@ -517,9 +598,9 @@ static LONG RegSetValueExW(HKEY hk, const WCHAR *name, DWORD res, DWORD type, co
         if (name[0] == 'T' && type == REG_DWORD) { g_reg_mock.has_type = 1;  memcpy(&g_reg_mock.type, data, 4);  return 0; }
         if (name[0] == 'S' && type == REG_DWORD) { g_reg_mock.has_start = 1; memcpy(&g_reg_mock.start, data, 4); return 0; }
         if (name[0] == 'E' && type == REG_DWORD) { g_reg_mock.has_err = 1;   memcpy(&g_reg_mock.err, data, 4);   return 0; }
-        if (name[0] == 'I') { g_reg_mock.has_img = 1;  memcpy(g_reg_mock.img, data, cb);  return 0; }
-        if (name[0] == 'D') { g_reg_mock.has_disp = 1; memcpy(g_reg_mock.disp, data, cb); return 0; }
-        if (name[0] == 'G') { g_reg_mock.has_grp = 1;  memcpy(g_reg_mock.grp, data, cb);  return 0; }
+        if (name[0] == 'I') { g_reg_mock.has_img = 1;  g_reg_mock.img_type = type;  memset(g_reg_mock.img, 0, sizeof(g_reg_mock.img));  memcpy(g_reg_mock.img, data, cb < sizeof(g_reg_mock.img) ? cb : sizeof(g_reg_mock.img));  return 0; }
+        if (name[0] == 'D') { g_reg_mock.has_disp = 1; g_reg_mock.disp_type = type; memset(g_reg_mock.disp, 0, sizeof(g_reg_mock.disp)); memcpy(g_reg_mock.disp, data, cb < sizeof(g_reg_mock.disp) ? cb : sizeof(g_reg_mock.disp)); return 0; }
+        if (name[0] == 'G') { g_reg_mock.has_grp = 1;  g_reg_mock.grp_type = type;  memset(g_reg_mock.grp, 0, sizeof(g_reg_mock.grp));  memcpy(g_reg_mock.grp, data, cb < sizeof(g_reg_mock.grp) ? cb : sizeof(g_reg_mock.grp));  return 0; }
     }
     return 0;
 }
@@ -560,6 +641,8 @@ static BOOL mock_install_svc_ok_cb(void)
     g_reg_mock.has_type       = 1; g_reg_mock.type  = 1u;
     g_reg_mock.has_start      = 1; g_reg_mock.start = 1u;
     g_reg_mock.has_err        = 1; g_reg_mock.err   = 0u;
+    g_reg_mock.has_img        = 1; g_reg_mock.img_type = REG_SZ;
+    yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
     return 1u;
 }
 
@@ -608,8 +691,47 @@ int main(void)
     };
     CHECK(ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 256u),  "R1: accept 512 MiB board");
     CHECK(ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 768u),  "R1: accept 1 GiB board");
-    CHECK(ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 1792u), "R1: accept 2 GiB board");
+    CHECK(ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 1792u), "R1/M08: accept 1792 MiB (2 GiB board cap)");
+    CHECK(!ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 1793u), "M08: reject 1793 MiB (>1792 MiB bootloader cap)");
     CHECK(!ls2f_verify_highmem_windows(yeeloong_1g, 0x90000000ULL, 2048u), "R1: reject >2 GiB window");
+
+    /* M06 restored: reject PCI port, low-DDR alias, all-zero, non-contiguous mask, cross-DDR alias */
+    {
+        struct ls2f_xbar_win bad_pci[4] = {
+            { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+            { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+            { 0x80000000ULL, 0xFFFFFFFF80000000ULL, 0x00000001ULL },
+            { 0ULL, 0ULL, 0ULL }
+        };
+        CHECK(!ls2f_verify_highmem_windows(bad_pci, 0x90000000ULL, 256u), "M06: reject non-DDR PCI high window");
+
+        struct ls2f_xbar_win bad_low_alias[4] = {
+            { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+            { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+            { 0x90000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+            { 0ULL, 0ULL, 0ULL }
+        };
+        CHECK(!ls2f_verify_highmem_windows(bad_low_alias, 0x90000000ULL, 256u), "M06: reject high window aliasing low DDR 0");
+
+        struct ls2f_xbar_win bad_zero[4] = { {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0} };
+        CHECK(!ls2f_verify_highmem_windows(bad_zero, 0x90000000ULL, 256u), "M06: reject all-zero crossbar");
+
+        struct ls2f_xbar_win bad_noncontig[4] = {
+            { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
+            { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+            { 0x80000000ULL, 0xFFFFFFFFD0000000ULL, 0x00000000ULL },
+            { 0ULL, 0ULL, 0ULL }
+        };
+        CHECK(!ls2f_verify_highmem_windows(bad_noncontig, 0x90000000ULL, 256u), "M06: reject non-contiguous mask");
+
+        struct ls2f_xbar_win bad_cross_ddr[4] = {
+            { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x20000000ULL },
+            { 0x10000000ULL, 0xFFFFFFFFF0000000ULL, 0x10000001ULL },
+            { 0x90000000ULL, 0xFFFFFFFFF0000000ULL, 0x20000000ULL },
+            { 0ULL, 0ULL, 0ULL }
+        };
+        CHECK(!ls2f_verify_highmem_windows(bad_cross_ddr, 0x90000000ULL, 256u), "M06: reject high window aliasing non-zero low DDR");
+    }
 
     struct ls2f_xbar_win linux_win3_1g[4] = {
         { 0x00000000ULL, 0xFFFFFFFFF0000000ULL, 0x00000000ULL },
@@ -664,11 +786,35 @@ int main(void)
     CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 700u) == 0u && g_xbar_write_count == 0,
           "R1: WIN2 conflict in rounded-up power-of-two tail exits with 0 MMIO writes");
 
-    /* Probe failure -> clean rollback -> rc=0; corrupt rollback -> rc=3 */
+    /* Probe failure -> clean rollback -> rc=0 with ZERO intermediate low-256M overlap (M02) */
     memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
-    g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_write_count = 0;
-    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u && ls2f_win_is_unused(&g_mock_xbar[3]),
-          "R1: probe failure rolls back WIN3 cleanly -> rc=0");
+    g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_wrote_mask_zero = 0; g_xbar_low_overlap = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u &&
+          ls2f_win_is_unused(&g_mock_xbar[3]) && !g_xbar_wrote_mask_zero && !g_xbar_low_overlap,
+          "R1/M02: all-zero WIN3 rollback has ZERO transient overlap on low 256 MiB");
+
+    /* M02: Non-zero PMON placeholder rollback on probe failure -> ZERO low-256M overlap */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_mock_xbar[3].base = 0xFFFFFFFFF0000000ULL;
+    g_mock_xbar[3].mask = 0xFFFFFFFFFFF00000ULL;
+    g_mock_xbar[3].mmap = 0ULL;
+    g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_low_overlap = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u &&
+          g_mock_xbar[3].base == 0xFFFFFFFFF0000000ULL && g_mock_xbar[3].mask == 0xFFFFFFFFFFF00000ULL &&
+          g_mock_xbar[3].mmap == 0ULL && !g_xbar_low_overlap,
+          "M02: PMON placeholder WIN3 rollback restores tuple with ZERO low-256M overlap");
+
+    /* M02: Pre-existing 0x80000000 DDR WIN3 rollback on probe failure -> ZERO low-256M overlap */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_mock_xbar[3].base = 0x80000000ULL;
+    g_mock_xbar[3].mask = 0xFFFFFFFFE0000000ULL;
+    g_mock_xbar[3].mmap = 0x80000000ULL;
+    g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 0; g_xbar_low_overlap = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 0u &&
+          g_mock_xbar[3].base == 0x80000000ULL && g_mock_xbar[3].mask == 0xFFFFFFFFE0000000ULL &&
+          g_mock_xbar[3].mmap == 0x80000000ULL && !g_xbar_low_overlap,
+          "M02: pre-existing DDR WIN3 rollback restores tuple with ZERO low-256M overlap");
+
     memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
     g_xbar_probe_ok = 0; g_xbar_corrupt_restore = 1; g_xbar_write_count = 0;
     CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 3u,
@@ -760,26 +906,47 @@ int main(void)
     CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u && !g_xbar_wrote_mask_zero,
           "R1-PMON: reprograms 8089B PMON unused WIN3 placeholder 0xFFFFFFFF_FFF00000 -> rc=2");
 
-    /* Negative guards: non-DDR port, non-1MiB mask, non-zero DDR offset, or unrelated BASE must NOT be taken over */
+    /* Negative guards + M05: non-DDR port, non-1MiB mask, non-zero DDR offset, non-zero MMAP[19:2], or other BASE */
     {
-        const struct ls2f_xbar_win bad_w3[4] = {
+        const struct ls2f_xbar_win bad_w3[10] = {
             { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000001ULL }, /* PCI port */
             { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFF0000000ULL, 0x0000000000000000ULL }, /* 256 MiB != 1 MiB */
             { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000010000000ULL }, /* non-zero MMAP offset */
             { 0xFFFFFFFFE0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000000ULL }, /* unrelated BASE */
+            /* M05: non-zero low MMAP bits [19:2] across 64b/40b/32b & both BASEs MUST be rejected with 0 writes */
+            { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000010ULL },
+            { 0xFFFFFFFFFFF00000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000010ULL },
+            { 0x000000FFF0000000ULL, 0x000000FFFFF00000ULL, 0x0000000000000010ULL },
+            { 0x000000FFFFF00000ULL, 0x000000FFFFF00000ULL, 0x0000000000000010ULL },
+            { 0x00000000F0000000ULL, 0x00000000FFF00000ULL, 0x0000000000000010ULL },
+            { 0x00000000FFF00000ULL, 0x00000000FFF00000ULL, 0x0000000000000004ULL },
         };
         int all_rejected = 1;
-        for (int b = 0; b < 4; ++b) {
+        for (int b = 0; b < 10; ++b) {
             memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
             g_mock_xbar[3] = bad_w3[b];
             g_xbar_write_count = 0;
             if (ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) != 0u || g_xbar_write_count != 0)
                 all_rejected = 0;
         }
-        CHECK(all_rejected, "R1-PMON: rejects non-placeholder WIN3 (PCI/non-1MiB/non-zero-MMAP/other BASE) with 0 writes");
+        CHECK(all_rejected, "R1-PMON/M05: rejects non-placeholder & non-zero MMAP[19:2] WIN3 across 64b/40b/32b with 0 writes");
     }
 
-    /* === 2. NT351-R2: Pre-Mapped Power-of-2 Anchor + Fine Grid Probe & A25 End-to-End === */
+    /* === 2. P1-01b + M06 Restored + M01 Cross-Batch All-Pairs Probe === */
+    reset_mocks();
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_NO_SUCH_DEVICE && g_map_call_count == 0,
+          "M06: reject zeroed M0_DIAG with 0 physical maps");
+    fill_valid_diag(256u, 0u, 0u, 0u);
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_NO_SUCH_DEVICE && g_map_call_count == 0,
+          "M06: zero highmem returns STATUS_NO_SUCH_DEVICE with 0 physical maps");
+    fill_valid_diag(256u, 4u, 0x90000000u, 0u);
+    g_fake_diag[M0_DIAG_OFF_HIGHMEM_CSUM >> 2] ^= 1u;
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_NO_SUCH_DEVICE,
+          "M06: reject corrupted HMEM checksum");
+    CHECK(!validate_highmem_range(0x90000100u, 0u, 16u), "M06: reject non-4KiB aligned base");
+    CHECK(!validate_highmem_range(0x10000000u, 0u, 16u), "M06: reject overlap with low RAM/PCI");
+    CHECK(!validate_highmem_range(0xF0000000u, 0x0Fu, 512u), "M06: reject exceeding 36-bit PA ceiling");
+    CHECK(!validate_highmem_range(0xFF000000u, 0xFFFFFFFFu, 32u), "M06: reject 64-bit wraparound");
     /* Keep BOTH 5 MiB hole and 6 MiB hole on 128 MiB */
     reset_mocks(); g_hole_mb = 5;
     CHECK(!probe_highmem_range(0x90000000u, 0u, 128u) && g_active_maps == 0,
@@ -838,88 +1005,204 @@ int main(void)
           g_diag_stage == 7u && !g_dev_created && g_active_maps == 0,
           "R2: 768 MiB A25 (32 MiB) wraparound rejected before format/IoCreateDevice (stage=7)");
 
+    /* Codex M01 Reproduction: cross-batch, intra-batch, anchor, and first-vs-last local aliases on 768 MiB */
+    {
+        const int alias_pairs[4][2] = {
+            { 268, 12 }, /* Cross-batch (Codex M01 exact repro!) */
+            { 20,  12 }, /* Intra-batch */
+            { 16,  12 }, /* Anchor involved */
+            { 764, 12 }, /* First-vs-last group */
+        };
+        for (int i = 0; i < 4; ++i) {
+            reset_mocks();
+            fill_valid_diag(256u, 768u, 0x90000000u, 0u);
+            *(uint32_t *)g_sim_12m_win = 0x13572468u;
+            g_local_alias_src_mb = alias_pairs[i][0];
+            g_local_alias_dst_mb = alias_pairs[i][1];
+            CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_NO_SUCH_DEVICE &&
+                  g_diag_stage == 7u && !g_dev_created && g_active_maps == 0 && g_active_pool == 0 &&
+                  *(uint32_t *)g_sim_12m_win == 0x13572468u,
+                  "M01: rejects local alias (cross-batch/intra-batch/anchor/first-last) before format/IoCreateDevice");
+        }
+        /* Cross-batch local alias on 128 MiB too */
+        reset_mocks();
+        g_local_alias_src_mb = 100; g_local_alias_dst_mb = 12;
+        CHECK(!probe_highmem_range(0x90000000u, 0u, 128u) && g_active_maps == 0,
+              "M01: catches 100 -> 12 MiB cross-group alias on 128 MiB");
+    }
+
+    /* Codex M01 + R2 Control on 768 MiB: full sector write/readback at 12 MiB, 32 MiB & 268 MiB */
     reset_mocks();
     fill_valid_diag(256u, 768u, 0x90000000u, 0u);
     g_clear_a25 = 0;
     CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS && g_diag_stage == 0u && g_dev_created,
-          "R2: 768 MiB control DriverEntry succeeds (stage=0)");
+          "R2/M01: 768 MiB control DriverEntry succeeds (stage=0)");
     {
-        uint8_t irp[128], stack[64], sec_a5[512], sec0[512];
+        uint8_t irp[128], stack[64], sec_11[512], sec_a5[512], sec_rd[512];
+        memset(sec_11, 0x11, sizeof(sec_11));
         memset(sec_a5, 0xA5, sizeof(sec_a5));
-        memset(sec0, 0, sizeof(sec0));
+        setup_irp(irp, stack, 512u, 12u << 20, 0u, NULL, sec_11);
+        CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS, "M01: write 0x11 at 12 MiB");
+        setup_irp(irp, stack, 512u, 268u << 20, 0u, NULL, sec_a5);
+        CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS, "M01: write 0xA5 at 268 MiB");
+        memset(sec_rd, 0, sizeof(sec_rd));
+        setup_irp(irp, stack, 512u, 12u << 20, 0u, NULL, sec_rd);
+        CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS && memcmp(sec_rd, sec_11, 512) == 0,
+              "M01: 12 MiB sector reads back full 512B of 0x11 unaffected by 268 MiB write");
+        memset(sec_rd, 0, sizeof(sec_rd));
+        setup_irp(irp, stack, 512u, 268u << 20, 0u, NULL, sec_rd);
+        CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS && memcmp(sec_rd, sec_a5, 512) == 0,
+              "M01: 268 MiB sector reads back full 512B of 0xA5");
+
         setup_irp(irp, stack, 512u, 32u << 20, 0u, NULL, sec_a5);
         CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS, "R2: write 0xA5 at 32 MiB offset");
-        setup_irp(irp, stack, 512u, 0u, 0u, NULL, sec0);
+        memset(sec_rd, 0, sizeof(sec_rd));
+        setup_irp(irp, stack, 512u, 0u, 0u, NULL, sec_rd);
         CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS &&
-              sec0[510] == 0x55u && sec0[511] == 0xAAu,
+              sec_rd[510] == 0x55u && sec_rd[511] == 0xAAu,
               "R2: 32 MiB write does not corrupt sector 0 FAT16 BPB signature");
     }
 
-    /* === 3. P2-01 & P1-02: >1 MiB Transactional Write / Streamed Read / Unmapped MDL === */
+    /* === 3. P2-01, P1-02 & M06 Restored: >1 MiB Transactional Write / 18-Window Pool / Unmapped MDL === */
     reset_mocks();
     fill_valid_diag(256u, 4u, 0x90000000u, 0u);
     g_reg_open_ok = 1; g_mock_max_mb = 2u;
-    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_INVALID_PARAMETER, "P2-02: reject MaxSizeMB=2");
+    memset(g_sim_ram, 0xCC, 4096);
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_INVALID_PARAMETER && g_sim_ram[0] == 0xCC,
+          "P2-02/M06: reject MaxSizeMB=2 with 0 bytes written");
 
     reset_mocks();
     fill_valid_diag(256u, 4u, 0x90000000u, 0u);
-    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS, "DriverEntry succeeds on 4 MiB");
+    g_reg_open_ok = 1; g_mock_drive_ch = 'z';
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS && g_diag_stage == 0u &&
+          g_ramd.drive_letter == 'Z' && g_active_maps == 0 && g_active_pool == 0,
+          "M06: DriverEntry honors DriveLetter override Z: with 0 leaks");
     {
         uint8_t irp[128], stack[64];
-        const uint32_t big_len = (1024u * 1024u) + 512u;
-        static uint8_t big_wbuf[(1024u * 1024u) + 512u];
-        static uint8_t big_rbuf[(1024u * 1024u) + 512u];
-        for (uint32_t i = 0; i < big_len; ++i) big_wbuf[i] = (uint8_t)((i * 29u + 11u) & 0xffu);
+        const uint32_t big_len  = (1024u * 1024u) + 512u;
+        const uint32_t pool_len = (17u * 65536u) + 512u; /* 18 windows -> forces ExAllocatePool */
+        static uint8_t big_wbuf[(17u * 65536u) + 512u];
+        static uint8_t big_rbuf[(17u * 65536u) + 512u];
+        for (uint32_t i = 0; i < pool_len; ++i) big_wbuf[i] = (uint8_t)((i * 29u + 11u) & 0xffu);
         const uint32_t big_off = 0x00100000u;
+
+        /* M06 restored: 1 MiB+512B write failure leaves ENTIRE range unchanged (not just byte 0) */
         memset(g_sim_ram + big_off, 0xA5, big_len);
         g_map_call_count = 0; g_map_fail_on_call = 17;
         setup_irp(irp, stack, big_len, big_off, 0u, NULL, big_wbuf);
+        int all_a5 = 1;
+        NTSTATUS wfail = YlRamdWrite(g_fake_devobj, irp);
+        for (uint32_t i = 0; i < big_len; ++i)
+            if (g_sim_ram[big_off + i] != 0xA5u) { all_a5 = 0; break; }
+        CHECK(wfail == STATUS_INSUFFICIENT_RESOURCES && g_last_irp_info == 0u && all_a5 &&
+              g_active_maps == 0 && g_active_pool == 0,
+              "P2-01/M06: 1 MiB+512B failed write leaves ENTIRE range unchanged and leaks 0");
+
+        /* M06 restored: 18-window ExAllocatePool failure & success */
+        g_map_fail_on_call = 0;
+        memset(g_sim_ram + big_off, 0xA5, pool_len);
+        g_pool_fail_next = 1;
+        setup_irp(irp, stack, pool_len, big_off, 0u, NULL, big_wbuf);
         CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_INSUFFICIENT_RESOURCES &&
               g_sim_ram[big_off] == 0xA5u && g_active_maps == 0 && g_active_pool == 0,
-              "P2-01: 1 MiB+512B failed write modifies 0 bytes and leaks 0");
+              "M06: 18-window ExAllocatePool failure fails cleanly with 0 writes & 0 leaks");
+        setup_irp(irp, stack, pool_len, big_off, 0u, NULL, big_wbuf);
+        CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS && g_last_irp_info == pool_len &&
+              g_active_maps == 0 && g_active_pool == 0,
+              "M06: 18-window ExAllocatePool write succeeds with 0 leaks");
 
-        g_map_fail_on_call = 0;
+        /* 1 MiB+512B transactional write + streamed read */
         setup_irp(irp, stack, big_len, big_off, 0u, NULL, big_wbuf);
-        CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS, "P2-01: 1 MiB+512B write succeeds");
+        CHECK(YlRamdWrite(g_fake_devobj, irp) == STATUS_SUCCESS && g_last_irp_info == big_len,
+              "P2-01: 1 MiB+512B write succeeds");
+        memset(big_rbuf, 0, sizeof(big_rbuf));
         setup_irp(irp, stack, big_len, big_off, 0u, NULL, big_rbuf);
-        CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS &&
-              memcmp(big_wbuf, big_rbuf, big_len) == 0, "P2-01: 1 MiB+512B read matches");
+        CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS && g_last_irp_info == big_len &&
+              memcmp(big_wbuf, big_rbuf, big_len) == 0 && g_active_maps == 0 && g_active_pool == 0,
+              "P2-01: 1 MiB+512B round-trip matches bit-for-bit with 0 leaks");
+
+        /* M06 restored: >1 MiB unmapped MDL spanning 257 pages streamed read */
+        static uint8_t big_mdl[0x1cu + 260u * 4u];
+        memset(big_mdl, 0, sizeof(big_mdl));
+        *(uint16_t *)(big_mdl + 0x04u) = (uint16_t)(0x1cu + 257u * 4u);
+        *(uint16_t *)(big_mdl + 0x06u) = 0x0000u; /* Unmapped MDL */
+        *(uint32_t *)(big_mdl + 0x14u) = big_len;
+        *(uint32_t *)(big_mdl + 0x18u) = 0x200u;  /* ByteOffset = 512 -> spans 257 pages */
+        for (uint32_t p = 0; p < 257u; ++p)
+            *(uint32_t *)(big_mdl + 0x1cu + p * 4u) = 0x100u + p;
+        setup_irp(irp, stack, big_len, big_off, 0u, big_mdl, NULL);
+        CHECK(YlRamdRead(g_fake_devobj, irp) == STATUS_SUCCESS && g_last_irp_info == big_len,
+              "P1-02/M06: 1 MiB+512B unmapped MDL (257 pages) streamed read succeeds");
+        int mdl_ok = 1;
+        for (uint32_t i = 0; i < big_len; ++i) {
+            uint32_t abs_pos = 0x200u + i;
+            if (g_sim_mdl_pages[abs_pos >> 12][abs_pos & 0x0FFFu] != big_wbuf[i]) { mdl_ok = 0; break; }
+        }
+        CHECK(mdl_ok && g_active_maps == 0 && g_active_pool == 0,
+              "P1-02/M06: >1 MiB unmapped MDL 257-page payload matches bit-for-bit with 0 leaks");
     }
 
-    /* === 4. NT351-R3: Production arc_eval_strict_setup_target() Post-Mode Selection === */
+    /* === 4. NT351-R3 + M03: Production arc_eval_strict_setup_target_ex() Tri-State I/O Error Guards === */
     MOCK_DISK_R3 d_r3;
-    /* Single partition with SETUPLDR, no tag -> 1 */
+    unsigned r3_err_part = 0u;
     memset(&d_r3, 0, sizeof(d_r3)); d_r3.sectors[0] = 1; d_r3.setupldr[0] = 1;
-    CHECK(arc_eval_strict_setup_target(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr) == 1u,
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 1u && r3_err_part == 0u,
           "R3: single-partition SETUPLDR without tag selects partition(1)");
 
-    /* Dual partition, SETUPLDR on P1, no tag -> reject (0) */
     memset(&d_r3, 0, sizeof(d_r3)); d_r3.sectors[0] = 1; d_r3.sectors[1] = 1; d_r3.setupldr[0] = 1;
-    CHECK(arc_eval_strict_setup_target(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr) == 0u,
-          "R3: dual-partition without tag rejected");
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 0u,
+          "R3: dual-partition without tag rejected (including FAT16+NTFS multi-partition)");
 
-    /* Dual partition, OSLOADER on P1 (or both P1 & P2), user enters Mode 2 Setup without tag -> reject (0) */
     memset(&d_r3, 0, sizeof(d_r3));
     d_r3.sectors[0] = 1; d_r3.sectors[1] = 1; d_r3.setupldr[0] = 1; d_r3.osloader[0] = 1; d_r3.osloader[1] = 1;
-    CHECK(arc_eval_strict_setup_target(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr) == 0u,
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 0u,
           "R3: dual-partition with existing OSLOADERs on P1/P2 rejected in Setup without unique NTDEST.TAG");
 
-    /* Dual partition, duplicate NTDEST.TAG on P1 & P2 -> reject (0) */
     d_r3.valid_tag[0] = 1; d_r3.valid_tag[1] = 1;
-    CHECK(arc_eval_strict_setup_target(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr) == 0u,
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 0u,
           "R3: duplicate NTDEST.TAG rejected");
 
-    /* Dual partition, unique NTDEST.TAG on P2 -> selects partition(2) */
-    d_r3.valid_tag[0] = 0; d_r3.valid_tag[1] = 1;
-    CHECK(arc_eval_strict_setup_target(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr) == 2u,
-          "R3: unique NTDEST.TAG on P2 selects partition(2)");
+    /* M03: Dual-tag disk where P2 fails with ARC_EIO (-1) -> MUST abort & report err_part=2 (never pick P1!) */
+    d_r3.valid_tag[0] = 1; d_r3.valid_tag[1] = -1;
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 0u &&
+          r3_err_part == 2u,
+          "M03: P2 tag read I/O error aborts and reports err_part=2 instead of selecting P1");
 
-    /* === 5. NT351-R4: Production ylsetup_atomic.h Service/Param Rollback & Locked Delete === */
+    /* M03: Swapped fault where P1 fails with ARC_EIO (-1) -> MUST abort & report err_part=1 (never pick P2!) */
+    d_r3.valid_tag[0] = -1; d_r3.valid_tag[1] = 1;
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 0u &&
+          r3_err_part == 1u,
+          "M03: P1 tag read I/O error aborts and reports err_part=1 instead of selecting P2");
+
+    /* Dual partition, unique NTDEST.TAG on P2 (P1 absent/non-FAT16 -> 0) -> selects partition(2) */
+    d_r3.valid_tag[0] = 0; d_r3.valid_tag[1] = 1;
+    CHECK(arc_eval_strict_setup_target_ex(&d_r3, 4u, r3_has_sectors, r3_has_valid_tag, r3_has_setupldr, &r3_err_part) == 2u &&
+          r3_err_part == 0u,
+          "R3/M03: unique NTDEST.TAG on P2 (P1=0) selects partition(2)");
+
+    /* === 5. NT351-R4 + M04 + M06: Production ylsetup_atomic.h Snapshot, Rollback & Fault Matrix === */
     const WCHAR p_dst[] = { 'C',':','\\','y','l','r','a','m','d','.','s','y','s',0 };
+    const WCHAR p_new[] = { 'C',':','\\','y','l','r','a','m','d','.','s','y','s','.','n','e','w',0 };
     YL_REPLACE_TX tx;
     BOOL svc_rb_fail = 0u;
 
-    /* R4 subcase A: Fresh install -> service created -> Parameters key fails -> BOTH file & service removed! */
+    /* M06 restored: replace failure restores cleanly, double rename failure preserves .old, locked .old commit */
+    reset_mock_fs(1, 0x1111, 1, 0x2222); g_fail_move_new = 1;
+    CHECK(!yl_atomic_replace_begin(p_new, p_dst, &tx) && !tx.rollback_failed &&
+          g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists && !g_fs_new.exists,
+          "M06: replace failure restores original file cleanly");
+    reset_mock_fs(1, 0x1111, 1, 0x2222); g_fail_move_new = 1; g_fail_move_restore = 1;
+    CHECK(!yl_atomic_replace_begin(p_new, p_dst, &tx) && tx.rollback_failed &&
+          !g_fs_dst.exists && g_fs_old.exists && g_fs_old.content == 0x1111 && !g_fs_old.delete_on_reboot,
+          "M06: double rename failure reports rollback_failed=1 and preserves .old backup");
+    reset_mock_fs(1, 0x1111, 1, 0x2222); g_lock_old_delete = 1;
+    CHECK(yl_atomic_replace_begin(p_new, p_dst, &tx) && !g_fs_old.delete_on_reboot,
+          "M06: locked .old NOT marked delete-on-reboot before commit");
+    yl_atomic_replace_commit(&tx);
+    CHECK(g_fs_dst.exists && g_fs_dst.content == 0x2222 && g_fs_old.exists && g_fs_old.delete_on_reboot,
+          "M06: commit schedules locked .old delete-on-reboot after full success");
+
+    /* R4 subcase A: Fresh install -> service created -> Parameters fails -> BOTH file & service removed */
     reset_mock_fs(0, 0, 0, 0);
     memset(&g_reg_mock, 0, sizeof(g_reg_mock));
     g_reg_mock.fail_params_create = 1;
@@ -928,42 +1211,110 @@ int main(void)
           !g_fs_dst.exists && !g_reg_mock.scm_exists && !g_reg_mock.svc_key_exists && !g_reg_mock.params_key_exists,
           "R4: fresh install Parameters failure rolls back BOTH ylramd.sys and newly created service");
 
-    /* R4 subcase B: Fresh install -> Parameters fails AND newly placed file is locked -> rollback_failed=1! */
+    /* R4 subcase B: Fresh install -> Parameters fails AND newly placed file is locked -> rollback_failed=1 */
     reset_mock_fs(0, 0, 0, 0);
     memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.fail_params_create = 1;
-    g_lock_dst_delete = 1;
+    g_reg_mock.fail_params_create = 1; g_lock_dst_delete = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           tx.rollback_failed && tx.err_path[0] == 'C' &&
           !g_reg_mock.scm_exists && !g_reg_mock.svc_key_exists,
           "R4: locked new file on fresh-install rollback sets rollback_failed=1 and reports residual path");
 
-    /* R4 subcase C: Overwrite install (existing Start=3, DriveLetter='S:') -> failure mid-way restores BOTH! */
+    /* M04 subcase 1: Snapshot RegOpenKeyExW(Parameters) returns 5 (ACCESS_DENIED) -> ABORT BEFORE MUTATING! */
     reset_mock_fs(1, 0x1111, 0, 0);
     memset(&g_reg_mock, 0, sizeof(g_reg_mock));
     g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
     g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u; /* DEMAND_START before reinstall */
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
     g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
     g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
-    g_reg_mock.fail_params_create = 1; /* Fail opening/creating Parameters during reinstall */
+    g_reg_mock.fail_params_open = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists &&
+          g_reg_mock.params_key_exists && g_reg_mock.has_letter && g_reg_mock.letter[0] == 'S' &&
+          g_reg_mock.start == 3u,
+          "M04-1: snapshot Parameters ACCESS_DENIED aborts zero-mutation preserving Parameters & DriveLetter=S:");
+
+    /* M04 subcase 2: Initial ImagePath is REG_EXPAND_SZ -> rollback preserves exact REG_EXPAND_SZ type & value! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
+    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
+    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_EXPAND_SZ;
+    yl_wcpy(g_reg_mock.img, u"%SystemRoot%\\System32\\drivers\\ylramd.sys", 260u);
+    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    g_reg_mock.fail_params_create = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           !svc_rb_fail && !tx.rollback_failed &&
-          g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists &&
-          g_reg_mock.scm_exists && g_reg_mock.svc_key_exists && g_reg_mock.start == 3u &&
-          g_reg_mock.params_key_exists && g_reg_mock.letter[0] == 'S',
-          "R4: overwrite install failure restores original file, service Start=3, and DriveLetter=S:");
+          g_reg_mock.has_img && g_reg_mock.img_type == REG_EXPAND_SZ && g_reg_mock.img[0] == '%' &&
+          g_reg_mock.start == 3u && g_reg_mock.letter[0] == 'S',
+          "M04-2: rollback preserves initial REG_EXPAND_SZ ImagePath verbatim");
+
+    /* M04 subcase 3: Rollback ChangeServiceConfigW returns failure -> svc_rb_fail MUST be 1! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
+    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
+    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_SZ;
+    yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    g_reg_mock.fail_params_create = 1;
+    g_reg_mock.fail_change_svc_cfg = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          svc_rb_fail == 1u && !tx.rollback_failed,
+          "M04-3: ChangeServiceConfigW failure during rollback sets svc_rb_fail=1");
+
+    /* M04 subcase 4: Snapshot succeeds (S:), 2nd DriveLetter query returns 5 -> ABORT & rollback, S: NOT overwritten! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
+    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
+    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    g_reg_mock.fail_letter_query_on_call = 2; /* 1st = snapshot OK, 2nd = install query returns 5 */
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          !svc_rb_fail && !tx.rollback_failed &&
+          g_fs_dst.content == 0x1111 && g_reg_mock.letter[0] == 'S' && g_reg_mock.start == 3u,
+          "M04-4: DriveLetter query ACCESS_DENIED fails & rolls back without overwriting S: to R:");
+
+    /* M04 subcase 5: Simultaneous file AND service rollback failure -> BOTH flags set! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
+    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
+    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_SZ;
+    yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    g_reg_mock.fail_params_create = 1;
+    g_reg_mock.fail_change_svc_cfg = 1;
+    g_lock_dst_delete = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          svc_rb_fail == 1u && tx.rollback_failed == 1u && tx.err_path[0] == 'C',
+          "M04-5: simultaneous file & service rollback failure sets BOTH rollback_failed=1 and svc_rb_fail=1");
 
     /* R4 subcase D: Overwrite install full success -> updates Start=1, preserves DriveLetter='S:', cleans .old */
-    g_reg_mock.fail_params_create = 0;
+    reset_mock_fs(1, 0x1111, 0, 0);
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
+    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
+    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
     CHECK(yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           g_fs_dst.exists && g_fs_dst.content == 0x2222 && !g_fs_old.exists &&
           g_reg_mock.start == 1u && g_reg_mock.letter[0] == 'S',
           "R4: overwrite install commits new file, updates service, preserves S:, and cleans .old");
 
-    /* === 6. P2-03: ARC boot_ram_range() === */
+    /* === 6. P2-03 + M06 Restored: ARC boot_ram_range() === */
     CHECK(boot_ram_range(0x80300000u, 0x0FC00000u),  "P2-03: accept full 252 MiB span");
     CHECK(!boot_ram_range(0x8FE00000u, 0x00106000u), "P2-03: reject span crossing 0x8FF00000");
+    CHECK(!boot_ram_range(0x8FE00000u, 0x80000000u), "P2-03/M06: reject uint32_t wraparound");
 
     printf("PASS: G2.6 YLRAMD + Loongson-2F Crossbar + SetupTarget + YLSETUP suite (%d checks)\n", g_checks);
     return 0;

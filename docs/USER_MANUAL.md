@@ -234,7 +234,7 @@ Windows NT 3.51 的网络适配卡需要通过「控制面板 → 网络」绑�
 2. `YLRAMD.SYS` 重启加载后执行非破坏性全地址线反码自检，自动将 `256 MB` 以外的物理内存挂载为高速内存盘（默认盘符 **`R:`**，开箱即可在文件管理器中直接读写或存放临时文件；若机器仅 `256 MB` 内存则自动安静退出，不影响系统启动）。
 3. **可选自定义配置**（注册表 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\ylramd\Parameters`）：
    - `DriveLetter`（`REG_SZ`，默认 `R:`）：修改 RAM 盘盘符（`C:`–`Z:`），重装升级 `YLSETUP.EXE` 时自动保留用户自定义盘符。
-   - `MaxSizeMB`（`REG_DWORD`，可选）：限制 RAM 盘最大容量（单位 MiB，留空则使用全部可用高位内存，最大支持 `4095 MiB`）。
+   - `MaxSizeMB`（`REG_DWORD`，可选）：限制 RAM 盘最大容量（单位 MiB；留空则使用全部可用高位内存。注：配套引导器 `NT8089B.ELF` 发布高位内存范围为 **`3–1792 MiB`**，对应逸珑 8089B 整机最大 `2 GiB` 内存，超出 `1792 MiB` 时引导器不发布高位内存；`YLRAMD.SYS` 驱动自身 FAT16 格式上限为 `4095 MiB`）。
    - `LastDiagStage` / `LastDiagAddr` / `LastDiagGot`（只读遥测）：记录最近一次启动挂载结果与失败阶段码，方便排查。
 
 > **升级安全保障**：`YLSETUP.EXE` 采用同目录临时暂存与延迟回滚机制，替换在用驱动或更新服务项时若中途失败，会自动回滚已修改的文件、服务与注册表状态。

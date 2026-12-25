@@ -320,6 +320,7 @@ static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
                                       const WCHAR *bin_path, const WCHAR *load_group,
                                       BOOL try_start_now)
 {
+    BOOL scm_ok = 1u;
     SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
     if (scm) {
         SC_HANDLE svc = CreateServiceW(scm, svc_name, disp_name, SERVICE_ALL_ACCESS,
@@ -328,8 +329,11 @@ static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
         if (!svc) {
             svc = OpenServiceW(scm, svc_name, SERVICE_ALL_ACCESS);
             if (svc) {
-                ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER, start_type, err_ctl,
-                                     bin_path, load_group, 0, 0, 0, 0, disp_name);
+                if (!ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER, start_type, err_ctl,
+                                          bin_path, load_group, 0, 0, 0, 0, disp_name))
+                    scm_ok = 0u;
+            } else {
+                scm_ok = 0u;
             }
         }
         if (svc) {
@@ -338,6 +342,8 @@ static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
             CloseServiceHandle(svc);
         }
         CloseServiceHandle(scm);
+    } else {
+        scm_ok = 0u;
     }
 
     /* Ensure deterministic Registry Service keys as well */
@@ -349,7 +355,7 @@ static BOOL install_or_update_service(const WCHAR *svc_name, const WCHAR *disp_n
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key_path, 0u, 0, 0u, KEY_ALL_ACCESS, 0, &hk, &disp) != 0)
         return 0u;
 
-    BOOL ok = 1u;
+    BOOL ok = scm_ok;
     if (!reg_set_dword(hk, u"Type", SERVICE_KERNEL_DRIVER)) ok = 0u;
     if (!reg_set_dword(hk, u"Start", start_type))           ok = 0u;
     if (!reg_set_dword(hk, u"ErrorControl", err_ctl))       ok = 0u;
@@ -679,12 +685,15 @@ static void run_installation(void)
         set_ui_status(u"安装完成！已在程序管理器创建「逸珑 8089B」程序组，请重启计算机使全部驱动生效。",
                       u"全部勾选组件安装成功！首次使用网卡可点左下角「网络配置...」绑定协议。", 22u);
     } else if (g_recovery_bak[0] || g_svc_rollback_failed) {
-        WCHAR msg[360];
-        if (g_recovery_bak[0]) {
-            yl_wcpy(msg, u"安装失败且自动清理/回滚文件未完成，请手动检查路径：", 360u);
-            yl_wcat(msg, g_recovery_bak, 360u);
+        WCHAR msg[420];
+        if (g_recovery_bak[0] && g_svc_rollback_failed) {
+            yl_wcpy(msg, u"安装失败且文件与 Services\\ylramd 回滚均未完成，请检查注册表及路径：", 420u);
+            yl_wcat(msg, g_recovery_bak, 420u);
+        } else if (g_recovery_bak[0]) {
+            yl_wcpy(msg, u"安装失败且自动清理/回滚文件未完成，请手动检查路径：", 420u);
+            yl_wcat(msg, g_recovery_bak, 420u);
         } else {
-            yl_wcpy(msg, u"安装失败且自动回滚 Services\\ylramd 服务配置未完成，请手动检查注册表。", 360u);
+            yl_wcpy(msg, u"安装失败且自动回滚 Services\\ylramd 服务配置未完成，请手动检查注册表。", 420u);
         }
         set_ui_status(u"部分组件安装失败，需要手动确认恢复状态。", msg, 22u);
     } else {

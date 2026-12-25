@@ -769,19 +769,51 @@ def test_g1_xbar_doubleword_disasm(secs: dict, syms: dict) -> None:
 
 
 def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
-    """Execute compiled NT8089B.ELF XBAR routines against a real 40-bit Loongson-2F silicon model."""
+    """Execute compiled NT8089B.ELF XBAR routines against 40-bit and 64-bit Loongson-2F models."""
     cpu = Mips3CacheTlbCpu(secs)
     xbar_regs: dict[int, int] = {}
     high_ram: dict[int, int] = {}
-    write_log: list[tuple[int, int]] = []
+    write_log: list[tuple[int, int, int]] = []  # (pa, raw_written_u64, stored_u64)
+    low_overlap_seen = False
 
-    def xk_rd64(pa: int) -> int:
+    def check_low_256m_unique() -> None:
+        nonlocal low_overlap_seen
+        wins = [
+            (
+                xbar_regs.get(0x3FF00000 + i * 8, 0),
+                xbar_regs.get(0x3FF00020 + i * 8, 0),
+                xbar_regs.get(0x3FF00040 + i * 8, 0),
+            )
+            for i in range(4)
+        ]
+        for pa in (0x00000000, 0x00100000, 0x08000000, 0x0FF00000):
+            hits = 0
+            for b, m, mm in wins:
+                if b == 0 and m == 0 and mm == 0:
+                    continue
+                if (pa & m) == b:
+                    hits += 1
+            if hits != 1:
+                low_overlap_seen = True
+
+    def xk_rd64_40(pa: int) -> int:
         return xbar_regs.get(pa, 0) & 0x000000FFFFFFFFFF
 
-    def xk_wr64(pa: int, val: int) -> None:
-        trunc = val & 0x000000FFFFFFFFFF
-        write_log.append((pa, trunc))
+    def xk_wr64_40(pa: int, val: int) -> None:
+        raw = val & 0xFFFFFFFFFFFFFFFF
+        trunc = raw & 0x000000FFFFFFFFFF
+        write_log.append((pa, raw, trunc))
         xbar_regs[pa] = trunc
+        check_low_256m_unique()
+
+    def xk_rd64_64(pa: int) -> int:
+        return xbar_regs.get(pa, 0) & 0xFFFFFFFFFFFFFFFF
+
+    def xk_wr64_64(pa: int, val: int) -> None:
+        raw = val & 0xFFFFFFFFFFFFFFFF
+        write_log.append((pa, raw, raw))
+        xbar_regs[pa] = raw
+        check_low_256m_unique()
 
     def xk_rd32(pa: int) -> int:
         return high_ram.get(pa, 0)
@@ -789,15 +821,15 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
     def xk_wr32(pa: int, val: int) -> None:
         high_ram[pa] = val & 0xFFFFFFFF
 
-    cpu.xkphys_rd64 = xk_rd64
-    cpu.xkphys_wr64 = xk_wr64
+    cpu.xkphys_rd64 = xk_rd64_40
+    cpu.xkphys_wr64 = xk_wr64_40
     cpu.xkphys_rd32 = xk_rd32
     cpu.xkphys_wr32 = xk_wr32
 
     rd_va = syms["ls2f_read_xbar_u64"][0]
     wr_va = syms["ls2f_write_xbar_u64"][0]
 
-    # 1. Compiled ls2f_read_xbar_u64 / ls2f_write_xbar_u64 with poisoned $t2 on 40-bit silicon
+    # 1. Compiled ls2f_read_xbar_u64 / ls2f_write_xbar_u64 with poisoned $t2
     xbar_regs[0x3FF00038] = 0x000000FFC0000000
     cpu.gpr[10] = 0x12345678
     cpu.call(rd_va, 0x3FF00038)
@@ -812,7 +844,7 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
             f"Compiled ls2f_write_xbar_u64 corrupted with $t2=0x{poison:x}: 0x{xbar_regs[0x3FF00038]:016x}"
         )
 
-    # 2. Execute compiled ls2f_ensure_highmem_window_ops* directly on 40-bit Loongson-2F model
+    # 2. Execute compiled ls2f_ensure_highmem_window_ops* directly on 40-bit & 64-bit models
     ensure_sym = next(
         (nm for nm in syms if nm == "ls2f_ensure_highmem_window_ops" or nm.startswith("ls2f_ensure_highmem_window_ops.")),
         None,
@@ -821,6 +853,8 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
     ensure_va = syms[ensure_sym][0]
 
     def load_40bit_pmon(win2=(0, 0, 0), win3=(0, 0, 0)):
+        nonlocal low_overlap_seen
+        low_overlap_seen = False
         xbar_regs.clear()
         high_ram.clear()
         write_log.clear()
@@ -837,7 +871,6 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
 
     def run_ensure(mem_mb: int, hi_mb: int) -> int:
         if ensure_sym.endswith(".constprop.0"):
-            # GCC constprop.0 propagates both &hw_ops and memsize_mb=256 -> single arg (highmem_mb) in $a0
             cpu.call(ensure_va, hi_mb, max_steps=4000000)
         else:
             ops_va = 0x802FC000
@@ -847,40 +880,50 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
             cpu.call(ensure_va, ops_va, mem_mb, hi_mb, max_steps=4000000)
         return cpu.gpr[2] & 0xFFFFFFFF
 
-    # Case A: Empty WIN3 on 512 MiB (256+256), 1 GiB (256+768), and 2 GiB (256+1792) 40-bit silicon -> XBAR=SET
-    for hi_mb, exp_mask in (
-        (256, 0x000000FFE0000000),
-        (768, 0x000000FFC0000000),
-        (1792, 0x000000FF80000000),
+    # Case A: Empty WIN3 on 512M/1G/2G 40-bit silicon -> verify BOTH raw 64-bit write AND 40-bit readback (M08)
+    for hi_mb, exp_raw, exp_40 in (
+        (256, 0xFFFFFFFFE0000000, 0x000000FFE0000000),
+        (768, 0xFFFFFFFFC0000000, 0x000000FFC0000000),
+        (1792, 0xFFFFFFFF80000000, 0x000000FF80000000),
     ):
         load_40bit_pmon()
         rc_set = run_ensure(256, hi_mb)
-        assert rc_set == 2, f"Compiled NT8089B.ELF failed 40-bit WIN3 ({hi_mb}M)! rc={rc_set}, mask=0x{xbar_regs.get(0x3FF00038, 0):016x}"
-        assert xbar_regs[0x3FF00038] == exp_mask, f"Unexpected 40-bit WIN3 mask for {hi_mb}M: 0x{xbar_regs[0x3FF00038]:016x}"
-        assert all(not (pa == 0x3FF00038 and v == 0) for pa, v in write_log), "Forbidden MASK=0 write detected!"
+        assert rc_set == 2 and not low_overlap_seen, f"40-bit WIN3 ({hi_mb}M) failed: rc={rc_set}, ov={low_overlap_seen}"
+        assert xbar_regs[0x3FF00038] == exp_40
+        mask_writes = [raw for pa, raw, _ in write_log if pa == 0x3FF00038]
+        assert mask_writes[-1] == exp_raw, f"Expected raw 64-bit write 0x{exp_raw:016x}, got 0x{mask_writes[-1]:016x}"
+        assert 0 not in mask_writes, "Forbidden MASK=0 write on success path!"
 
-    # Case B: PMON pre-configured 40-bit WIN3 -> must return 1 (XBAR=OK) with 0 MMIO writes
-    load_40bit_pmon(win3=(0x80000000, 0x000000FFC0000000, 0x80000000))
+    # Case A2 (M08): 1793 MiB (> 1792 MiB bootloader cap) rejected with 0 MMIO writes
+    load_40bit_pmon()
+    assert run_ensure(256, 1793) == 0 and len(write_log) == 0, "1793 MiB must be rejected with 0 writes!"
+
+    # Case A3 (M02): All-zero WIN3 rollback when probe always reads 0 -> ZERO intermediate low-256M overlap!
+    load_40bit_pmon()
+    cpu.xkphys_rd32 = lambda pa: 0
+    rc_rb = run_ensure(256, 768)
+    cpu.xkphys_rd32 = xk_rd32
+    assert rc_rb == 0 and not low_overlap_seen, f"M02: all-zero WIN3 rollback overlapped low DDR! rc={rc_rb}, ov={low_overlap_seen}"
+    assert xbar_regs[0x3FF00018] == 0 and xbar_regs[0x3FF00038] == 0 and xbar_regs[0x3FF00058] == 0
+
+    # Case B: PMON pre-configured 40-bit WIN3 (with DDR attr bit 0x10) -> XBAR=OK (rc=1, 0 writes)
+    load_40bit_pmon(win3=(0x80000000, 0x000000FFC0000000, 0x80000010))
     rc_ok = run_ensure(256, 768)
-    assert rc_ok == 1 and len(write_log) == 0, f"Compiled NT8089B.ELF rejected valid 40-bit PMON WIN3! rc={rc_ok}, writes={len(write_log)}"
+    assert rc_ok == 1 and len(write_log) == 0, f"Rejected valid 40-bit PMON WIN3! rc={rc_ok}, writes={len(write_log)}"
 
-    # Case C: 40-bit WIN2 conflict in [0x80000000, 0x90000000) prefix -> must return 0 with 0 MMIO writes
+    # Case B2 (M05): PMON placeholder with non-zero low MMAP bit 0x10 -> REJECTED with 0 writes!
+    load_40bit_pmon(win3=(0x000000FFF0000000, 0x000000FFFFF00000, 0x00000010))
+    assert run_ensure(256, 768) == 0 and len(write_log) == 0, "M05: PMON placeholder with MMAP=0x10 must be rejected with 0 writes!"
+
+    # Case C: 40-bit WIN2 conflict in [0x80000000, 0x90000000) prefix -> rc=0, 0 writes
     load_40bit_pmon(win2=(0x80000000, 0x000000FFF0000000, 0x80000001))
-    rc_conf = run_ensure(256, 768)
-    assert rc_conf == 0 and len(write_log) == 0, f"Compiled NT8089B.ELF missed 40-bit prefix conflict! rc={rc_conf}, writes={len(write_log)}"
+    assert run_ensure(256, 768) == 0 and len(write_log) == 0
 
     # Case D: Real Yeeloong 8089B PMON unused WIN3 placeholder (full 64-bit sign-extended silicon)
-    def xk_rd64_full(pa: int) -> int:
-        return xbar_regs.get(pa, 0) & 0xFFFFFFFFFFFFFFFF
-
-    def xk_wr64_full(pa: int, val: int) -> None:
-        v64 = val & 0xFFFFFFFFFFFFFFFF
-        write_log.append((pa, v64))
-        xbar_regs[pa] = v64
-
-    cpu.xkphys_rd64 = xk_rd64_full
-    cpu.xkphys_wr64 = xk_wr64_full
+    cpu.xkphys_rd64 = xk_rd64_64
+    cpu.xkphys_wr64 = xk_wr64_64
     for pmon_base in (0xFFFFFFFFF0000000, 0xFFFFFFFFFFF00000):
+        low_overlap_seen = False
         xbar_regs.clear()
         high_ram.clear()
         write_log.clear()
@@ -894,12 +937,10 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
             xbar_regs[0x3FF00020 + i * 8] = m
             xbar_regs[0x3FF00040 + i * 8] = mm
         rc_pmon = run_ensure(256, 768)
-        assert rc_pmon == 2 and xbar_regs[0x3FF00038] == 0xFFFFFFFFC0000000, (
-            f"Compiled NT8089B.ELF rejected 8089B PMON WIN3 placeholder 0x{pmon_base:016x}! rc={rc_pmon}"
-        )
-        assert all(not (pa == 0x3FF00038 and v == 0) for pa, v in write_log), "Forbidden MASK=0 write detected!"
+        assert rc_pmon == 2 and not low_overlap_seen and xbar_regs[0x3FF00038] == 0xFFFFFFFFC0000000
+        assert all(not (pa == 0x3FF00038 and raw == 0) for pa, raw, _ in write_log)
 
-    print("[PASS] G2 XBAR-40b/64b (Executed on NT8089B.ELF machine code): 40b/64b readback, 8089B PMON WIN3 placeholder, poisoned $t2, 0 MASK=0 & 0-write conflict verified.")
+    print("[PASS] G2 XBAR-40b/64b (Executed on NT8089B.ELF machine code): M02 zero-overlap rollback, M05 strict MMAP=0 placeholder, M08 raw/readback & 1792/1793 cap verified.")
 
 
 if __name__ == "__main__":
