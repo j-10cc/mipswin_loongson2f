@@ -365,8 +365,27 @@ static int g_lock_dst_delete   = 0;
 static DWORD g_mock_last_error = 0u;
 static DWORD GetLastError(void) { return g_mock_last_error; }
 
+typedef struct {
+    DWORD  dwServiceType;
+    DWORD  dwStartType;
+    DWORD  dwErrorControl;
+    WCHAR *lpBinaryPathName;
+    WCHAR *lpLoadOrderGroup;
+    DWORD  dwTagId;
+    WCHAR *lpDependencies;
+    WCHAR *lpServiceStartName;
+    WCHAR *lpDisplayName;
+} QUERY_SERVICE_CONFIGW;
+
 static struct {
+    /* Independent SCM state (separate from Registry state for M04-A!) */
     int   scm_exists;
+    DWORD scm_type, scm_start, scm_err;
+    WCHAR scm_bin[260], scm_grp[96], scm_disp[160];
+    int   scm_change_calls;
+    int   fail_query_svc_cfg;
+    int   fail_change_svc_cfg;
+    /* Independent Registry state */
     int   svc_key_exists;
     int   params_key_exists;
     int   has_type, has_start, has_err, has_img, has_disp, has_grp, has_letter;
@@ -378,7 +397,6 @@ static struct {
     int   fail_letter_set;
     int   fail_letter_query_on_call;
     int   letter_query_calls;
-    int   fail_change_svc_cfg;
 } g_reg_mock;
 
 static void yl_wcpy(WCHAR *dst, const WCHAR *src, DWORD max_chars)
@@ -455,6 +473,28 @@ static SC_HANDLE OpenServiceW(SC_HANDLE s, const WCHAR *n, DWORD a)
     g_mock_last_error = 1060u; /* ERROR_SERVICE_DOES_NOT_EXIST */
     return 0;
 }
+static BOOL QueryServiceConfigW(SC_HANDLE s, QUERY_SERVICE_CONFIGW *cfg, DWORD cb_buf, DWORD *pcb_needed)
+{
+    (void)s;
+    if (!g_reg_mock.scm_exists || g_reg_mock.fail_query_svc_cfg) {
+        g_mock_last_error = 5u;
+        return 0u;
+    }
+    if (cb_buf < sizeof(QUERY_SERVICE_CONFIGW)) {
+        if (pcb_needed) *pcb_needed = (DWORD)sizeof(QUERY_SERVICE_CONFIGW);
+        g_mock_last_error = 122u;
+        return 0u;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->dwServiceType    = g_reg_mock.scm_type;
+    cfg->dwStartType      = g_reg_mock.scm_start;
+    cfg->dwErrorControl   = g_reg_mock.scm_err;
+    cfg->lpBinaryPathName = g_reg_mock.scm_bin[0] ? g_reg_mock.scm_bin : 0;
+    cfg->lpLoadOrderGroup = g_reg_mock.scm_grp[0] ? g_reg_mock.scm_grp : 0;
+    cfg->lpDisplayName    = g_reg_mock.scm_disp[0] ? g_reg_mock.scm_disp : 0;
+    if (pcb_needed) *pcb_needed = (DWORD)sizeof(QUERY_SERVICE_CONFIGW);
+    return 1u;
+}
 static BOOL DeleteService(SC_HANDLE s)
 { (void)s; if (!g_reg_mock.scm_exists) return 0u; g_reg_mock.scm_exists = 0; return 1u; }
 static BOOL ChangeServiceConfigW(SC_HANDLE s, DWORD t, DWORD st, DWORD e, const WCHAR *b,
@@ -466,10 +506,11 @@ static BOOL ChangeServiceConfigW(SC_HANDLE s, DWORD t, DWORD st, DWORD e, const 
         g_mock_last_error = 5u;
         return 0u;
     }
-    g_reg_mock.type = t; g_reg_mock.start = st; g_reg_mock.err = e;
-    if (b) { yl_wcpy(g_reg_mock.img, b, 260u); if (!g_reg_mock.img_type) g_reg_mock.img_type = REG_SZ; }
-    if (g) { yl_wcpy(g_reg_mock.grp, g, 96u);  if (!g_reg_mock.grp_type) g_reg_mock.grp_type = REG_SZ; }
-    if (dn) { yl_wcpy(g_reg_mock.disp, dn, 160u); if (!g_reg_mock.disp_type) g_reg_mock.disp_type = REG_SZ; }
+    ++g_reg_mock.scm_change_calls;
+    g_reg_mock.scm_type = t; g_reg_mock.scm_start = st; g_reg_mock.scm_err = e;
+    if (b) yl_wcpy(g_reg_mock.scm_bin, b, 260u);
+    if (g) yl_wcpy(g_reg_mock.scm_grp, g, 96u);
+    if (dn) yl_wcpy(g_reg_mock.scm_disp, dn, 160u);
     return 1u;
 }
 static BOOL CloseServiceHandle(SC_HANDLE h) { (void)h; return 1u; }
@@ -587,7 +628,7 @@ static LONG RegSetValueExW(HKEY hk, const WCHAR *name, DWORD res, DWORD type, co
 {
     (void)res;
     if (hk == MOCK_HK_PARAMS && name[0] == 'D') {
-        if (g_reg_mock.fail_letter_set) return 5;
+        if (g_reg_mock.fail_letter_set) { --g_reg_mock.fail_letter_set; return 5; }
         g_reg_mock.has_letter  = 1;
         g_reg_mock.letter_type = type;
         memset(g_reg_mock.letter, 0, sizeof(g_reg_mock.letter));
@@ -636,7 +677,19 @@ static BOOL mock_extract_ok_cb(const WCHAR *dst, YL_REPLACE_TX *tx)
 
 static BOOL mock_install_svc_ok_cb(void)
 {
-    g_reg_mock.scm_exists     = 1;
+    if (g_reg_mock.scm_exists) {
+        /* Existing service: update SCM independently via ChangeServiceConfigW (ignoring fail_change_svc_cfg during install) */
+        int saved_fail = g_reg_mock.fail_change_svc_cfg;
+        g_reg_mock.fail_change_svc_cfg = 0;
+        ChangeServiceConfigW((SC_HANDLE)(uintptr_t)2u, 1u, 1u, 0u,
+                             u"\\SystemRoot\\System32\\drivers\\ylramd.sys",
+                             u"Extended Base", 0, 0, 0, 0, u"Yeeloong 8089B RAMDisk");
+        g_reg_mock.fail_change_svc_cfg = saved_fail;
+    } else {
+        g_reg_mock.scm_exists = 1;
+        g_reg_mock.scm_type = 1u; g_reg_mock.scm_start = 1u; g_reg_mock.scm_err = 0u;
+        yl_wcpy(g_reg_mock.scm_bin, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    }
     g_reg_mock.svc_key_exists = 1;
     g_reg_mock.has_type       = 1; g_reg_mock.type  = 1u;
     g_reg_mock.has_start      = 1; g_reg_mock.start = 1u;
@@ -644,6 +697,35 @@ static BOOL mock_install_svc_ok_cb(void)
     g_reg_mock.has_img        = 1; g_reg_mock.img_type = REG_SZ;
     yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
     return 1u;
+}
+
+static void seed_existing_svc_mock(DWORD start_val, DWORD img_type, int has_reg_img, WCHAR letter_ch, DWORD letter_type)
+{
+    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
+    g_reg_mock.scm_exists = 1;
+    g_reg_mock.scm_type   = 1u;
+    g_reg_mock.scm_start  = start_val;
+    g_reg_mock.scm_err    = 1u;
+    yl_wcpy(g_reg_mock.scm_bin, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    g_reg_mock.svc_key_exists    = 1;
+    g_reg_mock.params_key_exists = 1;
+    g_reg_mock.has_type  = 1; g_reg_mock.type  = 1u;
+    g_reg_mock.has_start = 1; g_reg_mock.start = start_val;
+    g_reg_mock.has_err   = 1; g_reg_mock.err   = 1u;
+    if (has_reg_img) {
+        g_reg_mock.has_img  = 1;
+        g_reg_mock.img_type = img_type;
+        yl_wcpy(g_reg_mock.img,
+                img_type == REG_EXPAND_SZ ? u"%SystemRoot%\\System32\\drivers\\ylramd.sys"
+                                          : u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    }
+    if (letter_ch) {
+        g_reg_mock.has_letter  = 1;
+        g_reg_mock.letter_type = letter_type;
+        g_reg_mock.letter[0] = letter_ch;
+        g_reg_mock.letter[1] = ':';
+        g_reg_mock.letter[2] = 0u;
+    }
 }
 
 /* Mocked disk fixture for NT351-R3 production arc_eval_strict_setup_target() */
@@ -1222,75 +1304,84 @@ int main(void)
 
     /* M04 subcase 1: Snapshot RegOpenKeyExW(Parameters) returns 5 (ACCESS_DENIED) -> ABORT BEFORE MUTATING! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
     g_reg_mock.fail_params_open = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           g_fs_dst.exists && g_fs_dst.content == 0x1111 && !g_fs_old.exists &&
           g_reg_mock.params_key_exists && g_reg_mock.has_letter && g_reg_mock.letter[0] == 'S' &&
-          g_reg_mock.start == 3u,
+          g_reg_mock.start == 3u && g_reg_mock.scm_start == 3u && g_reg_mock.scm_change_calls == 0,
           "M04-1: snapshot Parameters ACCESS_DENIED aborts zero-mutation preserving Parameters & DriveLetter=S:");
 
-    /* M04 subcase 2: Initial ImagePath is REG_EXPAND_SZ -> rollback preserves exact REG_EXPAND_SZ type & value! */
+    /* M04 subcase 2: Initial ImagePath is REG_EXPAND_SZ -> rollback preserves exact REG_EXPAND_SZ & SCM Start=3! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_EXPAND_SZ;
-    yl_wcpy(g_reg_mock.img, u"%SystemRoot%\\System32\\drivers\\ylramd.sys", 260u);
-    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    seed_existing_svc_mock(3u, REG_EXPAND_SZ, 1, 'S', REG_SZ);
     g_reg_mock.fail_params_create = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           !svc_rb_fail && !tx.rollback_failed &&
           g_reg_mock.has_img && g_reg_mock.img_type == REG_EXPAND_SZ && g_reg_mock.img[0] == '%' &&
-          g_reg_mock.start == 3u && g_reg_mock.letter[0] == 'S',
-          "M04-2: rollback preserves initial REG_EXPAND_SZ ImagePath verbatim");
+          g_reg_mock.start == 3u && g_reg_mock.scm_start == 3u && g_reg_mock.scm_change_calls == 2 &&
+          g_reg_mock.letter[0] == 'S',
+          "M04-2: rollback preserves initial REG_EXPAND_SZ ImagePath AND restores independent SCM Start=3");
+
+    /* M04-A1: Registry missing ImagePath while SCM has full config -> BOTH SCM Start=3 and Registry restored! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 0 /* missing reg ImagePath */, 'S', REG_SZ);
+    g_reg_mock.fail_params_create = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          !svc_rb_fail && !tx.rollback_failed &&
+          g_reg_mock.scm_start == 3u && g_reg_mock.scm_change_calls == 2 &&
+          g_reg_mock.start == 3u && !g_reg_mock.has_img && g_fs_dst.content == 0x1111,
+          "M04-A1: missing Registry ImagePath still restores BOTH SCM (Start=3) and Registry accurately");
+
+    /* M04-A2: Existing SCM service has empty/unreadable BinaryPathName -> aborts BEFORE any mutation! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
+    g_reg_mock.scm_bin[0] = 0u;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          g_fs_dst.content == 0x1111 && !g_fs_old.exists && g_reg_mock.scm_change_calls == 0 &&
+          g_reg_mock.scm_start == 3u && g_reg_mock.start == 3u,
+          "M04-A2: incomplete SCM config (empty BinaryPath) aborts before touching file/SCM/Registry");
+
+    /* M04-A3: QueryServiceConfigW failure on existing service -> aborts BEFORE any mutation! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
+    g_reg_mock.fail_query_svc_cfg = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          g_fs_dst.content == 0x1111 && !g_fs_old.exists && g_reg_mock.scm_change_calls == 0,
+          "M04-A3: QueryServiceConfigW failure aborts before touching file/SCM/Registry");
+
+    /* M04-A4: Direct rollback with scm_existed=1 & scm_cfg_valid=0 MUST report failure (never silent skip) */
+    {
+        YL_RAMDISK_SNAP broken_snap;
+        memset(&broken_snap, 0, sizeof(broken_snap));
+        broken_snap.scm_existed = 1u;
+        broken_snap.scm_cfg_valid = 0u;
+        CHECK(!yl_ramdisk_rollback_service(&broken_snap, 0u),
+              "M04-A4: rollback with scm_existed=1 & scm_cfg_valid=0 reports failure instead of silent skip");
+    }
 
     /* M04 subcase 3: Rollback ChangeServiceConfigW returns failure -> svc_rb_fail MUST be 1! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_SZ;
-    yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
-    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
     g_reg_mock.fail_params_create = 1;
     g_reg_mock.fail_change_svc_cfg = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
-          svc_rb_fail == 1u && !tx.rollback_failed,
+          svc_rb_fail == 1u && !tx.rollback_failed && g_reg_mock.scm_start == 1u,
           "M04-3: ChangeServiceConfigW failure during rollback sets svc_rb_fail=1");
 
     /* M04 subcase 4: Snapshot succeeds (S:), 2nd DriveLetter query returns 5 -> ABORT & rollback, S: NOT overwritten! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
     g_reg_mock.fail_letter_query_on_call = 2; /* 1st = snapshot OK, 2nd = install query returns 5 */
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           !svc_rb_fail && !tx.rollback_failed &&
-          g_fs_dst.content == 0x1111 && g_reg_mock.letter[0] == 'S' && g_reg_mock.start == 3u,
+          g_fs_dst.content == 0x1111 && g_reg_mock.letter[0] == 'S' &&
+          g_reg_mock.start == 3u && g_reg_mock.scm_start == 3u,
           "M04-4: DriveLetter query ACCESS_DENIED fails & rolls back without overwriting S: to R:");
 
     /* M04 subcase 5: Simultaneous file AND service rollback failure -> BOTH flags set! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_img = 1; g_reg_mock.img_type = REG_SZ;
-    yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
     g_reg_mock.fail_params_create = 1;
     g_reg_mock.fail_change_svc_cfg = 1;
     g_lock_dst_delete = 1;
@@ -1298,18 +1389,37 @@ int main(void)
           svc_rb_fail == 1u && tx.rollback_failed == 1u && tx.err_path[0] == 'C',
           "M04-5: simultaneous file & service rollback failure sets BOTH rollback_failed=1 and svc_rb_fail=1");
 
-    /* R4 subcase D: Overwrite install full success -> updates Start=1, preserves DriveLetter='S:', cleans .old */
+    /* M04-B1: Existing pure DriveLetter S: stored as REG_EXPAND_SZ -> normalized to REG_SZ & DriverEntry mounts S:! */
     reset_mock_fs(1, 0x1111, 0, 0);
-    memset(&g_reg_mock, 0, sizeof(g_reg_mock));
-    g_reg_mock.scm_exists = 1; g_reg_mock.svc_key_exists = 1; g_reg_mock.params_key_exists = 1;
-    g_reg_mock.has_type = 1; g_reg_mock.type = 1u;
-    g_reg_mock.has_start = 1; g_reg_mock.start = 3u;
-    g_reg_mock.has_err = 1; g_reg_mock.err = 1u;
-    g_reg_mock.has_letter = 1; g_reg_mock.letter[0] = 'S'; g_reg_mock.letter[1] = ':';
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_EXPAND_SZ);
+    CHECK(yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          g_reg_mock.letter_type == REG_SZ && g_reg_mock.letter[0] == 'S' && g_reg_mock.letter[1] == ':',
+          "M04-B1: pure REG_EXPAND_SZ DriveLetter S: normalized to REG_SZ on commit");
+    /* Verify DriverEntry agrees with normalized REG_SZ S: */
+    reset_mocks();
+    fill_valid_diag(256u, 4u, 0x90000000u, 0u);
+    g_reg_open_ok = 1;
+    g_mock_drive_ch = (g_reg_mock.letter_type == REG_SZ) ? g_reg_mock.letter[0] : 0;
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS && g_ramd.drive_letter == 'S',
+          "M04-B1: DriverEntry mounts S: matching normalized REG_SZ DriveLetter");
+
+    /* M04-B2: REG_EXPAND_SZ DriveLetter S: when write fails -> rolled back to exact original REG_EXPAND_SZ S:! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_EXPAND_SZ);
+    g_reg_mock.fail_letter_set = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          g_reg_mock.letter_type == REG_EXPAND_SZ && g_reg_mock.letter[0] == 'S' &&
+          g_reg_mock.scm_start == 3u && g_reg_mock.start == 3u,
+          "M04-B2: REG_EXPAND_SZ normalization write failure rolls back to original REG_EXPAND_SZ S:");
+
+    /* R4 subcase D: Overwrite install full success -> updates SCM & Reg Start=1, preserves REG_SZ S:, cleans .old */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 'S', REG_SZ);
     CHECK(yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           g_fs_dst.exists && g_fs_dst.content == 0x2222 && !g_fs_old.exists &&
-          g_reg_mock.start == 1u && g_reg_mock.letter[0] == 'S',
-          "R4: overwrite install commits new file, updates service, preserves S:, and cleans .old");
+          g_reg_mock.start == 1u && g_reg_mock.scm_start == 1u &&
+          g_reg_mock.letter_type == REG_SZ && g_reg_mock.letter[0] == 'S',
+          "R4: overwrite install commits new file, updates SCM & Reg, preserves REG_SZ S:, and cleans .old");
 
     /* === 6. P2-03 + M06 Restored: ARC boot_ram_range() === */
     CHECK(boot_ram_range(0x80300000u, 0x0FC00000u),  "P2-03: accept full 252 MiB span");

@@ -331,6 +331,11 @@ Windows NT 3.51 的网络适配卡需要通过「控制面板 → 网络」绑�
 ### Q7：机器已装有 `512 MB` / `1 GB` 内存，重启后没有出现 `R:` RAM 盘？
 - 首先确认 PMON 启动日志中已识别高位内存（`highmemsize > 0`），且已在 `YLSETUP.EXE` 中勾选安装「高位内存 RAM 盘」。
 - 打开「注册表编辑器 (`REGEDT32.EXE`)」，查看 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\ylramd\Parameters` 下的 `LastDiagStage`、`LastDiagAddr` 与 `LastDiagGot`：
-  - `LastDiagStage == 100` 表示挂载成功（检查盘符是否与现有光驱/网络映射盘符冲突，可修改 `DriveLetter` 后重启）。
-  - `LastDiagStage == 2` 表示 PMON 未上报高位内存或 `CPU_WIN3` 硬件窗口探测未通过（如 256 MB 机型或内存条兼容性问题）。
-  - `LastDiagStage == 7` 表示高位内存反码/地址线自检发现异常，驱动为保护数据已自动拒绝挂载。
+  - `LastDiagStage == 0`：挂载成功（已创建 RAM 盘设备与盘符；若文件管理器中未见盘符，检查是否与现有光驱/网络映射盘符冲突，可在 `DriveLetter` 修改盘符后重启）。
+  - `LastDiagStage == 1`：`M0_DIAG` 诊断页魔数无效（请确认是由 `NT8089B.ELF` 引导启动）。
+  - `LastDiagStage == 2`：`HMEM` 高位内存交接标识、版本或结构长度不符。
+  - `LastDiagStage == 3`：`HMEM` 交接子记录校验和错误。
+  - `LastDiagStage == 4`：`HMEM` 有效，但高位内存容量或物理基址为 `0`（例如仅 256 MB 内存、PMON 未上报 `highmemsize`、超出 `1792 MiB` 引导器发布上限，或引导阶段 `CPU_WIN3` 窗口校验/探测未通过）。
+  - `LastDiagStage == 5`：有效容量低于 FAT16 最小要求（`< 3 MiB`，例如手动设置了 `MaxSizeMB < 3`）。
+  - `LastDiagStage == 6`：高位内存物理地址对齐或 36-bit PA 范围校验失败。
+  - `LastDiagStage == 7`：高位内存反码/地址线自检失败（或探测阶段映射失败），驱动为保护数据已主动拒绝挂载。

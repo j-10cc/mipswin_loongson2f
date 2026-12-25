@@ -96,6 +96,7 @@
     "OpenProcessToken",
     "OpenSCManagerW",
     "OpenServiceW",
+    "QueryServiceConfigW",
     "RegCloseKey",
     "RegCreateKeyExW",
     "RegDeleteKeyW",

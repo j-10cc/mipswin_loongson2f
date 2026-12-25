@@ -326,7 +326,21 @@ extern SC_HANDLE OpenSCManagerW(const WCHAR *mach, const WCHAR *db, DWORD acc);
 extern SC_HANDLE CreateServiceW(SC_HANDLE scm, const WCHAR *name, const WCHAR *disp, DWORD acc,
                                 DWORD type, DWORD start, DWORD err, const WCHAR *bin,
                                 const WCHAR *grp, DWORD *tag, const WCHAR *dep, const WCHAR *obj, const WCHAR *pwd);
+typedef struct {
+    DWORD  dwServiceType;
+    DWORD  dwStartType;
+    DWORD  dwErrorControl;
+    WCHAR *lpBinaryPathName;
+    WCHAR *lpLoadOrderGroup;
+    DWORD  dwTagId;
+    WCHAR *lpDependencies;
+    WCHAR *lpServiceStartName;
+    WCHAR *lpDisplayName;
+} QUERY_SERVICE_CONFIGW;
+
 extern SC_HANDLE OpenServiceW(SC_HANDLE scm, const WCHAR *name, DWORD acc);
+extern BOOL      QueryServiceConfigW(SC_HANDLE svc, QUERY_SERVICE_CONFIGW *cfg,
+                                     DWORD cb_buf, DWORD *pcb_needed);
 extern BOOL      DeleteService(SC_HANDLE svc);
 extern BOOL      ChangeServiceConfigW(SC_HANDLE svc, DWORD type, DWORD start, DWORD err,
                                       const WCHAR *bin, const WCHAR *grp, DWORD *tag,

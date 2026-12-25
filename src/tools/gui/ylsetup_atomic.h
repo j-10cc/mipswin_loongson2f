@@ -102,6 +102,15 @@ typedef struct {
 /* Snapshot of SYSTEM\CurrentControlSet\Services\ylramd (+ Parameters) & SCM state */
 typedef struct {
     BOOL            scm_existed;
+    BOOL            scm_cfg_valid;
+    DWORD           scm_type;
+    DWORD           scm_start;
+    DWORD           scm_err;
+    WCHAR           scm_bin[260];
+    BOOL            scm_has_grp;
+    WCHAR           scm_grp[96];
+    BOOL            scm_has_disp;
+    WCHAR           scm_disp[160];
     BOOL            svc_key_existed;
     BOOL            params_key_existed;
     YL_REG_VAL_SNAP v_type;
@@ -112,6 +121,19 @@ typedef struct {
     YL_REG_VAL_SNAP v_grp;
     YL_REG_VAL_SNAP v_letter;
 } YL_RAMDISK_SNAP;
+
+static BOOL yl_snap_copy_wstr_exact(WCHAR *dst, DWORD max_chars, const WCHAR *src)
+{
+    DWORD n = 0u;
+    while (src[n]) {
+        if (n + 1u >= max_chars)
+            return 0u; /* Refuse silent truncation */
+        dst[n] = src[n];
+        ++n;
+    }
+    dst[n] = 0u;
+    return 1u;
+}
 
 static BOOL yl_snap_read_val(HKEY hk, const WCHAR *name, YL_REG_VAL_SNAP *out)
 {
@@ -151,6 +173,40 @@ static BOOL yl_ramdisk_capture_snapshot(YL_RAMDISK_SNAP *s)
     SC_HANDLE svc = OpenServiceW(scm, u"ylramd", SERVICE_ALL_ACCESS);
     if (svc) {
         s->scm_existed = 1u;
+        DWORD qbuf[512]; /* 2048 bytes, 4-byte aligned for QUERY_SERVICE_CONFIGW */
+        DWORD needed = 0u;
+        if (!QueryServiceConfigW(svc, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof(qbuf), &needed)) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 0u; /* M04-A: cannot read SCM config -> abort before mutating */
+        }
+        const QUERY_SERVICE_CONFIGW *cfg = (const QUERY_SERVICE_CONFIGW *)qbuf;
+        if (cfg->dwServiceType == 0u || !cfg->lpBinaryPathName || cfg->lpBinaryPathName[0] == 0u ||
+            !yl_snap_copy_wstr_exact(s->scm_bin, 260u, cfg->lpBinaryPathName)) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 0u; /* M04-A: incomplete/unrestorable SCM config -> abort before mutating */
+        }
+        s->scm_type  = cfg->dwServiceType;
+        s->scm_start = cfg->dwStartType;
+        s->scm_err   = cfg->dwErrorControl;
+        if (cfg->lpLoadOrderGroup) {
+            if (!yl_snap_copy_wstr_exact(s->scm_grp, 96u, cfg->lpLoadOrderGroup)) {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return 0u;
+            }
+            s->scm_has_grp = 1u;
+        }
+        if (cfg->lpDisplayName) {
+            if (!yl_snap_copy_wstr_exact(s->scm_disp, 160u, cfg->lpDisplayName)) {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return 0u;
+            }
+            s->scm_has_disp = 1u;
+        }
+        s->scm_cfg_valid = 1u;
         CloseServiceHandle(svc);
     } else {
         DWORD err = GetLastError();
@@ -204,22 +260,6 @@ static BOOL yl_restore_or_del_val(HKEY hk, const WCHAR *name, const YL_REG_VAL_S
         return RegSetValueExW(hk, name, 0u, v->type, v->data, v->cb) == 0;
     LONG rc = RegDeleteValueW(hk, name);
     return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? 1u : 0u;
-}
-
-static BOOL yl_snap_as_dword(const YL_REG_VAL_SNAP *v, DWORD *out_dw)
-{
-    if (!v->exists || v->type != REG_DWORD || v->cb != 4u)
-        return 0u;
-    *out_dw = (DWORD)v->data[0] | ((DWORD)v->data[1] << 8) |
-              ((DWORD)v->data[2] << 16) | ((DWORD)v->data[3] << 24);
-    return 1u;
-}
-
-static const WCHAR *yl_snap_as_wstr(const YL_REG_VAL_SNAP *v)
-{
-    if (!v->exists || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->cb < 2u)
-        return 0;
-    return (const WCHAR *)v->data;
 }
 
 /* Undo any service / registry mutations performed during a failed step_install_ramdisk().
@@ -302,13 +342,9 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s, BOOL created_p
     }
 
     if (s->scm_existed) {
-        DWORD dw_type = 0u, dw_start = 0u, dw_err = 0u;
-        const WCHAR *ws_img  = yl_snap_as_wstr(&s->v_img);
-        const WCHAR *ws_grp  = yl_snap_as_wstr(&s->v_grp);
-        const WCHAR *ws_disp = yl_snap_as_wstr(&s->v_disp);
-        if (yl_snap_as_dword(&s->v_type, &dw_type) &&
-            yl_snap_as_dword(&s->v_start, &dw_start) &&
-            yl_snap_as_dword(&s->v_err, &dw_err) && ws_img) {
+        if (!s->scm_cfg_valid) {
+            ok = 0u; /* M04-A: NEVER silently skip SCM restore when service existed */
+        } else {
             SC_HANDLE scm = OpenSCManagerW(0, 0, SC_MANAGER_ALL_ACCESS);
             if (!scm) {
                 ok = 0u;
@@ -317,8 +353,9 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s, BOOL created_p
                 if (!svc) {
                     ok = 0u;
                 } else {
-                    if (!ChangeServiceConfigW(svc, dw_type, dw_start, dw_err,
-                                              ws_img, ws_grp, 0, 0, 0, 0, ws_disp))
+                    if (!ChangeServiceConfigW(svc, s->scm_type, s->scm_start, s->scm_err,
+                                              s->scm_bin, s->scm_has_grp ? s->scm_grp : 0,
+                                              0, 0, 0, 0, s->scm_has_disp ? s->scm_disp : 0))
                         ok = 0u;
                     CloseServiceHandle(svc);
                 }
@@ -388,28 +425,42 @@ static BOOL yl_install_ramdisk_tx(
     DWORD type = 0u;
     DWORD cb = sizeof(existing);
     LONG qrc = RegQueryValueExW(hk, u"DriveLetter", 0, &type, (BYTE *)existing, &cb);
-    BOOL need_default = 0u;
+    BOOL need_write = 0u;
     BOOL query_err = 0u;
+    WCHAR write_letter[3];
+    write_letter[0] = 'R';
+    write_letter[1] = ':';
+    write_letter[2] = 0u;
     if (qrc == 2 /* ERROR_FILE_NOT_FOUND */) {
-        need_default = 1u;
+        need_write = 1u;
     } else if (qrc == 0) {
-        BOOL valid = 0u;
+        BOOL pure_letter = 0u;
+        WCHAR ch = 0u;
         if ((type == REG_SZ || type == REG_EXPAND_SZ) && cb >= 2u && cb <= sizeof(existing)) {
-            WCHAR ch = existing[0];
-            if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z'))
-                valid = 1u;
+            ch = existing[0];
+            if ((ch >= 'C' && ch <= 'Z') || (ch >= 'c' && ch <= 'z')) {
+                if (cb == 2u || existing[1] == 0u ||
+                    (existing[1] == ':' && (cb == 4u || existing[2] == 0u)))
+                    pure_letter = 1u;
+            }
         }
-        if (!valid)
-            need_default = 1u;
+        if (pure_letter) {
+            /* M04-B: YLRAMD.SYS only accepts REG_SZ. Normalize pure REG_EXPAND_SZ letter (e.g. "S:")
+             * to REG_SZ so installer and driver agree; rollback still restores exact original type/bytes. */
+            if (type == REG_EXPAND_SZ) {
+                write_letter[0] = ch;
+                need_write = 1u;
+            }
+        } else {
+            need_write = 1u;
+        }
     } else {
         query_err = 1u; /* Read error (e.g. ERROR_ACCESS_DENIED=5) -> NEVER overwrite existing letter! */
     }
 
     BOOL ok = !query_err;
-    if (ok && need_default) {
-        static const WCHAR def_r[] = { 'R', ':', 0 };
-        ok = (RegSetValueExW(hk, u"DriveLetter", 0u, REG_SZ, (const BYTE *)def_r, 6u) == 0);
-    }
+    if (ok && need_write)
+        ok = (RegSetValueExW(hk, u"DriveLetter", 0u, REG_SZ, (const BYTE *)write_letter, 6u) == 0);
     RegCloseKey(hk);
     if (!ok) {
         if (!yl_ramdisk_rollback_service(&snap, created_params))
