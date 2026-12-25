@@ -25,7 +25,7 @@
   - `>256 MiB` 物理 DDR（如 512 MiB / 1 GiB / 2 GiB 机型）在龙芯 2F 上通过北桥 CPU-to-DDR Crossbar 窗口（`CPU_WIN0..WIN3`：`0x3FF00000..0x3FF00058`，每项 `BASE`/`MASK`/`MMAP` 均为 64 位寄存器）映射到 CPU PA `0x80000000+`（其中 `0x90000000..` 对应高位 DDR）。
   - **Datasheet §2.1.6 硬校验约束**：
     1. 窗口命中判定为 `(PA & MASK) == BASE`，输出地址为 `(PA & ~MASK) | (MMAP & ~0xFFFFFULL)`，目标端口 `MMAP[1:0] == 0` 为 DDR。
-    2. 仅允许 `BASE=0, MASK=0, MMAP=0` 视为空闲槽；非零 `MMAP` 且 `MASK=0` 为全局通配窗口，必须判定为冲突。
+    2. 允许接管 `CPU_WIN3` 的空闲/重置条件：全零槽（`BASE=0, MASK=0, MMAP=0`）、已有 `0x80000000` DDR 窗口，或**实机逸珑 8089B PMON 空闲 1 MiB DDR 占位符**（`BASE = 0xFFFFFFFF_F0000000` 或 `0x...FFF00000`，`MASK = 0x...FFF00000`，`MMAP = 0`）；非零 `MMAP` 且 `MASK=0` 为全局通配窗口，必须判定为冲突。
     3. 配置或接管 `CPU_WIN3` 前必须对低 `256 MiB` 与**完整 2 的幂解码区间** `[0x80000000, 0x80000000 + win_bytes)`（含 `[0x80000000, 0x90000000)` 前缀与向上取整尾部，且 `win_bytes <= 4 GiB`）逐 1 MiB 校验零多窗口重叠；预检不通过时执行 **0 次 MMIO 写入**。
     4. 切换 `CPU_WIN3` 期间**严禁写 `MASK=0`**（§2.1.6 下 `MASK=0` 会命中全部地址），必须先停放至 40-bit 合法但位于 36-bit PA 空间之外的地址（`BASE = 0x000000F000000000ULL`, `MASK = 0x000000FFF0000000ULL`）。
     5. **40-bit 真机读回兼容（关键真机坑）**：真实龙芯 2F 芯片 Crossbar 仅实现 40-bit PA（`bits [39:20]`），写入 `0xffffffffc0000000ULL` 后真机 `bits [63:40]` 恒读回为 `0`（即 `0x000000ffc0000000ULL`）。所有掩码合法性校验与读回比对**严禁直接做 64-bit `~mask` 或严格 64-bit 相等**，必须同时兼容 40-bit（`hi == 0x000000ff`）、64-bit（`hi == 0xffffffff`）与 32-bit（`hi == 0x00000000`）编码，写入 `win_mask` 时截断为 40-bit（`& 0x000000ffffffffffULL`）。

@@ -154,8 +154,12 @@ static inline bool ls2f_verify_highmem_windows(const struct ls2f_xbar_win wins[4
     return true;
 }
 
-/* Permit reprogramming WIN3 ONLY if it is strictly all-zero (unused) OR already a valid
- * 0x80000000 DDR port-0 window (never touch PCI, Local, non-zero-MMAP MASK=0, or unrelated slots). */
+/* Permit reprogramming WIN3 ONLY if it is:
+ *  (a) strictly all-zero (unused), OR
+ *  (b) already a valid 8089B 0x80000000 DDR port-0 window, OR
+ *  (c) the real Yeeloong 8089B PMON unused 1 MiB DDR reset placeholder at
+ *      BASE=0xFFFFFFFF_F0000000 (or 0x...FFF00000), MASK=0x...FFF00000 (1 MiB), MMAP=0.
+ * Never touch low-RAM, PCI, Local, non-zero-MMAP MASK=0, or unrelated active high windows. */
 static inline bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
 {
     if (ls2f_win_is_unused(w3))
@@ -163,9 +167,15 @@ static inline bool ls2f_win3_safe_to_reprogram(const struct ls2f_xbar_win *w3)
     uint64_t inv = 0ULL;
     if (!ls2f_valid_xbar_mask(w3->mask, &inv))
         return false;
-    if ((w3->base & inv) != 0ULL || w3->base != 0x80000000ULL)
+    if ((w3->base & inv) != 0ULL || (w3->mmap & 3ULL) != 0ULL)
         return false;
-    return (w3->mmap & 3ULL) == 0ULL;
+    if (w3->base == 0x80000000ULL)
+        return true;
+    const uint32_t b_hi = (uint32_t)(w3->base >> 32);
+    const uint32_t b_lo = (uint32_t)(w3->base & 0xffffffffULL);
+    return ((b_lo == 0xf0000000u || b_lo == 0xfff00000u) &&
+            (b_hi == 0xffffffffu || b_hi == 0x000000ffu || b_hi == 0u) &&
+            inv == 0x000fffffULL && (w3->mmap & ~0xfffffULL) == 0ULL);
 }
 
 static inline void ls2f_read_all_xbar_wins_ops(const struct ls2f_xbar_ops *ops,
@@ -218,7 +228,7 @@ static inline uint32_t ls2f_ensure_highmem_window_ops(const struct ls2f_xbar_ops
     uint64_t win_bytes = 0x20000000ULL; /* 512 MiB min */
     while (win_bytes < total_bytes && win_bytes < 0x80000000ULL)
         win_bytes <<= 1;
-    const uint64_t win_mask = (~(win_bytes - 1ULL)) & 0x000000ffffffffffULL;
+    const uint64_t win_mask = ~(win_bytes - 1ULL);
 
     /* Try DDR MMAP=0x80000000 (Linux mem.c) first, then MMAP=0x00000000 (DDR offset 0).
      * Never write MASK=0 to "disable" WIN3; park at unreachable LS2F_XBAR_PARK_BASE instead.

@@ -742,6 +742,43 @@ int main(void)
           "R1-40b: 40-bit WIN2 prefix conflict exits with 0 MMIO writes");
     g_xbar_truncate_40bit = 0;
 
+    /* Real Yeeloong 8089B PMON unused CPU_WIN3 reset placeholder (64-bit sign-extended BASE=0xFFFFFFFF_F0000000 / FFF00000) */
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_mock_xbar[3].base = 0xFFFFFFFFF0000000ULL;
+    g_mock_xbar[3].mask = 0xFFFFFFFFFFF00000ULL;
+    g_mock_xbar[3].mmap = 0x0000000000000000ULL;
+    g_xbar_probe_ok = 1; g_xbar_corrupt_restore = 0; g_xbar_wrote_mask_zero = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u &&
+          g_mock_xbar[3].mask == 0xFFFFFFFFC0000000ULL && !g_xbar_wrote_mask_zero,
+          "R1-PMON: reprograms 8089B PMON unused WIN3 placeholder 0xFFFFFFFF_F0000000 -> rc=2");
+
+    memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+    g_mock_xbar[3].base = 0xFFFFFFFFFFF00000ULL;
+    g_mock_xbar[3].mask = 0xFFFFFFFFFFF00000ULL;
+    g_mock_xbar[3].mmap = 0x0000000000000000ULL;
+    g_xbar_probe_ok = 1; g_xbar_wrote_mask_zero = 0; g_xbar_write_count = 0;
+    CHECK(ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) == 2u && !g_xbar_wrote_mask_zero,
+          "R1-PMON: reprograms 8089B PMON unused WIN3 placeholder 0xFFFFFFFF_FFF00000 -> rc=2");
+
+    /* Negative guards: non-DDR port, non-1MiB mask, non-zero DDR offset, or unrelated BASE must NOT be taken over */
+    {
+        const struct ls2f_xbar_win bad_w3[4] = {
+            { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000001ULL }, /* PCI port */
+            { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFF0000000ULL, 0x0000000000000000ULL }, /* 256 MiB != 1 MiB */
+            { 0xFFFFFFFFF0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000010000000ULL }, /* non-zero MMAP offset */
+            { 0xFFFFFFFFE0000000ULL, 0xFFFFFFFFFFF00000ULL, 0x0000000000000000ULL }, /* unrelated BASE */
+        };
+        int all_rejected = 1;
+        for (int b = 0; b < 4; ++b) {
+            memcpy(g_mock_xbar, pmon_no_win3, sizeof(g_mock_xbar));
+            g_mock_xbar[3] = bad_w3[b];
+            g_xbar_write_count = 0;
+            if (ls2f_ensure_highmem_window_ops(&mock_ops, 256u, 768u) != 0u || g_xbar_write_count != 0)
+                all_rejected = 0;
+        }
+        CHECK(all_rejected, "R1-PMON: rejects non-placeholder WIN3 (PCI/non-1MiB/non-zero-MMAP/other BASE) with 0 writes");
+    }
+
     /* === 2. NT351-R2: Pre-Mapped Power-of-2 Anchor + Fine Grid Probe & A25 End-to-End === */
     /* Keep BOTH 5 MiB hole and 6 MiB hole on 128 MiB */
     reset_mocks(); g_hole_mb = 5;

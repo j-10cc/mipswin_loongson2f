@@ -869,7 +869,37 @@ def test_g2_xbar_40bit_machine_code(secs: dict, syms: dict) -> None:
     rc_conf = run_ensure(256, 768)
     assert rc_conf == 0 and len(write_log) == 0, f"Compiled NT8089B.ELF missed 40-bit prefix conflict! rc={rc_conf}, writes={len(write_log)}"
 
-    print("[PASS] G2 XBAR-40b (Executed on NT8089B.ELF machine code): 40-bit silicon readback (XBAR=SET/OK), poisoned $t2, 0 MASK=0 writes & 0-write prefix conflict verified.")
+    # Case D: Real Yeeloong 8089B PMON unused WIN3 placeholder (full 64-bit sign-extended silicon)
+    def xk_rd64_full(pa: int) -> int:
+        return xbar_regs.get(pa, 0) & 0xFFFFFFFFFFFFFFFF
+
+    def xk_wr64_full(pa: int, val: int) -> None:
+        v64 = val & 0xFFFFFFFFFFFFFFFF
+        write_log.append((pa, v64))
+        xbar_regs[pa] = v64
+
+    cpu.xkphys_rd64 = xk_rd64_full
+    cpu.xkphys_wr64 = xk_wr64_full
+    for pmon_base in (0xFFFFFFFFF0000000, 0xFFFFFFFFFFF00000):
+        xbar_regs.clear()
+        high_ram.clear()
+        write_log.clear()
+        for i, (b, m, mm) in enumerate([
+            (0x0000000000000000, 0xFFFFFFFFF0000000, 0x0000000000000000),
+            (0x0000000010000000, 0xFFFFFFFFF0000000, 0x0000000010000001),
+            (0, 0, 0),
+            (pmon_base, 0xFFFFFFFFFFF00000, 0x0000000000000000),
+        ]):
+            xbar_regs[0x3FF00000 + i * 8] = b
+            xbar_regs[0x3FF00020 + i * 8] = m
+            xbar_regs[0x3FF00040 + i * 8] = mm
+        rc_pmon = run_ensure(256, 768)
+        assert rc_pmon == 2 and xbar_regs[0x3FF00038] == 0xFFFFFFFFC0000000, (
+            f"Compiled NT8089B.ELF rejected 8089B PMON WIN3 placeholder 0x{pmon_base:016x}! rc={rc_pmon}"
+        )
+        assert all(not (pa == 0x3FF00038 and v == 0) for pa, v in write_log), "Forbidden MASK=0 write detected!"
+
+    print("[PASS] G2 XBAR-40b/64b (Executed on NT8089B.ELF machine code): 40b/64b readback, 8089B PMON WIN3 placeholder, poisoned $t2, 0 MASK=0 & 0-write conflict verified.")
 
 
 if __name__ == "__main__":
