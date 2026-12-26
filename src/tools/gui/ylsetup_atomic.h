@@ -353,8 +353,11 @@ static BOOL yl_ramdisk_rollback_service(const YL_RAMDISK_SNAP *s, BOOL created_p
                 if (!svc) {
                     ok = 0u;
                 } else {
+                    /* M04-C: Pass L"" (not NULL) when pre-install service had no load order group:
+                     * ChangeServiceConfigW treats NULL as "keep current group" (leaving "Extended Base"),
+                     * whereas L"" clears the group. Registry Group existence is restored below. */
                     if (!ChangeServiceConfigW(svc, s->scm_type, s->scm_start, s->scm_err,
-                                              s->scm_bin, s->scm_has_grp ? s->scm_grp : 0,
+                                              s->scm_bin, s->scm_has_grp ? s->scm_grp : u"",
                                               0, 0, 0, 0, s->scm_has_disp ? s->scm_disp : 0))
                         ok = 0u;
                     CloseServiceHandle(svc);

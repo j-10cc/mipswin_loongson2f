@@ -405,6 +405,7 @@ static struct {
     int   scm_exists;
     DWORD scm_type, scm_start, scm_err;
     WCHAR scm_bin[260], scm_grp[96], scm_disp[160];
+    int   scm_grp_return_empty; /* 1 -> QueryServiceConfigW returns L"" when scm_grp[0]==0, else NULL */
     int   scm_change_calls;
     int   fail_query_svc_cfg;
     int   fail_change_svc_cfg;
@@ -446,6 +447,16 @@ static int w_ends_with_ascii(const WCHAR *w, const char *sfx)
     for (size_t i = 0; i < sl; ++i)
         if (w[wl - sl + i] != (WCHAR)(unsigned char)sfx[i]) return 0;
     return 1;
+}
+
+static int w_eq_ascii(const WCHAR *w, const char *s)
+{
+    size_t i = 0;
+    while (s[i]) {
+        if (w[i] != (WCHAR)(unsigned char)s[i]) return 0;
+        ++i;
+    }
+    return w[i] == 0u;
 }
 
 static MOCK_FILE *mock_resolve(const WCHAR *p)
@@ -513,7 +524,8 @@ static BOOL QueryServiceConfigW(SC_HANDLE s, QUERY_SERVICE_CONFIGW *cfg, DWORD c
     cfg->dwStartType      = g_reg_mock.scm_start;
     cfg->dwErrorControl   = g_reg_mock.scm_err;
     cfg->lpBinaryPathName = g_reg_mock.scm_bin[0] ? g_reg_mock.scm_bin : 0;
-    cfg->lpLoadOrderGroup = g_reg_mock.scm_grp[0] ? g_reg_mock.scm_grp : 0;
+    cfg->lpLoadOrderGroup = g_reg_mock.scm_grp[0] ? g_reg_mock.scm_grp
+                          : (g_reg_mock.scm_grp_return_empty ? g_reg_mock.scm_grp : 0);
     cfg->lpDisplayName    = g_reg_mock.scm_disp[0] ? g_reg_mock.scm_disp : 0;
     if (pcb_needed) *pcb_needed = (DWORD)sizeof(QUERY_SERVICE_CONFIGW);
     return 1u;
@@ -719,6 +731,10 @@ static BOOL mock_install_svc_ok_cb(void)
     g_reg_mock.has_err        = 1; g_reg_mock.err   = 0u;
     g_reg_mock.has_img        = 1; g_reg_mock.img_type = REG_SZ;
     yl_wcpy(g_reg_mock.img, u"\\SystemRoot\\System32\\drivers\\ylramd.sys", 260u);
+    g_reg_mock.has_disp       = 1; g_reg_mock.disp_type = REG_SZ;
+    yl_wcpy(g_reg_mock.disp, u"Yeeloong 8089B RAMDisk", 160u);
+    g_reg_mock.has_grp        = 1; g_reg_mock.grp_type = REG_SZ;
+    yl_wcpy(g_reg_mock.grp, u"Extended Base", 96u);
     return 1u;
 }
 
@@ -1346,15 +1362,70 @@ int main(void)
           g_reg_mock.letter[0] == 'S',
           "M04-2: rollback preserves initial REG_EXPAND_SZ ImagePath AND restores independent SCM Start=3");
 
-    /* M04-A1: Registry missing ImagePath while SCM has full config -> BOTH SCM Start=3 and Registry restored! */
+    /* M04-A1: Registry missing ImagePath while SCM has full config -> BOTH SCM Start=3, empty Group, and Registry restored! */
     reset_mock_fs(1, 0x1111, 0, 0);
     seed_existing_svc_mock(3u, REG_SZ, 0 /* missing reg ImagePath */, 'S', REG_SZ);
     g_reg_mock.fail_params_create = 1;
     CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
           !svc_rb_fail && !tx.rollback_failed &&
           g_reg_mock.scm_start == 3u && g_reg_mock.scm_change_calls == 2 &&
+          g_reg_mock.scm_grp[0] == 0u && !g_reg_mock.has_grp &&
           g_reg_mock.start == 3u && !g_reg_mock.has_img && g_fs_dst.content == 0x1111,
-          "M04-A1: missing Registry ImagePath still restores BOTH SCM (Start=3) and Registry accurately");
+          "M04-A1: missing Registry ImagePath still restores BOTH SCM (Start=3, cleared Group) and Registry accurately");
+
+    /* M04-C: Pre-existing service LoadOrderGroup rollback matrix (NULL, empty L"", and CustomGroup)
+     * across BOTH Parameters create failure AND DriveLetter write failure, asserting SCM & Registry independently. */
+    for (int fail_mode = 0; fail_mode < 2; ++fail_mode) {
+        /* Case 1: Original SCM lpLoadOrderGroup == NULL, Registry Group absent */
+        reset_mock_fs(1, 0x1111, 0, 0);
+        seed_existing_svc_mock(3u, REG_SZ, 1, fail_mode == 0 ? 'S' : 0, REG_SZ);
+        g_reg_mock.scm_grp_return_empty = 0;
+        if (fail_mode == 0) g_reg_mock.fail_params_create = 1;
+        else                g_reg_mock.fail_letter_set    = 1;
+        CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+              !svc_rb_fail && !tx.rollback_failed &&
+              g_reg_mock.scm_change_calls == 2 && g_reg_mock.scm_start == 3u && g_reg_mock.start == 3u &&
+              g_reg_mock.scm_grp[0] == 0u && !g_reg_mock.has_grp && g_fs_dst.content == 0x1111,
+              "M04-C1: NULL original LoadOrderGroup clears SCM Extended Base & keeps Registry Group absent");
+
+        /* Case 2: Original SCM lpLoadOrderGroup == L"", Registry Group absent */
+        reset_mock_fs(1, 0x1111, 0, 0);
+        seed_existing_svc_mock(3u, REG_SZ, 1, fail_mode == 0 ? 'S' : 0, REG_SZ);
+        g_reg_mock.scm_grp_return_empty = 1;
+        if (fail_mode == 0) g_reg_mock.fail_params_create = 1;
+        else                g_reg_mock.fail_letter_set    = 1;
+        CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+              !svc_rb_fail && !tx.rollback_failed &&
+              g_reg_mock.scm_change_calls == 2 && g_reg_mock.scm_start == 3u && g_reg_mock.start == 3u &&
+              g_reg_mock.scm_grp[0] == 0u && !g_reg_mock.has_grp && g_fs_dst.content == 0x1111,
+              "M04-C2: empty-string original LoadOrderGroup clears SCM Extended Base & keeps Registry Group absent");
+
+        /* Case 3: Original SCM & Registry LoadOrderGroup == "CustomGroup" */
+        reset_mock_fs(1, 0x1111, 0, 0);
+        seed_existing_svc_mock(3u, REG_SZ, 1, fail_mode == 0 ? 'S' : 0, REG_SZ);
+        yl_wcpy(g_reg_mock.scm_grp, u"CustomGroup", 96u);
+        g_reg_mock.has_grp = 1; g_reg_mock.grp_type = REG_SZ;
+        yl_wcpy(g_reg_mock.grp, u"CustomGroup", 96u);
+        if (fail_mode == 0) g_reg_mock.fail_params_create = 1;
+        else                g_reg_mock.fail_letter_set    = 1;
+        CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+              !svc_rb_fail && !tx.rollback_failed &&
+              g_reg_mock.scm_change_calls == 2 && g_reg_mock.scm_start == 3u && g_reg_mock.start == 3u &&
+              w_eq_ascii(g_reg_mock.scm_grp, "CustomGroup") &&
+              g_reg_mock.has_grp && w_eq_ascii(g_reg_mock.grp, "CustomGroup") &&
+              g_fs_dst.content == 0x1111,
+              "M04-C3: custom original LoadOrderGroup restores CustomGroup in BOTH SCM and Registry");
+    }
+
+    /* M04-C4: NULL original LoadOrderGroup when rollback ChangeServiceConfigW fails -> MUST report svc_rb_fail=1! */
+    reset_mock_fs(1, 0x1111, 0, 0);
+    seed_existing_svc_mock(3u, REG_SZ, 1, 0, REG_SZ);
+    g_reg_mock.fail_letter_set     = 1;
+    g_reg_mock.fail_change_svc_cfg = 1;
+    CHECK(!yl_install_ramdisk_tx(p_dst, mock_extract_ok_cb, mock_install_svc_ok_cb, &tx, &svc_rb_fail) &&
+          svc_rb_fail == 1u && !tx.rollback_failed &&
+          w_eq_ascii(g_reg_mock.scm_grp, "Extended Base") && !g_reg_mock.has_grp,
+          "M04-C4: ChangeServiceConfigW failure while clearing LoadOrderGroup sets svc_rb_fail=1");
 
     /* M04-A2: Existing SCM service has empty/unreadable BinaryPathName -> aborts BEFORE any mutation! */
     reset_mock_fs(1, 0x1111, 0, 0);
