@@ -167,11 +167,58 @@ typedef struct {
 
 #ifdef YLRAMD_HOST_TEST
 extern const volatile ULONG *g_host_m0_diag_ptr;
-#define M0_DIAG_PTR() (g_host_m0_diag_ptr)
-#define RAMD_SYNC()   do { } while (0)
+extern void ylramd_host_cache_sync_hook(ULONG op);
+#define M0_DIAG_PTR()           (g_host_m0_diag_ptr)
+#define RAMD_SYNC()             do { } while (0)
+#define RAMD_USE_KSEG0_PFN(pfn) (0)
+#define RAMD_SYNC_PRE_L1_D()    ylramd_host_cache_sync_hook(1u)
+#define RAMD_SYNC_POST_L1_DI()  ylramd_host_cache_sync_hook(2u)
+#define RAMD_SYNC_PRE_L2()      ylramd_host_cache_sync_hook(3u)
+#define RAMD_SYNC_POST_L2_I()   ylramd_host_cache_sync_hook(4u)
 #else
-#define M0_DIAG_PTR() ((const volatile ULONG *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
-#define RAMD_SYNC()   __asm__ volatile("sync" ::: "memory")
+#define M0_DIAG_PTR()           ((const volatile ULONG *)(uintptr_t)M0_DIAG_KSEG1_ADDR)
+#define RAMD_SYNC()             __asm__ volatile("sync" ::: "memory")
+#define RAMD_USE_KSEG0_PFN(pfn) ((pfn) < 0x10000u)
+
+/* Loongson-2F cache maintenance (64 KiB 4-way VIPT L1 D/I + 512 KiB 4-way PIPT L2).
+ * Index_Writeback_Inv_D (cache 1) pushes dirty lines from all 4 VIPT colors into shared
+ * PIPT L2 without discarding unrelated live data on partial-page transfers. */
+static void ramd_flush_l1_dcache(void)
+{
+    for (ULONG va = 0x80000000u; va < 0x80004000u; va += 32u) {
+        __asm__ volatile(
+            "cache 1,0(%0)\n\tcache 1,1(%0)\n\tcache 1,2(%0)\n\tcache 1,3(%0)"
+            :: "r"(va) : "memory");
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
+static void ramd_flush_l1_icache(void)
+{
+    ULONG diag_val = 4u;
+    for (ULONG va = 0x80000000u; va < 0x80004000u; va += 32u) {
+        __asm__ volatile(
+            "cache 0,0(%0)\n\tcache 0,1(%0)\n\tcache 0,2(%0)\n\tcache 0,3(%0)"
+            :: "r"(va) : "memory");
+    }
+    __asm__ volatile("mtc0 %0, $22\n\tsync" :: "r"(diag_val) : "memory");
+}
+
+static void ramd_flush_l2_all(void)
+{
+    ramd_flush_l1_dcache();
+    for (ULONG va = 0x80000000u; va < 0x80020000u; va += 32u) {
+        __asm__ volatile(
+            "cache 3,0(%0)\n\tcache 3,1(%0)\n\tcache 3,2(%0)\n\tcache 3,3(%0)"
+            :: "r"(va) : "memory");
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+
+#define RAMD_SYNC_PRE_L1_D()    ramd_flush_l1_dcache()
+#define RAMD_SYNC_POST_L1_DI()  do { ramd_flush_l1_dcache(); ramd_flush_l1_icache(); } while (0)
+#define RAMD_SYNC_PRE_L2()      ramd_flush_l2_all()
+#define RAMD_SYNC_POST_L2_I()   do { ramd_flush_l2_all(); ramd_flush_l1_icache(); } while (0)
 #endif
 
 extern NTSTATUS IoCreateDevice(PVOID DriverObject, ULONG DeviceExtensionSize,
@@ -582,7 +629,8 @@ typedef struct {
 static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
                                    UCHAR *linear_buf, UCHAR *unmapped_mdl,
                                    ULONG mdl_skip_bytes,
-                                   ULONG length, BOOLEAN is_write)
+                                   ULONG length, BOOLEAN is_write,
+                                   BOOLEAN sync_cpu_caches)
 {
     if (length == 0u)
         return STATUS_SUCCESS;
@@ -608,6 +656,7 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
     ULONG need_mdl   = 0u;
     ULONG start_pfn  = 0u;
     ULONG start_poff = 0u;
+    const ULONG *pfns = 0;
     if (unmapped_mdl) {
         ULONG mdl_byte_cnt = *(ULONG *)(unmapped_mdl + 0x14u);
         ULONG mdl_byte_off = *(ULONG *)(unmapped_mdl + 0x18u);
@@ -625,6 +674,7 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
         USHORT mdl_size = *(USHORT *)(unmapped_mdl + 0x04u);
         if (mdl_size != 0u && (ULONG)mdl_size < (0x1cu + (start_pfn + need_mdl) * 4u))
             return STATUS_INVALID_PARAMETER;
+        pfns = (const ULONG *)(unmapped_mdl + 0x1cu);
     }
 
     RAMD_HI_WIN stack_hi[RAMD_STACK_HIGH_WINS];
@@ -645,25 +695,35 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
         mdl_arr = (UCHAR **)((UCHAR *)dyn_buf + hi_bytes);
     }
 
-    ULONG hi_cnt  = 0u;
-    ULONG mdl_cnt = 0u;
+    ULONG   hi_cnt            = 0u;
+    ULONG   mdl_cnt           = 0u;
+    BOOLEAN used_uncached_mdl = FALSE;
 
-    /* Phase 1a: Pre-map all required unmapped MDL 4 KiB pages */
+    /* Phase 1a: Resolve all required unmapped MDL 4 KiB pages.
+     * On real Loongson-2F hardware, low 256 MiB RAM (pfn < 0x10000) is accessed CACHED
+     * via direct-mapped KSEG0 (zero PTE pressure + full PIPT L2 coherency with FASTFAT/Cc).
+     * Any fallback pfn >= 0x10000 (or host test) maps via MmMapIoSpace with full L2 sync. */
     if (unmapped_mdl) {
-        const ULONG *pfns = (const ULONG *)(unmapped_mdl + 0x1cu);
         for (ULONG p = 0u; p < need_mdl; ++p) {
             ULONG pfn = pfns[start_pfn + p];
-            PHYSICAL_ADDRESS pa;
-            pa.LowPart  = pfn << 12;
-            pa.HighPart = (LONG)(pfn >> 20);
-            UCHAR *va = (UCHAR *)MmMapIoSpace(pa, 4096u, FALSE);
-            if (!va) {
-                for (ULONG j = 0u; j < mdl_cnt; ++j)
-                    MmUnmapIoSpace(mdl_arr[j], 4096u);
-                if (dyn_buf) ExFreePool(dyn_buf);
-                return STATUS_INSUFFICIENT_RESOURCES;
+            if (RAMD_USE_KSEG0_PFN(pfn)) {
+                mdl_arr[mdl_cnt++] = (UCHAR *)(uintptr_t)(0x80000000u | (pfn << 12));
+            } else {
+                PHYSICAL_ADDRESS pa;
+                pa.LowPart  = pfn << 12;
+                pa.HighPart = (LONG)(pfn >> 20);
+                UCHAR *va = (UCHAR *)MmMapIoSpace(pa, 4096u, FALSE);
+                if (!va) {
+                    for (ULONG j = 0u; j < mdl_cnt; ++j) {
+                        if (!RAMD_USE_KSEG0_PFN(pfns[start_pfn + j]))
+                            MmUnmapIoSpace(mdl_arr[j], 4096u);
+                    }
+                    if (dyn_buf) ExFreePool(dyn_buf);
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                mdl_arr[mdl_cnt++] = va;
+                used_uncached_mdl  = TRUE;
             }
-            mdl_arr[mdl_cnt++] = va;
         }
     }
 
@@ -683,8 +743,12 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
         if (!win) {
             for (ULONG j = 0u; j < hi_cnt; ++j)
                 MmUnmapIoSpace(hi_arr[j].win, hi_arr[j].map_len);
-            for (ULONG j = 0u; j < mdl_cnt; ++j)
-                MmUnmapIoSpace(mdl_arr[j], 4096u);
+            if (unmapped_mdl) {
+                for (ULONG j = 0u; j < mdl_cnt; ++j) {
+                    if (!RAMD_USE_KSEG0_PFN(pfns[start_pfn + j]))
+                        MmUnmapIoSpace(mdl_arr[j], 4096u);
+                }
+            }
             if (dyn_buf) ExFreePool(dyn_buf);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -700,6 +764,17 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
             ++cur_hi;
         cur_lo = next_lo;
         rem   -= chunk;
+    }
+
+    /* Pre-Phase 2 Loongson-2F cache sync:
+     * Evict dirty lines from all 4 VIPT L1 D-cache colors (and L2 if uncached MDL fallback)
+     * BEFORE touching the buffer, preventing stale-read on writes AND preventing a dirty
+     * opposite-color Zero-Page-Thread / caller line from later clobbering our read data. */
+    if (sync_cpu_caches) {
+        if (used_uncached_mdl)
+            RAMD_SYNC_PRE_L2();
+        else
+            RAMD_SYNC_PRE_L1_D();
     }
 
     /* Phase 2: Commit (cannot fail; all mappings are live) */
@@ -731,14 +806,26 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
         }
     }
 
-    if (is_write || unmapped_mdl)
+    if (is_write) {
         RAMD_SYNC();
+    } else if (sync_cpu_caches) {
+        if (used_uncached_mdl) {
+            RAMD_SYNC();
+            RAMD_SYNC_POST_L2_I();
+        } else {
+            RAMD_SYNC_POST_L1_DI();
+        }
+    }
 
     /* Phase 3: Teardown */
     for (ULONG j = 0u; j < hi_cnt; ++j)
         MmUnmapIoSpace(hi_arr[j].win, hi_arr[j].map_len);
-    for (ULONG j = 0u; j < mdl_cnt; ++j)
-        MmUnmapIoSpace(mdl_arr[j], 4096u);
+    if (unmapped_mdl) {
+        for (ULONG j = 0u; j < mdl_cnt; ++j) {
+            if (!RAMD_USE_KSEG0_PFN(pfns[start_pfn + j]))
+                MmUnmapIoSpace(mdl_arr[j], 4096u);
+        }
+    }
     if (dyn_buf)
         ExFreePool(dyn_buf);
 
@@ -747,7 +834,7 @@ static NTSTATUS ramd_transfer_core(ULONG off_lo, ULONG off_hi,
 
 static NTSTATUS ramd_transfer(ULONG off_lo, ULONG off_hi, UCHAR *buf, ULONG length, BOOLEAN is_write)
 {
-    return ramd_transfer_core(off_lo, off_hi, buf, 0, 0u, length, is_write);
+    return ramd_transfer_core(off_lo, off_hi, buf, 0, 0u, length, is_write, FALSE);
 }
 
 static NTSTATUS ramd_zero_range(ULONG off_lo, ULONG off_hi, ULONG length)
@@ -1003,7 +1090,7 @@ static NTSTATUS YlRamdReadWrite(PVOID dev_obj, PVOID irp, BOOLEAN is_write)
             ULONG chunk = (rem > RAMD_STACK_IO_BYTES) ? RAMD_STACK_IO_BYTES : rem;
             st = ramd_transfer_core(cur_lo, cur_hi,
                                     linear_buf ? (linear_buf + done) : 0,
-                                    unmapped_mdl, done, chunk, FALSE);
+                                    unmapped_mdl, done, chunk, FALSE, TRUE);
             if (st != STATUS_SUCCESS)
                 break;
             ULONG next_lo = cur_lo + chunk;
@@ -1014,7 +1101,7 @@ static NTSTATUS YlRamdReadWrite(PVOID dev_obj, PVOID irp, BOOLEAN is_write)
         }
     } else {
         /* Writes (any size) and reads <= 1 MiB: single atomic pre-mapped transaction */
-        st = ramd_transfer_core(off_lo, off_hi, linear_buf, unmapped_mdl, 0u, length, is_write);
+        st = ramd_transfer_core(off_lo, off_hi, linear_buf, unmapped_mdl, 0u, length, is_write, TRUE);
     }
     if (st == STATUS_SUCCESS) {
         if (is_write) g_ramd.write_ops++;
@@ -1039,7 +1126,14 @@ static NTSTATUS YlRamdDeviceControl(PVOID dev_obj, PVOID irp)
 
     switch (code) {
     case IOCTL_DISK_CHECK_VERIFY:
-    case IOCTL_STORAGE_CHECK_VERIFY:
+    case IOCTL_STORAGE_CHECK_VERIFY: {
+        ULONG info = 0u;
+        if (out_len >= 4u && sys_buf) {
+            *(ULONG *)sys_buf = 0u;
+            info = 4u;
+        }
+        return complete_irp(irp, STATUS_SUCCESS, info, IO_NO_INCREMENT);
+    }
     case IOCTL_DISK_IS_WRITABLE:
     case IOCTL_DISK_FORMAT_TRACKS:
     case IOCTL_DISK_FORMAT_TRACKS_EX:
@@ -1213,7 +1307,19 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
     if (st != STATUS_SUCCESS)
         return st;
 
-    /* 5. Create \Device\YlRamDisk0 and \DosDevices\<DriveLetter>: */
+    /* 5. Register IRP dispatch handlers BEFORE exposing device / symbolic link */
+    UCHAR *drv = (UCHAR *)driver_obj;
+    *(PVOID *)(drv + 0x34u) = (PVOID)YlRamdUnload;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_CREATE * 4u)         = (PVOID)YlRamdCreateClose;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_CLOSE * 4u)          = (PVOID)YlRamdCreateClose;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_READ * 4u)           = (PVOID)YlRamdRead;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_WRITE * 4u)          = (PVOID)YlRamdWrite;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_FLUSH_BUFFERS * 4u)  = (PVOID)YlRamdCreateClose;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_DEVICE_CONTROL * 4u) = (PVOID)YlRamdDeviceControl;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_SHUTDOWN * 4u)       = (PVOID)YlRamdCreateClose;
+    *(PVOID *)(drv + 0x38u + IRP_MJ_CLEANUP * 4u)        = (PVOID)YlRamdCreateClose;
+
+    /* 6. Create \Device\YlRamDisk0 and \DosDevices\<DriveLetter>: */
     UNICODE_STRING udev, usym;
     make_ustr(&udev, g_dev_name_buf);
     make_ustr(&usym, g_sym_name_buf);
@@ -1232,18 +1338,6 @@ NTSTATUS DriverEntry(PVOID driver_obj, PVOID registry_path)
         return st;
     }
     g_ramd.sym_created = 1u;
-
-    /* 6. Register IRP dispatch handlers */
-    UCHAR *drv = (UCHAR *)driver_obj;
-    *(PVOID *)(drv + 0x34u) = (PVOID)YlRamdUnload;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_CREATE * 4u)         = (PVOID)YlRamdCreateClose;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_CLOSE * 4u)          = (PVOID)YlRamdCreateClose;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_READ * 4u)           = (PVOID)YlRamdRead;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_WRITE * 4u)          = (PVOID)YlRamdWrite;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_FLUSH_BUFFERS * 4u)  = (PVOID)YlRamdCreateClose;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_DEVICE_CONTROL * 4u) = (PVOID)YlRamdDeviceControl;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_SHUTDOWN * 4u)       = (PVOID)YlRamdCreateClose;
-    *(PVOID *)(drv + 0x38u + IRP_MJ_CLEANUP * 4u)        = (PVOID)YlRamdCreateClose;
 
     record_diag(0u, base_lo, highmem_mb);
     return STATUS_SUCCESS;

@@ -17,6 +17,20 @@
 static uint32_t g_fake_diag[128];
 const volatile uint32_t *g_host_m0_diag_ptr = g_fake_diag;
 
+static uint32_t g_cache_sync_pre_l1  = 0;
+static uint32_t g_cache_sync_post_l1 = 0;
+static uint32_t g_cache_sync_pre_l2  = 0;
+static uint32_t g_cache_sync_post_l2 = 0;
+static int      g_dev_created_had_dispatch = 0;
+
+void ylramd_host_cache_sync_hook(uint32_t op)
+{
+    if (op == 1u) ++g_cache_sync_pre_l1;
+    else if (op == 2u) ++g_cache_sync_post_l1;
+    else if (op == 3u) ++g_cache_sync_pre_l2;
+    else if (op == 4u) ++g_cache_sync_post_l2;
+}
+
 #include "../drivers/ylramd.c"
 #include "../arc/ls2f-xbar.h"
 #include "../arc/setup-target.h"
@@ -93,6 +107,11 @@ static void reset_mocks(void)
     g_dev_created        = 0;
     g_last_irp_status    = 0;
     g_last_irp_info      = 0;
+    g_cache_sync_pre_l1  = 0;
+    g_cache_sync_post_l1 = 0;
+    g_cache_sync_pre_l2  = 0;
+    g_cache_sync_post_l2 = 0;
+    g_dev_created_had_dispatch = 0;
 }
 
 static uint8_t *get_sparse_page(uint64_t off)
@@ -137,8 +156,12 @@ NTSTATUS IoCreateDevice(PVOID DriverObject, ULONG DeviceExtensionSize,
                         ULONG DeviceCharacteristics, BOOLEAN Exclusive,
                         PVOID *DeviceObject)
 {
-    (void)DriverObject; (void)DeviceExtensionSize; (void)DeviceName;
+    (void)DeviceExtensionSize; (void)DeviceName;
     (void)DeviceType; (void)DeviceCharacteristics; (void)Exclusive;
+    UCHAR *drv = (UCHAR *)DriverObject;
+    g_dev_created_had_dispatch =
+        (*(PVOID *)(drv + 0x38u + IRP_MJ_READ * 4u) != NULL) &&
+        (*(PVOID *)(drv + 0x38u + IRP_MJ_DEVICE_CONTROL * 4u) != NULL);
     g_dev_created = 1;
     *DeviceObject = g_fake_devobj;
     return STATUS_SUCCESS;
@@ -1425,6 +1448,52 @@ int main(void)
     CHECK(boot_ram_range(0x80300000u, 0x0FC00000u),  "P2-03: accept full 252 MiB span");
     CHECK(!boot_ram_range(0x8FE00000u, 0x00106000u), "P2-03: reject span crossing 0x8FF00000");
     CHECK(!boot_ram_range(0x8FE00000u, 0x80000000u), "P2-03/M06: reject uint32_t wraparound");
+
+    /* === 7. Real-Hardware Loongson-2F Cache Coherency & Startup Order Regression === */
+    reset_mocks();
+    fill_valid_diag(256u, 4u, 0x90000000u, 0u);
+    CHECK(DriverEntry(g_fake_drvobj, NULL) == STATUS_SUCCESS && g_dev_created_had_dispatch == 1,
+          "CACHE-1: DriverEntry registers MajorFunction dispatch table BEFORE IoCreateDevice");
+    {
+        /* Simulate FASTFAT FatMountVolume sector-0 read via unmapped MDL */
+        uint8_t irp_buf[128], stk_buf[64], mdl_buf[64];
+        memset(irp_buf, 0, sizeof(irp_buf));
+        memset(stk_buf, 0, sizeof(stk_buf));
+        memset(mdl_buf, 0, sizeof(mdl_buf));
+        *(uint16_t *)(mdl_buf + 0x04u) = 0x20u;
+        *(uint16_t *)(mdl_buf + 0x06u) = 0x0002u; /* MDL_PAGES_LOCKED (unmapped, like IoPageRead) */
+        *(uint32_t *)(mdl_buf + 0x14u) = 512u;
+        *(uint32_t *)(mdl_buf + 0x18u) = 0u;
+        *(uint32_t *)(mdl_buf + 0x1cu) = 0x100u; /* g_sim_mdl_pages[0] */
+        *(void **)(irp_buf + 0x04u) = mdl_buf;
+        *(void **)(irp_buf + 0x60u) = stk_buf;
+        *(uint32_t *)(stk_buf + 0x04u) = 512u;
+        *(uint32_t *)(stk_buf + 0x0cu) = 0u;
+        *(uint32_t *)(stk_buf + 0x10u) = 0u;
+
+        g_cache_sync_pre_l1 = g_cache_sync_post_l1 = 0;
+        g_cache_sync_pre_l2 = g_cache_sync_post_l2 = 0;
+        NTSTATUS st = YlRamdRead(g_fake_devobj, irp_buf);
+        CHECK(st == STATUS_SUCCESS && g_sim_mdl_pages[0][0] == 0xEBu &&
+              g_sim_mdl_pages[0][510] == 0x55u && g_sim_mdl_pages[0][511] == 0xAAu &&
+              g_cache_sync_pre_l2 == 1u && g_cache_sync_post_l2 == 1u && g_active_maps == 0,
+              "CACHE-2: unmapped MDL sector-0 read (FatMountVolume) performs pre- and post-transfer cache sync");
+
+        /* Simulate mapped MDL write + read (L1 VIPT color coherency) */
+        uint8_t kbuf[512];
+        memset(kbuf, 0x5Au, sizeof(kbuf));
+        *(uint16_t *)(mdl_buf + 0x06u) = 0x0005u; /* MDL_MAPPED_TO_SYSTEM_VA | NONPAGED */
+        *(void **)(mdl_buf + 0x0cu) = kbuf;
+        *(uint32_t *)(stk_buf + 0x0cu) = 4096u * 64u;
+        g_cache_sync_pre_l1 = g_cache_sync_post_l1 = 0;
+        st = YlRamdWrite(g_fake_devobj, irp_buf);
+        CHECK(st == STATUS_SUCCESS && g_cache_sync_pre_l1 == 1u && g_cache_sync_post_l1 == 0u,
+              "CACHE-3: mapped MDL write performs pre-transfer L1 D-cache VIPT flush");
+        g_cache_sync_pre_l1 = g_cache_sync_post_l1 = 0;
+        st = YlRamdRead(g_fake_devobj, irp_buf);
+        CHECK(st == STATUS_SUCCESS && g_cache_sync_pre_l1 == 1u && g_cache_sync_post_l1 == 1u,
+              "CACHE-4: mapped MDL read performs pre-transfer L1 D flush and post-transfer L1 D+I flush");
+    }
 
     printf("PASS: G2.6 YLRAMD + Loongson-2F Crossbar + SetupTarget + YLSETUP suite (%d checks)\n", g_checks);
     return 0;
