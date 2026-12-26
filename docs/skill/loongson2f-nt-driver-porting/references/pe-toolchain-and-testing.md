@@ -15,15 +15,16 @@
 
 Windows NT 3.51 会锁定已加载的 `.SYS`/`.DLL` 磁盘文件。直接覆盖或半途失败遗留悬空服务/注册表项会引发下次开机蓝屏（`STATUS_IMAGE_CHECKSUM_MISMATCH`）或无效驱动加载：
 
-1. **安装前快照**：记录目标服务在 SCM（`OpenServiceW`）及注册表 `Services\<drv>`、`Services\<drv>\Parameters` 的原始存在状态与键值（`Type`、`Start`、`ErrorControl`、`ImagePath`、`DisplayName`、`Group`、`DriveLetter` 等）。
+1. **安装前快照**：通过 `OpenServiceW` + `QueryServiceConfigW` 独立读取目标服务在 SCM 中的原始配置（服务类型、启动方式、错误控制、`BinaryPathName`、`LoadOrderGroup`、`DisplayName`），并独立读取注册表 `Services\<drv>`、`Services\<drv>\Parameters` 的原始存在状态、类型与字节值（任一读取非 `NOT_FOUND` 失败或已有服务缺少可恢复路径时必须零修改中止）。
 2. **同目录 `.new` 暂存与原子切换**：
    - 先将完整新文件写入同目录 `<目标>.new`，调用 **`FlushFileBuffers(hFile)`** 后关闭句柄。
    - 若原 `dst` 存在，先 `DeleteFileW(<目标>.old)`，再 `MoveFileW(dst, <目标>.old)`（保留备份直至事务提交）。
    - 执行 `MoveFileW(<目标>.new, dst)` 完成原子落盘。
 3. **服务与注册表配置 → 延迟提交**：
+   - 若驱动仅接受 `REG_SZ` 参数值（如 `DriveLetter`），可在安装提交前将合法的 `REG_EXPAND_SZ` 规范化为 `REG_SZ`（若规范化写失败，回滚须精确恢复原类型与字节）。
    - 仅当文件落盘、SCM 服务配置与 `Parameters` 注册表项**全部成功**并 `RegFlushKey(HKEY_LOCAL_MACHINE)` 后，才对 `<目标>.old` 执行清理或 `MoveFileExW(<目标>.old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`。
 4. **失败完整回滚与失败显式告警**：
-   - 若服务或注册表配置中途失败：回滚文件时**必须校验 `DeleteFileW(dst)` 与 `MoveFileW(<目标>.old, dst)` 的返回值**（全新安装若新落盘文件被锁删除失败，须显式告警具体残留路径）；同时回滚服务与注册表（全新安装删除 `Parameters`/`Security`/`Enum` 子键并调用 `DeleteService` 注销服务，覆盖安装恢复步骤 1 快照中的全部键值与 SCM 配置）。
+   - 若服务或注册表配置中途失败：回滚文件时**必须校验 `DeleteFileW(dst)` 与 `MoveFileW(<目标>.old, dst)` 的返回值**（全新安装若新落盘文件被锁删除失败，须显式告警具体残留路径）；同时回滚服务与注册表（全新安装删除 `Parameters`/`Security`/`Enum` 子键并调用 `DeleteService` 注销服务；覆盖安装调用 `ChangeServiceConfigW` 恢复 SCM 快照——原服务无加载组时**必须传空串 `L""` 而非 `NULL`** 以清除新写入的加载组——再按快照独立恢复或删除注册表各值，任一回滚 API 失败均须置位回滚失败告警）。
 
 ## 3. 三级验证门禁
 
