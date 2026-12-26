@@ -89,5 +89,9 @@ static inline void dma_flush_kseg0_range(ULONG phys, ULONG len) {
    - 严禁仅探首末页或使用遗漏 2 的幂偏移的稀疏步长（否则会漏检 `32 MiB` / `64 MiB` 地址线折叠）。
    - 将 **首 4 KiB 页 + 全部 `< last_off` 的 2 的幂字节偏移（`4 KiB .. 2 GiB`，覆盖地址线 `A12..A31`）+ 精确末 4 KiB 页** 设为常驻锚点集，与细步长内部网格（`<= 256 MiB` 用 `1 MiB` 步长）组合为每批 `<= 64` 页的批次。
    - 每批必须先**全部预映射成功**再写唯一 Tag A / 反码 Tag B，完成全点对校验后**无条件逆序恢复原值**再解映射，确保任一预映射失败时不污染高内存，且恢复阶段零二次映射失败风险。
-3. **注册表诊断遥测**：
+3. **未映射 MDL（`IoPageRead` / `FASTFAT` 挂载）的龙芯 2F L1 VIPT / L2 PIPT 缓存一致性铁律**：
+   - NT 3.51 文件系统（如 `FASTFAT` / `Cc`）通过未映射系统 VA 的 `MDL_PAGES_LOCKED` 发起扇区读写时，若驱动用无缓存 `MmMapIoSpace(pa, 4096, FALSE)` 读写低 `256 MiB` 目标页，会直接绕过龙芯 2F 写回型 4-way VIPT L1 / PIPT L2 缓存，导致文件系统读到旧/全零扇区（真机表现为「此卷不包含已确认的文件系统」）或丢失脏页数据。
+   - **正确做法**：低 `256 MiB` 物理页（`pfn < 0x10000`）经直接映射的 **Cached `KSEG0`**（`0x80000000 | (pfn << 12)`）访问，并在写操作前刷写 L1-D（`cache 1` 覆盖 4 路 VIPT 颜色）、读操作完成后刷写 L1-D 与 L1-I（`cache 0` + `mtc0 $22` 清 BTB），与 PIPT L2 保持完整一致性且零内核 PTE 压力；仅在 `pfn >= 0x10000` 回退使用 `MmMapIoSpace` 时执行全 L2（`cache 3`）+ L1-I 同步。
+   - 驱动 `DriverEntry` 必须在调用 `IoCreateDevice` **之前**完成 `DriverObject->MajorFunction` 派发表注册，避免 I/O 管理器/文件系统挂载探测与设备创建竞态。
+4. **注册表诊断遥测**：
    - 驱动在 `DriverEntry` 关键阶段（无高位内存、范围非法、探测失败、挂载成功）通过 `RtlWriteRegistryValue` 写入 `Services\<drv>\Parameters\LastDiagStage`、`LastDiagAddr`、`LastDiagGot`，便于无串口真机排查。
